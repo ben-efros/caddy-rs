@@ -578,6 +578,14 @@ fn parse_header_allowlist(
                 format!("`{field}[{index}]` contains non-ASCII bytes: {raw:?}"),
             ));
         }
+        // R4: entry name must not contain the other separator (check FIRST for more specific error)
+        let other_separator = if separator == '_' { '.' } else { '_' };
+        if raw.contains(other_separator) {
+            return Err(CoreError::invalid(
+                format!("{base}.{field}[{index}]"),
+                format!("`{field}[{index}]` contains `{other_separator}`: {raw:?}"),
+            ));
+        }
         // R3: entry must contain its own separator
         if !raw.contains(separator) {
             return Err(CoreError::invalid(
@@ -599,14 +607,6 @@ fn parse_header_allowlist(
             return Err(CoreError::invalid(
                 format!("{base}.{field}[{index}]"),
                 format!("`{field}[{index}]` must contain at least one non-`*` character"),
-            ));
-        }
-        // R4: entry name must not contain the other separator
-        let other_separator = if separator == '_' { '.' } else { '_' };
-        if raw.contains(other_separator) {
-            return Err(CoreError::invalid(
-                format!("{base}.{field}[{index}]"),
-                format!("`{field}[{index}]` contains `{other_separator}`: {raw:?}"),
             ));
         }
         // R3: reject duplicates
