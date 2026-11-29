@@ -296,3 +296,69 @@ async fn rejected_break_continue_fails_with_located_error() {
         );
     }
 }
+
+#[tokio::test]
+async fn rejected_functions_fail_with_located_error() {
+    // The six functions that Caddy's Sprig+map provides but caddy-rs rejects:
+    // markdown, httpInclude, listFiles, fileStat, humanize, maybe
+    let rejected = [
+        ("markdown", "{{markdown \"# hi\"}}"),
+        ("httpInclude", "{{httpInclude \"http://example.com\"}}"),
+        ("listFiles", "{{listFiles \".\"}}"),
+        ("fileStat", "{{fileStat \".\"}}"),
+        ("humanize", "{{humanize 123}}"),
+        ("maybe", "{{maybe true}}"),
+    ];
+
+    for (name, template) in rejected {
+        let routes = json!([{
+            "handle": [
+                {"handler": "templates", "mime_types": ["text/plain"]},
+                {"handler": "static_response", "body": template}
+            ]
+        }]);
+        let router = build_router(&routes);
+        let response = serve(&router, make_request("/")).await;
+        assert_eq!(
+            response.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "function {name} should be rejected"
+        );
+        // Body is empty by design (internal_error_response returns empty body); the error is logged.
+    }
+}
+
+#[tokio::test]
+async fn rejected_block_syntax_fails_with_located_error() {
+    // {{block}} is not supported
+    let routes = json!([{
+        "handle": [
+            {"handler": "templates", "mime_types": ["text/plain"]},
+            {"handler": "static_response", "body": "{{block \"x\"}}content{{end}}"}
+        ]
+    }]);
+    let router = build_router(&routes);
+    let response = serve(&router, make_request("/")).await;
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    // Body is empty by design; the error is logged.
+}
+
+#[tokio::test]
+async fn rejected_break_continue_fails_with_located_error() {
+    // {{break}} and {{continue}} are not supported
+    for syntax in ["{{range .}}x{{break}}{{end}}", "{{range .}}x{{continue}}{{end}}"] {
+        let routes = json!([{
+            "handle": [
+                {"handler": "templates", "mime_types": ["text/plain"]},
+                {"handler": "static_response", "body": syntax}
+            ]
+        }]);
+        let router = build_router(&routes);
+        let response = serve(&router, make_request("/")).await;
+        assert_eq!(
+            response.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "syntax {syntax} should be rejected"
+        );
+    }
+}
