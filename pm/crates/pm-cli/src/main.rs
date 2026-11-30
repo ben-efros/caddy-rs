@@ -1128,6 +1128,8 @@ fn write_setup_token_file(data_dir: &Path, token: &str) -> Result<PathBuf, CliEr
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::fs::PermissionsExt;
 
+    setup_token_delivery_policy(cfg!(unix))
+        .map_err(|reason| CliError::InvalidArg(reason.to_owned()))?;
     let pm_dir = data_dir.join("pm");
     std::fs::create_dir_all(&pm_dir)?;
     let path = pm_dir.join("first-admin.setup-token");
@@ -1143,6 +1145,8 @@ fn write_setup_token_file(data_dir: &Path, token: &str) -> Result<PathBuf, CliEr
 
 #[cfg(not(unix))]
 fn write_setup_token_file(data_dir: &Path, token: &str) -> Result<PathBuf, CliError> {
+    setup_token_delivery_policy(cfg!(unix))
+        .map_err(|reason| CliError::InvalidArg(reason.to_owned()))?;
     let _ = (data_dir, token);
     Err(CliError::InvalidArg(
         "secure first-admin setup-token files are unsupported on this non-Unix platform; use \
