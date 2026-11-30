@@ -82,3 +82,4 @@ quick-xml = "0.41.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+libc = "0.2"

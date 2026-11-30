@@ -14,6 +14,9 @@ use caddy_rs_tls::{
     StoredCertificate,
 };
 
+#[cfg(unix)]
+static UMASK_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn fixture_directory() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/caddy-data")
 }
@@ -30,6 +33,106 @@ fn copy_tree(source: &Path, destination: &Path) {
             std::fs::copy(entry.path(), &target).unwrap();
         }
     }
+}
+
+fn fixture_certificate(name: &str) -> StoredCertificate {
+    StoredCertificate {
+        domains: vec![name.to_string()],
+        certificate_pem: vec![
+            "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----".to_string(),
+        ],
+        private_key_pem: "-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----"
+            .to_string(),
+        token_key: None,
+        not_after_unix: 1,
+        issuer_data: None,
+        metadata_extra: Default::default(),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_key_and_directories_are_owner_only_even_with_permissive_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = UMASK_MUTEX.lock().unwrap();
+    let old_umask = unsafe { libc::umask(0) };
+    let temporary = tempfile::tempdir().unwrap();
+    let storage = FileStorage::new(temporary.path());
+    let key = format!("{}/owned.example", caddy_issuer_key("local"));
+    let result = storage
+        .store(&key, &fixture_certificate("owned.example"))
+        .await;
+    unsafe { libc::umask(old_umask) };
+    result.unwrap();
+
+    let directory = temporary
+        .path()
+        .join("certificates")
+        .join("local")
+        .join("owned.example");
+    let key_path = directory.join("owned.example.key");
+    assert_eq!(
+        std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let mut current = directory.as_path();
+    while current != temporary.path() {
+        assert_eq!(
+            std::fs::metadata(current).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "{}",
+            current.display()
+        );
+        current = current.parent().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn existing_loose_key_is_replaced_owner_only_and_tightened() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let directory = temporary
+        .path()
+        .join("certificates")
+        .join("local")
+        .join("loose.example");
+    std::fs::create_dir_all(&directory).unwrap();
+    let key_path = directory.join("loose.example.key");
+    std::fs::write(&key_path, b"old").unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let storage = FileStorage::new(temporary.path());
+    storage
+        .store("local/loose.example", &fixture_certificate("loose.example"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::metadata(key_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_key_write_error_is_returned_and_no_key_remains() {
+    let storage = FileStorage::new("/proc");
+    let result = storage
+        .store(
+            "local/read-only.example",
+            &fixture_certificate("read-only.example"),
+        )
+        .await;
+    assert!(result.is_err(), "read-only /proc storage must fail closed");
+
+    assert!(
+        !std::path::Path::new("/proc/certificates/local/read-only.example/read-only.example.key")
+            .exists(),
+        "failed private-key write must not leave key material"
+    );
 }
 
 #[tokio::test]

@@ -383,7 +383,7 @@ impl CertificateStorage for FileStorage {
             )));
         }
         let paths = self.certificate_paths(key)?;
-        fs::create_dir_all(&paths.directory).await?;
+        ensure_private_directory(&self.root, &paths.directory).await?;
 
         let mut chain = String::new();
         for block in &certificate.certificate_pem {
@@ -394,8 +394,7 @@ impl CertificateStorage for FileStorage {
 
         let mut key_pem = certificate.private_key_pem.trim_end().to_string();
         key_pem.push('\n');
-        atomic_write(&paths.private_key, key_pem.as_bytes()).await?;
-        restrict_private_key_permissions(&paths.private_key).await;
+        atomic_write_private_key(&paths.private_key, key_pem.as_bytes()).await?;
 
         // CertMagic serialises `CertificateResource` with `json.MarshalIndent(cert, "", "\t")`:
         // tab indentation, Go struct field order (`sans`, then `issuer_data`), no trailing
@@ -751,17 +750,99 @@ async fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Make the private key file readable only by the owner (best effort; Unix only).
-async fn restrict_private_key_permissions(path: &Path) {
+/// Create private directories owner-only, tightening existing key-containing directories.
+async fn ensure_private_directory(root: &Path, directory: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        builder.mode(0o700);
+    }
+    builder.create(directory).await?;
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await;
+        let mut current = Some(directory);
+        while let Some(path) = current {
+            if path == root {
+                break;
+            }
+            let metadata = fs::metadata(path).await?;
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
+            }
+            let metadata = fs::metadata(path).await?;
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode != 0o700 {
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "private key directory `{}` has unsafe mode {mode:o}; expected 0700",
+                    path.display()
+                ))));
+            }
+            current = path.parent();
+        }
     }
-    #[cfg(not(unix))]
+    Ok(())
+}
+
+/// Write a private key exclusively through a 0600 temporary and atomically rename it.
+async fn atomic_write_private_key(path: &Path, data: &[u8]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    static PRIVATE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::Storage(format!("invalid storage path `{}`", path.display())))?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let counter = PRIVATE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_file_name(format!(
+        ".{}.{}.{}.{}.key.tmp",
+        file_name,
+        nonce,
+        counter,
+        std::process::id()
+    ));
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let _ = path;
+        options.mode(0o600);
     }
+    let mut file = options.open(&temporary).await?;
+    let written = async {
+        file.write_all(data).await?;
+        file.flush().await?;
+        file.sync_all().await?;
+        fs::rename(&temporary, path).await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(Error::Io(error));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+        let metadata = fs::metadata(path).await?;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 || mode & 0o700 != 0o600 {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "private key `{}` has unsafe mode {mode:o}; expected 0600",
+                path.display()
+            ))));
+        }
+    }
+    Ok(())
 }
 
 /// Split a PEM document into blocks with the given label.

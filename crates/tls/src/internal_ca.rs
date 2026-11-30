@@ -160,7 +160,12 @@ impl CaStorage for FileStorage {
     }
 
     async fn load(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        AcmeStorage::load(self, key).await
+        let value = AcmeStorage::load(self, key).await?;
+        #[cfg(unix)]
+        if value.is_some() && key.ends_with(".key") {
+            restrict_key_permissions(&self.root().join(key)).await?;
+        }
+        Ok(value)
     }
 
     async fn store(&self, key: &str, value: &[u8]) -> Result<()> {
@@ -169,22 +174,46 @@ impl CaStorage for FileStorage {
 
     async fn store_key(&self, key: &str, value: &[u8]) -> Result<()> {
         AcmeStorage::store(self, key, value).await?;
-        restrict_key_permissions(&self.root().join(key)).await;
+        restrict_key_permissions(&self.root().join(key)).await?;
         Ok(())
     }
 }
 
-/// Best-effort `0600` permissions for key files on Unix.
-async fn restrict_key_permissions(path: &std::path::Path) {
+/// Tighten a key file and directory, returning chmod/verification errors.
+async fn restrict_key_permissions(path: &std::path::Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+        let metadata = tokio::fs::metadata(path).await?;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 || mode & 0o700 != 0o600 {
+            return Err(Error::Issuer(format!(
+                "private key `{}` remains at unsafe mode {mode:o}; expected 0600",
+                path.display()
+            )));
+        }
+        if let Some(directory) = path.parent() {
+            let mut builder = tokio::fs::DirBuilder::new();
+            builder.recursive(true);
+            builder.mode(0o700);
+            builder.create(directory).await?;
+            tokio::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).await?;
+            let metadata = tokio::fs::metadata(directory).await?;
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(Error::Issuer(format!(
+                    "private key directory `{}` remains wider than 0700 (mode {mode:o})",
+                    directory.display()
+                )));
+            }
+        }
     }
     #[cfg(not(unix))]
     {
         let _ = path;
     }
+    Ok(())
 }
 
 /// Certificate/key storage keys for one CA, matching Caddy's layout.
