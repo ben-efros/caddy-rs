@@ -69,6 +69,44 @@ pub struct OriginViolation {
 }
 
 impl OriginPolicy {
+    /// Replace ephemeral `:0` loopback origins with a listener's resolved bound address.
+    pub fn with_resolved_listener(mut self, socket: std::net::SocketAddr) -> Self {
+        if is_wildcard_host(&socket.ip().to_string()) {
+            self.enforce_host = false;
+            return self;
+        }
+        if self
+            .allowed
+            .iter()
+            .any(|origin| split_host_port(&origin.host).1 == Some("0"))
+        {
+            self.allowed = self
+                .allowed
+                .iter()
+                .filter_map(|origin| {
+                    let (host, port) = split_host_port(&origin.host);
+                    if port != Some("0") {
+                        return Some(origin.clone());
+                    }
+                    let resolved_host = if host.eq_ignore_ascii_case("localhost") {
+                        "localhost".to_string()
+                    } else if host.eq_ignore_ascii_case("[::1]") {
+                        "[::1]".to_string()
+                    } else if host.eq_ignore_ascii_case("127.0.0.1") {
+                        "127.0.0.1".to_string()
+                    } else {
+                        host.to_string()
+                    };
+                    Some(AllowedOrigin {
+                        scheme: origin.scheme.clone(),
+                        host: format!("{resolved_host}:{}", socket.port()),
+                    })
+                })
+                .collect();
+        }
+        self.enforce_host = true;
+        self
+    }
     /// Derive the policy from an `admin` configuration block.
     ///
     /// `None` means "no admin block configured", which uses Caddy's defaults (`localhost:2019`
@@ -94,10 +132,7 @@ impl OriginPolicy {
             .map(|address| {
                 address.network != caddy_rs_core::Network::Unix
                     && !is_wildcard_host(address.host())
-                    // An ephemeral (`:0`) admin listener has no stable configured port, so the
-                    // allow-list cannot be compared to the real bound Host; the runtime should
-                    // pass the resolved policy with `with_origin_policy` when it cares.
-                    && address.port() != Some(0)
+                    && address.port().is_some()
             })
             .unwrap_or(false);
 
@@ -723,6 +758,37 @@ mod tests {
                     "legitimate Host {host} on {method}"
                 );
             }
+        }
+
+        #[test]
+        fn host_normalization_matches_dns_names_and_ipv6_authorities() {
+            let policy = OriginPolicy::from_admin(Some(&admin(false, &[])));
+            for host in [
+                "LOCALHOST:2019",
+                "localhost",
+                "127.0.0.1:2019",
+                "[::1]:2019",
+                "[::1]",
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert(http::header::HOST, HeaderValue::from_str(host).unwrap());
+                assert!(policy.check(&headers).is_ok(), "{host}");
+            }
+            for host in [
+                "localhost.",
+                "localhost.:2019",
+                "localhost:2020",
+                "127.0.0.1:2020",
+                "[::1]:2020",
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert(http::header::HOST, HeaderValue::from_str(host).unwrap());
+                assert!(policy.check(&headers).is_err(), "{host}");
+            }
+
+            let mut empty = HeaderMap::new();
+            empty.insert(http::header::HOST, HeaderValue::from_static(""));
+            assert!(policy.check(&empty).is_err());
         }
     }
 }
