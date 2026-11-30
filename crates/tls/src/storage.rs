@@ -114,10 +114,6 @@ use tokio::fs;
 
 use crate::{Error, Result};
 
-#[cfg(all(test, unix))]
-static FAIL_PRIVATE_KEY_CHMOD: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// Directory below the storage root that contains certificates (CertMagic's `certificates`).
 pub const CERTIFICATES_DIRECTORY: &str = "certificates";
 
@@ -274,6 +270,12 @@ impl CertificateStorage for MemoryStorage {
 #[derive(Debug, Clone)]
 pub struct FileStorage {
     root: PathBuf,
+    #[cfg(test)]
+    fail_private_key_chmod: bool,
+    #[cfg(test)]
+    fail_private_key_rename: bool,
+    #[cfg(test)]
+    pub(crate) fail_account_key_rename: bool,
 }
 
 /// The on-disk paths for one certificate in the Caddy layout.
@@ -292,12 +294,38 @@ struct CertificatePaths {
 impl FileStorage {
     /// Create storage rooted at a Caddy data directory.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            #[cfg(test)]
+            fail_private_key_chmod: false,
+            #[cfg(test)]
+            fail_private_key_rename: false,
+            #[cfg(test)]
+            fail_account_key_rename: false,
+        }
     }
 
     /// Root directory (the Caddy data directory).
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_private_key_chmod_failure(mut self) -> Self {
+        self.fail_private_key_chmod = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_private_key_rename_failure(mut self) -> Self {
+        self.fail_private_key_rename = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_account_key_rename_failure(mut self) -> Self {
+        self.fail_account_key_rename = true;
+        self
     }
 
     /// Paths used for a storage key, validating the key first.
@@ -326,6 +354,8 @@ impl CertificateStorage for FileStorage {
 
     async fn load(&self, key: &str) -> Result<Option<StoredCertificate>> {
         let paths = self.certificate_paths(key)?;
+        #[cfg(unix)]
+        verify_private_key_load_path(&self.root, &paths.private_key).await?;
         let certificate_pem = match fs::read_to_string(&paths.certificate).await {
             Ok(text) => certificate_chain_pem(&text)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -398,7 +428,15 @@ impl CertificateStorage for FileStorage {
 
         let mut key_pem = certificate.private_key_pem.trim_end().to_string();
         key_pem.push('\n');
-        atomic_write_private_key(&paths.private_key, key_pem.as_bytes()).await?;
+        atomic_write_private_key(
+            &paths.private_key,
+            key_pem.as_bytes(),
+            #[cfg(test)]
+            self.fail_private_key_chmod,
+            #[cfg(test)]
+            self.fail_private_key_rename,
+        )
+        .await?;
 
         // CertMagic serialises `CertificateResource` with `json.MarshalIndent(cert, "", "\t")`:
         // tab indentation, Go struct field order (`sans`, then `issuer_data`), no trailing
@@ -775,16 +813,42 @@ async fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 
 #[cfg(unix)]
 async fn reject_symlink_components(root: &Path, target: &Path) -> Result<()> {
-    let root = fs::canonicalize(root).await.map_err(Error::Io)?;
-    let target = target.strip_prefix(&root).map_err(|_| {
-        Error::Io(std::io::Error::other(format!(
-            "private storage path `{}` escapes storage root `{}`",
-            target.display(),
-            root.display()
-        )))
-    })?;
+    let canonical_root = fs::canonicalize(root).await.map_err(Error::Io)?;
+    let absolute_target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(Error::Io)?.join(target)
+    };
+    let canonical_target = if absolute_target.exists() {
+        fs::canonicalize(&absolute_target)
+            .await
+            .map_err(Error::Io)?
+    } else {
+        let parent = absolute_target.parent().ok_or_else(|| {
+            Error::Io(std::io::Error::other(format!(
+                "private storage path `{}` has no parent",
+                absolute_target.display()
+            )))
+        })?;
+        let canonical_parent = fs::canonicalize(parent).await.map_err(Error::Io)?;
+        canonical_parent.join(absolute_target.file_name().ok_or_else(|| {
+            Error::Io(std::io::Error::other(format!(
+                "private storage path `{}` has no file name",
+                absolute_target.display()
+            )))
+        })?)
+    };
+    let target = canonical_target
+        .strip_prefix(&canonical_root)
+        .map_err(|_| {
+            Error::Io(std::io::Error::other(format!(
+                "private storage path `{}` escapes storage root `{}`",
+                canonical_target.display(),
+                canonical_root.display()
+            )))
+        })?;
 
-    let mut current = root;
+    let mut current = canonical_root;
     for component in target.components() {
         current.push(component.as_os_str());
         match fs::symlink_metadata(&current).await {
@@ -802,10 +866,59 @@ async fn reject_symlink_components(root: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+async fn verify_private_key_load_path(root: &Path, key_path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    match fs::symlink_metadata(key_path).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::Io(error)),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "private key `{}` is a symlink",
+                key_path.display()
+            ))));
+        }
+        Ok(metadata) => {
+            reject_symlink_components(root, key_path).await?;
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600)).await?;
+            }
+            let metadata = fs::symlink_metadata(key_path).await?;
+            if metadata.file_type().is_symlink() {
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "private key `{}` became a symlink",
+                    key_path.display()
+                ))));
+            }
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "private key `{}` has unsafe mode {mode:o}; expected 0600",
+                    key_path.display()
+                ))));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Create private directories owner-only, tightening existing key-containing directories.
 async fn ensure_private_directory(root: &Path, directory: &Path) -> Result<()> {
+    let mut root_builder = fs::DirBuilder::new();
+    root_builder.recursive(true);
     #[cfg(unix)]
-    reject_symlink_components(root, directory).await?;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        root_builder.mode(0o700);
+    }
+    root_builder.create(root).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).await?;
+    }
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -813,13 +926,26 @@ async fn ensure_private_directory(root: &Path, directory: &Path) -> Result<()> {
         builder.mode(0o700);
     }
     builder.create(directory).await?;
+    #[cfg(unix)]
+    reject_symlink_components(root, directory).await?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut current = Some(directory);
+        let canonical_root = fs::canonicalize(root).await.map_err(Error::Io)?;
+        let canonical_directory = fs::canonicalize(directory).await.map_err(Error::Io)?;
+        canonical_directory
+            .strip_prefix(&canonical_root)
+            .map_err(|_| {
+                Error::Io(std::io::Error::other(format!(
+                    "private key directory `{}` escapes storage root `{}`",
+                    canonical_directory.display(),
+                    canonical_root.display()
+                )))
+            })?;
+        let mut current = Some(canonical_directory.as_path());
         while let Some(path) = current {
-            if path == root {
+            if path == canonical_root {
                 break;
             }
             let metadata = fs::symlink_metadata(path).await?;
@@ -848,8 +974,41 @@ async fn ensure_private_directory(root: &Path, directory: &Path) -> Result<()> {
 }
 
 /// Write a private key exclusively through a 0600 temporary and atomically rename it.
-async fn atomic_write_private_key(path: &Path, data: &[u8]) -> Result<()> {
+async fn atomic_write_private_key(
+    path: &Path,
+    data: &[u8],
+    #[cfg(test)] fail_chmod: bool,
+    #[cfg(test)] fail_rename: bool,
+) -> Result<()> {
     use tokio::io::AsyncWriteExt;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::symlink_metadata(path).await {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "refusing to replace symlinked private key `{}`",
+                    path.display()
+                ))));
+            }
+            Ok(metadata) => {
+                if metadata.permissions().mode() & 0o777 != 0o600 {
+                    fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+                    let metadata = fs::symlink_metadata(path).await?;
+                    let mode = metadata.permissions().mode() & 0o777;
+                    if mode != 0o600 {
+                        return Err(Error::Io(std::io::Error::other(format!(
+                            "existing private key `{}` remains at unsafe mode {mode:o}",
+                            path.display()
+                        ))));
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(error)),
+        }
+    }
 
     static PRIVATE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let file_name = path
@@ -903,13 +1062,19 @@ async fn atomic_write_private_key(path: &Path, data: &[u8]) -> Result<()> {
                 )));
             }
         }
+        #[cfg(test)]
+        if fail_rename {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "test-injected private-key rename failure",
+            ));
+        }
         fs::rename(&temporary, path).await?;
         Ok::<(), std::io::Error>(())
     }
     .await;
     if let Err(error) = written {
         let _ = fs::remove_file(&temporary).await;
-        let _ = fs::remove_file(path).await;
         return Err(Error::Io(error));
     }
 
@@ -917,7 +1082,7 @@ async fn atomic_write_private_key(path: &Path, data: &[u8]) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         #[cfg(test)]
-        if FAIL_PRIVATE_KEY_CHMOD.load(Ordering::Relaxed) {
+        if fail_chmod {
             let _ = fs::remove_file(path).await;
             let _ = fs::remove_file(&temporary).await;
             return Err(Error::Io(std::io::Error::new(
@@ -1463,12 +1628,28 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn injected_private_key_chmod_failure_removes_key_and_temp() {
-        FAIL_PRIVATE_KEY_CHMOD.store(true, Ordering::SeqCst);
+    async fn private_key_rename_failure_preserves_old_key() {
+        use std::os::unix::fs::PermissionsExt;
         let temporary = tempfile::tempdir().unwrap();
-        let storage = FileStorage::new(temporary.path());
+        let directory = temporary.path().join("certificates/local/preserve.example");
+        std::fs::create_dir_all(&directory).unwrap();
+        let key_path = directory.join("preserve.example.key");
+        std::fs::write(&key_path, b"old-key").unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let storage = FileStorage::new(temporary.path()).with_private_key_rename_failure();
+        let result = storage.store("local/preserve.example", &example()).await;
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"old-key");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn injected_private_key_chmod_failure_removes_key_and_temp() {
+        let temporary = tempfile::tempdir().unwrap();
+        let storage = FileStorage::new(temporary.path()).with_private_key_chmod_failure();
         let result = storage.store("local/failure.example", &example()).await;
-        FAIL_PRIVATE_KEY_CHMOD.store(false, Ordering::SeqCst);
 
         assert!(result.is_err());
         assert!(!temporary

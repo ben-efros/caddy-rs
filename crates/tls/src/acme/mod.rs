@@ -2266,13 +2266,28 @@ impl AcmeStorage for FileStorage {
     async fn store(&self, key: &str, value: &[u8]) -> Result<()> {
         let path = storage_path(self.root(), key)?;
         if let Some(parent) = path.parent() {
+            let mut root_builder = fs::DirBuilder::new();
+            root_builder.recursive(true);
             #[cfg(unix)]
             {
+                use std::os::unix::fs::DirBuilderExt;
+                root_builder.mode(0o700);
+            }
+            root_builder.create(self.root()).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(self.root(), std::fs::Permissions::from_mode(0o700)).await?;
                 let root = fs::canonicalize(self.root()).await.map_err(Error::Io)?;
-                let relative = path.strip_prefix(&root).map_err(|_| {
+                let absolute_path = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    std::env::current_dir().map_err(Error::Io)?.join(&path)
+                };
+                let relative = absolute_path.strip_prefix(&root).map_err(|_| {
                     Error::Io(std::io::Error::other(format!(
                         "account storage path `{}` escapes root `{}`",
-                        path.display(),
+                        absolute_path.display(),
                         root.display()
                     )))
                 })?;
@@ -2333,11 +2348,20 @@ impl AcmeStorage for FileStorage {
         // Opening exclusively means a failure here names a file this call did not create, so it is
         // never removed; only a temporary this call made is cleaned up on a later error.
         let mut file = options.open(&temporary).await?;
+        let mut renamed = false;
         let written = async {
             tokio::io::AsyncWriteExt::write_all(&mut file, value).await?;
             tokio::io::AsyncWriteExt::flush(&mut file).await?;
             file.sync_all().await?;
+            #[cfg(test)]
+            if self.fail_account_key_rename {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "test-injected account-key rename failure",
+                ));
+            }
             fs::rename(&temporary, &path).await?;
+            renamed = true;
             #[cfg(unix)]
             restrict_to_owner(&path, 0o600)
                 .await
@@ -2348,7 +2372,9 @@ impl AcmeStorage for FileStorage {
         if let Err(error) = written {
             let _ = fs::remove_file(&temporary).await;
             #[cfg(unix)]
-            let _ = fs::remove_file(&path).await;
+            if renamed {
+                let _ = fs::remove_file(&path).await;
+            }
             return Err(Error::Io(error));
         }
         Ok(())
