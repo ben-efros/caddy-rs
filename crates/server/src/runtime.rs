@@ -1435,6 +1435,13 @@ impl ServerRuntime {
                 self.admin = Some(handle);
             }
         }
+        if let Some(handle) = &self.admin {
+            let mut policy = caddy_rs_admin::OriginPolicy::from_admin(Some(&admin_config));
+            if let Some(socket_addr) = handle.socket_addr {
+                policy = policy.with_resolved_listener(socket_addr);
+            }
+            self.admin_api.refresh_origin_policy(policy);
+        }
 
         // Caddy starts the secure endpoint from `admin.remote` alone (`caddy.go:605`), even when
         // the plaintext endpoint is disabled (`replaceRemoteAdminServer` only checks

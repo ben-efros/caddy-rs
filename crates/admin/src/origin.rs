@@ -39,6 +39,8 @@
 //!   policy with [`crate::AdminApi::with_origin_policy`].
 
 use caddy_rs_core::{AdminConfig, ListenAddr};
+#[cfg(test)]
+use http::HeaderValue;
 use http::{HeaderMap, StatusCode};
 
 /// A configured origin that may access the admin API.
@@ -475,6 +477,43 @@ fn default_origins(listen: &str) -> Vec<AllowedOrigin> {
 }
 
 #[cfg(test)]
+#[test]
+fn host_normalization_matches_dns_names_and_ipv6_authorities() {
+    let admin = AdminConfig {
+        listen: Some("localhost:2019".to_string()),
+        enforce_origin: false,
+        origins: None,
+        ..AdminConfig::default()
+    };
+    let policy = OriginPolicy::from_admin(Some(&admin));
+    for host in [
+        "LOCALHOST:2019",
+        "localhost",
+        "127.0.0.1:2019",
+        "[::1]:2019",
+        "[::1]",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::HOST, HeaderValue::from_str(host).unwrap());
+        assert!(policy.check(&headers).is_ok(), "{host}");
+    }
+    for host in [
+        "localhost.",
+        "localhost.:2019",
+        "localhost:2020",
+        "127.0.0.1:2020",
+        "[::1]:2020",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::HOST, HeaderValue::from_str(host).unwrap());
+        assert!(policy.check(&headers).is_err(), "{host}");
+    }
+    let mut empty = HeaderMap::new();
+    empty.insert(http::header::HOST, HeaderValue::from_static(""));
+    assert!(policy.check(&empty).is_err());
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use http::HeaderValue;
@@ -758,37 +797,6 @@ mod tests {
                     "legitimate Host {host} on {method}"
                 );
             }
-        }
-
-        #[test]
-        fn host_normalization_matches_dns_names_and_ipv6_authorities() {
-            let policy = OriginPolicy::from_admin(Some(&admin(false, &[])));
-            for host in [
-                "LOCALHOST:2019",
-                "localhost",
-                "127.0.0.1:2019",
-                "[::1]:2019",
-                "[::1]",
-            ] {
-                let mut headers = HeaderMap::new();
-                headers.insert(http::header::HOST, HeaderValue::from_str(host).unwrap());
-                assert!(policy.check(&headers).is_ok(), "{host}");
-            }
-            for host in [
-                "localhost.",
-                "localhost.:2019",
-                "localhost:2020",
-                "127.0.0.1:2020",
-                "[::1]:2020",
-            ] {
-                let mut headers = HeaderMap::new();
-                headers.insert(http::header::HOST, HeaderValue::from_str(host).unwrap());
-                assert!(policy.check(&headers).is_err(), "{host}");
-            }
-
-            let mut empty = HeaderMap::new();
-            empty.insert(http::header::HOST, HeaderValue::from_static(""));
-            assert!(policy.check(&empty).is_err());
         }
     }
 }
