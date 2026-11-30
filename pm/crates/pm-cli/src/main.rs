@@ -1131,16 +1131,102 @@ fn write_setup_token_file(data_dir: &Path, token: &str) -> Result<PathBuf, CliEr
     setup_token_delivery_policy(cfg!(unix))
         .map_err(|reason| CliError::InvalidArg(reason.to_owned()))?;
     let pm_dir = data_dir.join("pm");
-    std::fs::create_dir_all(&pm_dir)?;
+    match std::fs::symlink_metadata(&pm_dir) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(CliError::InvalidArg(format!(
+                    "PM setup-token directory {} is a symlink; refusing owner-only secret delivery",
+                    pm_dir.display()
+                )));
+            }
+            if !metadata.is_dir() {
+                return Err(CliError::InvalidArg(format!(
+                    "PM setup-token directory {} is not a directory",
+                    pm_dir.display()
+                )));
+            }
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(CliError::InvalidArg(format!(
+                    "PM setup-token directory {} is group/world accessible (mode {:04o}); refusing setup-token file delivery",
+                    pm_dir.display(),
+                    mode
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&pm_dir).map_err(|io| {
+                CliError::InvalidArg(format!(
+                    "failed to create PM setup-token directory {}: {io}",
+                    pm_dir.display()
+                ))
+            })?;
+            std::fs::set_permissions(&pm_dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                |io| {
+                    CliError::InvalidArg(format!(
+                        "failed to protect PM setup-token directory {}: {io}",
+                        pm_dir.display()
+                    ))
+                },
+            )?;
+        }
+        Err(error) => {
+            return Err(CliError::InvalidArg(format!(
+                "cannot inspect PM setup-token directory {}: {error}",
+                pm_dir.display()
+            )));
+        }
+    }
     let path = pm_dir.join("first-admin.setup-token");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true).mode(0o600);
-    let mut file = options.open(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     use std::io::Write;
-    file.write_all(token.as_bytes())?;
-    file.sync_all()?;
-    Ok(path)
+
+    let mut suffix = 0_u64;
+    loop {
+        let temp_path = pm_dir.join(format!(
+            ".first-admin.setup-token.tmp-{}-{suffix}",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        #[cfg(target_os = "linux")]
+        options.custom_flags(131_072); // O_NOFOLLOW
+
+        match options.open(&temp_path) {
+            Ok(mut file) => {
+                if let Err(error) = file
+                    .write_all(token.as_bytes())
+                    .and_then(|_| file.sync_all())
+                {
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(CliError::Io(error));
+                }
+                std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|error| {
+                        let _ = std::fs::remove_file(&temp_path);
+                        CliError::Io(error)
+                    })?;
+                match std::fs::rename(&temp_path, &path) {
+                    Ok(()) => return Ok(path),
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&temp_path);
+                        return Err(CliError::InvalidArg(format!(
+                            "failed to atomically install PM setup-token file {}: {error}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix.wrapping_add(1);
+            }
+            Err(error) => {
+                return Err(CliError::InvalidArg(format!(
+                    "failed to create protected temporary setup-token file in {}: {error}",
+                    pm_dir.display()
+                )));
+            }
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -1966,6 +2052,75 @@ mod tests {
         assert_eq!(
             setup_token_delivery_policy(false),
             Err("setup-token files require Unix owner-only 0600 permissions")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_token_path_symlink_is_replaced_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let data_dir = dir.path();
+        let pm_dir = data_dir.join("pm");
+        std::fs::create_dir(&pm_dir).expect("create pm dir");
+        std::fs::set_permissions(&pm_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let target = data_dir.join("symlink-target");
+        std::fs::write(&target, b"DO-NOT-TOUCH").unwrap();
+        let token_path = pm_dir.join("first-admin.setup-token");
+        symlink(&target, &token_path).unwrap();
+
+        let token = caddy_rs_authn::generate_setup_token();
+        let result = write_setup_token_file(data_dir, &token);
+        assert!(
+            result.is_ok(),
+            "symlink destination must be replaced safely"
+        );
+
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"DO-NOT-TOUCH",
+            "the symlink target must never be truncated"
+        );
+        let metadata = std::fs::symlink_metadata(&token_path).unwrap();
+        assert_eq!(metadata.file_type().is_symlink(), false);
+        assert!(metadata.is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&token_path).unwrap(), token);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_token_parent_must_not_be_symlink_or_loose() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let loose = dir.path().join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let loose_pm = loose.join("pm");
+        std::fs::create_dir(&loose_pm).unwrap();
+        std::fs::set_permissions(&loose_pm, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let loose_error = write_setup_token_file(&loose, "test-token").unwrap_err();
+        assert!(
+            loose_error
+                .to_string()
+                .contains(&loose.join("pm").display().to_string()),
+            "loose-parent error must name the PM directory"
+        );
+
+        let symlink_parent = dir.path().join("symlink-parent");
+        std::fs::create_dir(&symlink_parent).unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&real, &symlink_parent.join("pm")).unwrap();
+        let symlink_error = write_setup_token_file(&symlink_parent, "test-token").unwrap_err();
+        assert!(
+            symlink_error.to_string().contains("symlink"),
+            "symlink-parent error must identify the unsafe PM directory"
         );
     }
 

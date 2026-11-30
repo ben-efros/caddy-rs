@@ -498,6 +498,24 @@ an array or sets object keys, and `DELETE` removes a key or element. Duplicate `
 rejected with both locations. A `POST /load` of a configuration identical to the running one is a
 no-op unless the request carries `Cache-Control: must-revalidate`.
 
+### Proxy-manager first-administrator setup
+
+The proxy-manager management API requires a one-time setup token for first-administrator creation.
+On Unix, the daemon writes a high-entropy token to
+`<PM_DATA_DIR>/pm/first-admin.setup-token` with mode `0600` and logs only the file path. Missing or
+wrong tokens return `401`, successful first setup returns `201`, and replay or setup after an
+administrator exists returns `409`. The token is invalidated and the file removed after success.
+
+The PM directory must be a real, non-symlink, non-group/world-writable directory. Token delivery
+uses a same-directory temporary file with `create_new`, mode `0600`, `O_NOFOLLOW` on Linux, fsync,
+and atomic rename; a pre-existing symlink at the destination is replaced without touching its
+target. Non-Unix builds fail closed and direct unattended setup to
+`PM_BOOTSTRAP_ADMIN_EMAIL`/`PM_BOOTSTRAP_ADMIN_PASSWORD` or a platform owner-only integration.
+
+The UI source has a setup-token field, but `pm/ui/dist` was not rebuilt in the offline environment.
+Until rebuilt, use an owner-only header file and `curl --header "@$headers"`; never put the token
+or `$(cat ...)` in curl process arguments.
+
 ## Observability
 
 ### Access logs
