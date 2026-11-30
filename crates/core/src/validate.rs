@@ -3334,6 +3334,10 @@ mod tests {
             "unix//run/admin.sock|abc",
             "unix//run/admin.sock|0888",
             "unix//run/admin.sock|1000",
+            "unix//run/admin.sock|0400",
+            "unix//run/admin.sock|0100",
+            "unix//run/admin.sock|0522",
+            "unix//run/admin.sock|0600|0700",
         ] {
             let message = admin_listen_error(listen);
             assert!(message.contains("admin.listen"), "{listen}: {message}");

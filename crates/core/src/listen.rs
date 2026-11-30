@@ -66,7 +66,7 @@ impl ListenAddr {
 
         match network {
             Network::Unix => {
-                let (path, explicit_mode) = if let Some((path, mode)) = address.rsplit_once('|') {
+                let (path, explicit_mode) = if let Some((path, mode)) = address.split_once('|') {
                     if path.is_empty() {
                         return Err("unix socket mode suffix has an empty path".to_string());
                     }
@@ -83,9 +83,9 @@ impl ListenAddr {
                             "unsupported Unix socket mode suffix `|{mode}`; expected an octal mode"
                         )
                     })?;
-                    if mode > 0o777 {
+                    if mode & 0o200 == 0 {
                         return Err(format!(
-                            "unsupported Unix socket mode suffix `|{mode:o}`; mode exceeds 0777"
+                            "unsupported Unix socket mode suffix `|{mode:o}`; owner write permission `-w-` is required"
                         ));
                     }
                     (path, Some(mode))
@@ -240,6 +240,10 @@ mod tests {
             "unix//run/admin.sock|abc",
             "unix//run/admin.sock|0888",
             "unix//run/admin.sock|1000",
+            "unix//run/admin.sock|0400",
+            "unix//run/admin.sock|0100",
+            "unix//run/admin.sock|0522",
+            "unix//run/admin.sock|0600|0700",
         ] {
             let err = ListenAddr::parse(input).expect_err(input);
             assert!(err.contains("mode suffix"), "{input}: {err}");
