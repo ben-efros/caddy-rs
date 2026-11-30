@@ -114,6 +114,10 @@ use tokio::fs;
 
 use crate::{Error, Result};
 
+#[cfg(all(test, unix))]
+static FAIL_PRIVATE_KEY_CHMOD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Directory below the storage root that contains certificates (CertMagic's `certificates`).
 pub const CERTIFICATES_DIRECTORY: &str = "certificates";
 
@@ -739,7 +743,26 @@ async fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
         .as_nanos();
     let counter = TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_file_name(format!(".{file_name}.{nonce}.{counter}.tmp"));
-    if let Err(error) = fs::write(&temporary, data).await {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = match options.open(&temporary).await {
+        Ok(file) => file,
+        Err(error) => return Err(Error::Io(error)),
+    };
+    use tokio::io::AsyncWriteExt;
+    if let Err(error) = async {
+        file.write_all(data).await?;
+        file.flush().await?;
+        file.sync_all().await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await
+    {
         let _ = fs::remove_file(&temporary).await;
         return Err(Error::Io(error));
     }
@@ -750,8 +773,39 @@ async fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+async fn reject_symlink_components(root: &Path, target: &Path) -> Result<()> {
+    let root = fs::canonicalize(root).await.map_err(Error::Io)?;
+    let target = target.strip_prefix(&root).map_err(|_| {
+        Error::Io(std::io::Error::other(format!(
+            "private storage path `{}` escapes storage root `{}`",
+            target.display(),
+            root.display()
+        )))
+    })?;
+
+    let mut current = root;
+    for component in target.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current).await {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "private storage path component `{}` is a symlink",
+                    current.display()
+                ))));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(Error::Io(error)),
+        }
+    }
+    Ok(())
+}
+
 /// Create private directories owner-only, tightening existing key-containing directories.
 async fn ensure_private_directory(root: &Path, directory: &Path) -> Result<()> {
+    #[cfg(unix)]
+    reject_symlink_components(root, directory).await?;
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -768,12 +822,18 @@ async fn ensure_private_directory(root: &Path, directory: &Path) -> Result<()> {
             if path == root {
                 break;
             }
-            let metadata = fs::metadata(path).await?;
+            let metadata = fs::symlink_metadata(path).await?;
+            if metadata.file_type().is_symlink() {
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "private storage path `{}` is a symlink",
+                    path.display()
+                ))));
+            }
             let mode = metadata.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
                 fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
             }
-            let metadata = fs::metadata(path).await?;
+            let metadata = fs::symlink_metadata(path).await?;
             let mode = metadata.permissions().mode() & 0o777;
             if mode != 0o700 {
                 return Err(Error::Io(std::io::Error::other(format!(
@@ -816,26 +876,80 @@ async fn atomic_write_private_key(path: &Path, data: &[u8]) -> Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&temporary).await?;
+    #[cfg(all(test, unix))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = fs::metadata(&temporary).await?;
+        assert_eq!(
+            metadata.permissions().mode() & 0o777,
+            0o600,
+            "private-key temp must be 0600 at creation"
+        );
+    }
     let written = async {
         file.write_all(data).await?;
         file.flush().await?;
         file.sync_all().await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600)).await?;
+            let metadata = fs::metadata(&temporary).await?;
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                return Err(std::io::Error::other(format!(
+                    "private key temporary `{}` has unsafe mode {mode:o}; expected 0600",
+                    temporary.display()
+                )));
+            }
+        }
         fs::rename(&temporary, path).await?;
         Ok::<(), std::io::Error>(())
     }
     .await;
     if let Err(error) = written {
         let _ = fs::remove_file(&temporary).await;
+        let _ = fs::remove_file(path).await;
         return Err(Error::Io(error));
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
-        let metadata = fs::metadata(path).await?;
+        #[cfg(test)]
+        if FAIL_PRIVATE_KEY_CHMOD.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(path).await;
+            let _ = fs::remove_file(&temporary).await;
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "test-injected private-key chmod failure",
+            )));
+        }
+        if let Err(error) = fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await
+        {
+            let _ = fs::remove_file(path).await;
+            let _ = fs::remove_file(&temporary).await;
+            return Err(Error::Io(error));
+        }
+        let metadata = match fs::symlink_metadata(path).await {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let _ = fs::remove_file(path).await;
+                let _ = fs::remove_file(&temporary).await;
+                return Err(Error::Io(error));
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            let _ = fs::remove_file(path).await;
+            return Err(Error::Io(std::io::Error::other(format!(
+                "private key `{}` became a symlink",
+                path.display()
+            ))));
+        }
         let mode = metadata.permissions().mode() & 0o777;
         if mode & 0o077 != 0 || mode & 0o700 != 0o600 {
+            let _ = fs::remove_file(path).await;
+            let _ = fs::remove_file(&temporary).await;
             return Err(Error::Io(std::io::Error::other(format!(
                 "private key `{}` has unsafe mode {mode:o}; expected 0600",
                 path.display()
@@ -1346,6 +1460,31 @@ fn resolve_storage_root(root: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn injected_private_key_chmod_failure_removes_key_and_temp() {
+        FAIL_PRIVATE_KEY_CHMOD.store(true, Ordering::SeqCst);
+        let temporary = tempfile::tempdir().unwrap();
+        let storage = FileStorage::new(temporary.path());
+        let result = storage.store("local/failure.example", &example()).await;
+        FAIL_PRIVATE_KEY_CHMOD.store(false, Ordering::SeqCst);
+
+        assert!(result.is_err());
+        assert!(!temporary
+            .path()
+            .join("certificates/local/failure.example/failure.example.key")
+            .exists());
+        let directory = temporary.path().join("certificates/local/failure.example");
+        assert!(
+            std::fs::read_dir(directory).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".key.tmp")),
+            "private-key temporary must be removed"
+        );
+    }
 
     fn example() -> StoredCertificate {
         StoredCertificate {

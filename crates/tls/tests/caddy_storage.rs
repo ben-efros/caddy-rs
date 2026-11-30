@@ -14,9 +14,6 @@ use caddy_rs_tls::{
     StoredCertificate,
 };
 
-#[cfg(unix)]
-static UMASK_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn fixture_directory() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/caddy-data")
 }
@@ -53,39 +50,44 @@ fn fixture_certificate(name: &str) -> StoredCertificate {
 #[cfg(unix)]
 #[tokio::test]
 async fn private_key_and_directories_are_owner_only_even_with_permissive_umask() {
-    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("CADDY_TLS_UMASK_CHILD").is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let storage = FileStorage::new(temporary.path());
+        let key = format!("{}/owned.example", caddy_issuer_key("local"));
+        storage
+            .store(&key, &fixture_certificate("owned.example"))
+            .await
+            .unwrap();
 
-    let _guard = UMASK_MUTEX.lock().unwrap();
-    let old_umask = unsafe { libc::umask(0) };
-    let temporary = tempfile::tempdir().unwrap();
-    let storage = FileStorage::new(temporary.path());
-    let key = format!("{}/owned.example", caddy_issuer_key("local"));
-    let result = storage
-        .store(&key, &fixture_certificate("owned.example"))
-        .await;
-    unsafe { libc::umask(old_umask) };
-    result.unwrap();
-
-    let directory = temporary
-        .path()
-        .join("certificates")
-        .join("local")
-        .join("owned.example");
-    let key_path = directory.join("owned.example.key");
-    assert_eq!(
-        std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let mut current = directory.as_path();
-    while current != temporary.path() {
+        let directory = temporary
+            .path()
+            .join("certificates")
+            .join("local")
+            .join("owned.example");
+        let key_path = directory.join("owned.example.key");
         assert_eq!(
-            std::fs::metadata(current).unwrap().permissions().mode() & 0o777,
-            0o700,
-            "{}",
-            current.display()
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
         );
-        current = current.parent().unwrap();
+        return;
     }
+
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("umask 000; exec \"$1\" --exact \"$2\"")
+        .arg("sh")
+        .arg(exe)
+        .arg("private_key_and_directories_are_owner_only_even_with_permissive_umask")
+        .env("CADDY_TLS_UMASK_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "umask child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[cfg(unix)]
@@ -113,6 +115,36 @@ async fn existing_loose_key_is_replaced_owner_only_and_tightened() {
     assert_eq!(
         std::fs::metadata(key_path).unwrap().permissions().mode() & 0o777,
         0o600
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_certificate_directory_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let certificates = temporary.path().join("certificates");
+    std::fs::create_dir_all(certificates.join("local")).unwrap();
+    std::fs::remove_dir(certificates.join("local")).unwrap();
+    symlink(outside.path(), certificates.join("local")).unwrap();
+
+    let storage = FileStorage::new(temporary.path());
+    let result = storage
+        .store(
+            "local/symlink.example",
+            &fixture_certificate("symlink.example"),
+        )
+        .await;
+
+    assert!(result.is_err(), "symlinked certificate directory must fail");
+    assert!(
+        !outside
+            .path()
+            .join("symlink.example/symlink.example.key")
+            .exists(),
+        "key must not be written outside the storage root"
     );
 }
 

@@ -173,8 +173,12 @@ impl CaStorage for FileStorage {
     }
 
     async fn store_key(&self, key: &str, value: &[u8]) -> Result<()> {
+        let path = self.root().join(key);
         AcmeStorage::store(self, key, value).await?;
-        restrict_key_permissions(&self.root().join(key)).await?;
+        if let Err(error) = restrict_key_permissions(&path).await {
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(error);
+        }
         Ok(())
     }
 }
