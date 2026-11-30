@@ -387,13 +387,14 @@ without placing the token in process arguments:
 ```sh
 umask 077
 headers="<PM_DATA_DIR>/pm/first-admin.headers"
+body="<PM_DATA_DIR>/pm/first-admin.body"
+cleanup() { rm -f "$headers" "$body"; }
+trap cleanup EXIT HUP INT TERM
 { printf 'X-Setup-Token: '; cat "<PM_DATA_DIR>/pm/first-admin.setup-token"; printf '\n'; } \
   > "$headers"
 chmod 0600 "$headers"
-body="<PM_DATA_DIR>/pm/first-admin.body"
 read -r -s -p 'New administrator password: ' admin_password
 printf '\n'
-umask 077
 printf '%s' "$admin_password" |
   python3 -c 'import json,sys; print(json.dumps({"username":"admin","password":sys.stdin.read()}))' \
   > "$body"
@@ -402,7 +403,8 @@ curl --header "@$headers" \
   -H 'Content-Type: application/json' \
   --data "@$body" \
   http://127.0.0.1:81/api/v1/auth/setup
-rm -f "$headers" "$body"
+cleanup
+trap - EXIT HUP INT TERM
 ```
 
 The header file mode is `0600` thanks to `umask`; remove it after use. The secret is read from stdin by
