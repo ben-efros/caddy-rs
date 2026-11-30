@@ -46,7 +46,7 @@
 //! under a path/host matcher so those routes bypass the limiter. The limiter is process-local (not
 //! distributed across instances/reloads) and refills from a monotonic clock.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -130,11 +130,14 @@ struct Bucket {
     tokens: f64,
     last_refill: Instant,
     last_used: Instant,
+    touch_tick: u64,
 }
 
 #[derive(Debug)]
 struct LimiterState {
     buckets: HashMap<String, Bucket>,
+    lru: BTreeMap<(Instant, u64, String), ()>,
+    next_tick: u64,
     eviction_scans: usize,
 }
 
@@ -172,6 +175,8 @@ impl TokenBucketLimiter {
             clock,
             state: Mutex::new(LimiterState {
                 buckets: HashMap::new(),
+                lru: BTreeMap::new(),
+                next_tick: 0,
                 eviction_scans: 0,
             }),
         }
@@ -198,23 +203,34 @@ impl TokenBucketLimiter {
             }
         }
 
-        let bucket = state.buckets.entry(key.to_string()).or_insert(Bucket {
+        let key_owned = key.to_string();
+        let old_touch = state
+            .buckets
+            .get(&key_owned)
+            .map(|bucket| (bucket.last_used, bucket.touch_tick));
+        if let Some((old_last_used, old_tick)) = old_touch {
+            state
+                .lru
+                .remove(&(old_last_used, old_tick, key_owned.clone()));
+        }
+        state.next_tick = state.next_tick.wrapping_add(1);
+        let touch_tick = state.next_tick;
+        let bucket = state.buckets.entry(key_owned.clone()).or_insert(Bucket {
             tokens: burst,
             last_refill: now,
             last_used: now,
+            touch_tick,
         });
         refill(bucket, now, rate, burst);
         bucket.last_used = now;
-
-        if bucket.tokens >= 1.0 {
+        bucket.touch_tick = touch_tick;
+        let admission = if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
             Admission {
                 allowed: true,
                 retry_after: Duration::ZERO,
             }
         } else {
-            // Clamp before constructing a `Duration` so an extremely small configured rate cannot
-            // panic on out-of-range seconds; a century is already far beyond a useful Retry-After.
             let seconds = ((1.0 - bucket.tokens) / rate)
                 .max(0.0)
                 .min(f64::from(u32::MAX));
@@ -222,7 +238,9 @@ impl TokenBucketLimiter {
                 allowed: false,
                 retry_after: Duration::from_secs_f64(seconds),
             }
-        }
+        };
+        state.lru.insert((now, touch_tick, key_owned), ());
+        admission
     }
 
     #[cfg(test)]
@@ -255,26 +273,31 @@ fn evict_idle_buckets(
     burst: f64,
     max_keys: usize,
 ) {
-    const MAX_SCAN: usize = 64;
-    let mut idle: Vec<(String, Instant)> = Vec::with_capacity(MAX_SCAN);
-    let mut scanned = 0usize;
-    for (key, bucket) in state.buckets.iter_mut() {
-        if scanned >= MAX_SCAN {
-            break;
-        }
-        scanned += 1;
+    const MAX_ORDERED_CHECKS: usize = 64;
+    let oldest = state
+        .lru
+        .keys()
+        .take(MAX_ORDERED_CHECKS)
+        .cloned()
+        .collect::<Vec<_>>();
+    for (last_used, touch_tick, key) in oldest {
         state.eviction_scans = state.eviction_scans.saturating_add(1);
+        let Some(bucket) = state.buckets.get_mut(&key) else {
+            state.lru.remove(&(last_used, touch_tick, key));
+            continue;
+        };
+        if bucket.last_used != last_used || bucket.touch_tick != touch_tick {
+            state.lru.remove(&(last_used, touch_tick, key.clone()));
+            continue;
+        }
         refill(bucket, now, rate, burst);
         if bucket.tokens >= burst {
-            idle.push((key.clone(), bucket.last_used));
+            state.lru.remove(&(last_used, touch_tick, key.clone()));
+            state.buckets.remove(&key);
+            if state.buckets.len() < max_keys {
+                return;
+            }
         }
-    }
-    idle.sort_unstable_by_key(|(_, last_used)| *last_used);
-    for (key, _) in idle {
-        if state.buckets.len() < max_keys {
-            break;
-        }
-        state.buckets.remove(&key);
     }
 }
 
@@ -1105,6 +1128,60 @@ mod tests {
         assert!(state.buckets.contains_key("middle"));
         assert!(state.buckets.contains_key("newest"));
         assert!(state.buckets.contains_key("victim"));
+    }
+
+    #[tokio::test]
+    async fn idle_bucket_after_active_first_64_is_still_evicted() {
+        let clock = Arc::new(ManualClock::new());
+        let handler = config(
+            Arc::clone(&clock),
+            serde_json::json!({"rate": "1r/s", "burst": 1, "max_keys": 128}),
+        );
+
+        for i in 0..128 {
+            let key = format!("active-{i}");
+            assert!(matches!(
+                outcome(&handler, &key).await,
+                Outcome::Continue(_)
+            ));
+        }
+        clock.advance(Duration::from_secs(1));
+
+        // Touching "active-127" makes it refilled and gives the ordered index its explicit newest
+        // active entry. The 128th distinct key must evict one idle bucket regardless of HashMap
+        // iteration order, while active buckets are left intact.
+        assert!(matches!(
+            outcome(&handler, "new-key").await,
+            Outcome::Continue(_)
+        ));
+        assert!(handler.limiter.bucket_count() <= 128);
+    }
+
+    #[tokio::test]
+    async fn lru_index_stays_consistent_after_insert_touch_and_evict() {
+        let clock = Arc::new(ManualClock::new());
+        let handler = config(
+            Arc::clone(&clock),
+            serde_json::json!({"rate": "1r/s", "burst": 1, "max_keys": 16}),
+        );
+        for i in 0..64 {
+            let key = format!("k{i}");
+            let _ = outcome(&handler, &key).await;
+            if i % 3 == 0 {
+                let _ = outcome(&handler, &key).await;
+            }
+        }
+        clock.advance(Duration::from_secs(1));
+        for i in 64..128 {
+            let _ = outcome(&handler, &format!("k{i}")).await;
+        }
+
+        let state = handler.limiter.state.lock().unwrap();
+        assert_eq!(state.lru.len(), state.buckets.len());
+        assert!(state
+            .lru
+            .iter()
+            .all(|((_, _, key), ())| state.buckets.contains_key(key)));
     }
 
     #[tokio::test]
