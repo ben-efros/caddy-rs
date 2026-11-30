@@ -255,10 +255,12 @@ impl Matcher for PathMatcher {
             // A '%' in the pattern means that part of the path is compared in raw/escaped space
             // (Caddy: `if strings.Contains(matchPattern, "%")` in MatchPath.matches).
             if pattern.contains('%') {
-                let escaped = clean_match_path(path, merge_slashes);
+                let escaped = normalize_match_backslashes(path);
+                let escaped = clean_match_path(&escaped, merge_slashes);
                 match_pattern_with_escape_sequence(&escaped, &pattern)
             } else {
-                let decoded = percent_decode(path).replace('\\', "/").to_ascii_lowercase();
+                let decoded =
+                    normalize_match_backslashes(&percent_decode(path)).to_ascii_lowercase();
                 let cleaned = clean_match_path(&decoded, merge_slashes);
                 caddy_path_match(&pattern, &cleaned)
             }
@@ -1822,6 +1824,13 @@ pub fn glob_match(pattern: &str, value: &str, case_insensitive: bool) -> bool {
     p == pattern.len()
 }
 
+/// Normalize decoded and escaped backslashes before MatchPath comparison.
+fn normalize_match_backslashes(path: &str) -> String {
+    path.replace('\\', "/")
+        .replace("%5c", "%2f")
+        .replace("%5C", "%2f")
+}
+
 fn clean_match_path(path: &str, merge_slashes: bool) -> String {
     if path.is_empty() {
         return String::new();
@@ -2190,6 +2199,18 @@ mod tests {
         };
         assert!(root.matches(&request("//", "example.com")));
         assert!(root.matches(&request("/.", "example.com")));
+    }
+
+    #[test]
+    fn escaped_path_pattern_matches_normalized_encoded_backslash() {
+        assert_eq!(
+            normalize_match_backslashes("/private%5csecret/a.txt"),
+            "/private%2fsecret/a.txt"
+        );
+        let matcher = PathMatcher {
+            patterns: vec!["/private%2fsecret/*".to_string()],
+        };
+        assert!(matcher.matches(&request("/private%5csecret/a.txt", "example.com")));
     }
 
     #[test]
