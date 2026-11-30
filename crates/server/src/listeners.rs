@@ -3063,6 +3063,38 @@ struct AdminService {
     api: AdminApi,
 }
 
+/// Resolve the Host value exactly enough for caddy-rs's upstream-compatible origin policy:
+/// URI authority wins, otherwise the Host header; duplicate Host headers are invalid.
+fn admin_request_headers(
+    mut headers: http::HeaderMap,
+    uri: &http::Uri,
+) -> Result<http::HeaderMap, caddy_rs_admin::AdminResponse> {
+    if headers.get_all(http::header::HOST).iter().count() > 1 {
+        return Err(caddy_rs_admin::AdminResponse::api_error(
+            http::StatusCode::BAD_REQUEST,
+            "too many Host headers",
+        ));
+    }
+    if let Some(authority) = uri.authority() {
+        if let Ok(value) = http::HeaderValue::from_str(authority.as_str()) {
+            headers.insert(http::header::HOST, value);
+        }
+    } else if !headers.contains_key(http::header::HOST) {
+        headers.insert(http::header::HOST, http::HeaderValue::from_static(""));
+    }
+    Ok(headers)
+}
+
+fn admin_hyper_response(response: caddy_rs_admin::AdminResponse) -> hyper::Response<Body> {
+    let mut builder = hyper::Response::builder().status(response.status);
+    for (name, value) in &response.headers {
+        builder = builder.header(name, value);
+    }
+    builder
+        .body(Body::from_bytes(response.body))
+        .expect("admin response is valid")
+}
+
 impl Clone for AdminService {
     fn clone(&self) -> Self {
         Self {
@@ -3082,6 +3114,12 @@ impl hyper::service::Service<hyper::Request<Incoming>> for AdminService {
         let api = self.api.clone();
         Box::pin(async move {
             let (parts, body) = request.into_parts();
+            let headers = match admin_request_headers(parts.headers, &parts.uri) {
+                Ok(headers) => headers,
+                Err(rejection) => {
+                    return Ok::<_, std::convert::Infallible>(admin_hyper_response(rejection))
+                }
+            };
             let body = match body.collect().await {
                 Ok(collected) => collected.to_bytes(),
                 Err(_) => Bytes::new(),
@@ -3095,7 +3133,7 @@ impl hyper::service::Service<hyper::Request<Incoming>> for AdminService {
                 .handle(AdminRequest {
                     method: parts.method,
                     path,
-                    headers: parts.headers,
+                    headers,
                     body,
                     client_identity: caddy_rs_admin::ClientIdentity::NotPresented,
                 })
@@ -3466,6 +3504,14 @@ pub(crate) async fn bind_admin_remote(
                             let identity = identity.clone();
                             async move {
                                 let (parts, body) = request.into_parts();
+                                let headers = match admin_request_headers(parts.headers, &parts.uri) {
+                                    Ok(headers) => headers,
+                                    Err(rejection) => {
+                                        return Ok::<_, std::convert::Infallible>(
+                                            admin_hyper_response(rejection),
+                                        )
+                                    }
+                                };
                                 let body = match body.collect().await {
                                     Ok(collected) => collected.to_bytes(),
                                     Err(_) => Bytes::new(),
@@ -3479,7 +3525,7 @@ pub(crate) async fn bind_admin_remote(
                                     .handle(AdminRequest {
                                         method: parts.method,
                                         path,
-                                        headers: parts.headers,
+                                        headers,
                                         body,
                                         client_identity: identity,
                                     })
