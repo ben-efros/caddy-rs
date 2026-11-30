@@ -30,7 +30,8 @@
 //!   least 1.
 //! * `key` (optional): placeholder expression used to select a bucket, expanded with `ReplaceAll`
 //!   semantics at request time; defaults to `{http.request.remote.host}`. An empty expansion is
-//!   keyed as `"<unknown>"` so requests without a peer address share one bucket.
+//!   keyed as `"<unknown>"` so requests without a peer address share one bucket. Expansions longer
+//!   than 256 bytes are hashed to `sha256:<64 lowercase hex>` before use as a bucket key.
 //! * `max_keys` (optional): bound on the number of live buckets (default 10000). At the bound,
 //!   fully refilled (idle) buckets are evicted oldest-first; if every bucket is still consuming
 //!   tokens, new keys are rate limited rather than growing the map without bound.
@@ -128,6 +129,7 @@ struct RateLimitConfig {
 struct Bucket {
     tokens: f64,
     last_refill: Instant,
+    last_used: Instant,
 }
 
 #[derive(Debug)]
@@ -197,8 +199,10 @@ impl TokenBucketLimiter {
         let bucket = state.buckets.entry(key.to_string()).or_insert(Bucket {
             tokens: burst,
             last_refill: now,
+            last_used: now,
         });
         refill(bucket, now, rate, burst);
+        bucket.last_used = now;
 
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
@@ -253,10 +257,10 @@ fn evict_idle_buckets(
     for (key, bucket) in buckets.iter_mut() {
         refill(bucket, now, rate, burst);
         if bucket.tokens >= burst {
-            idle.push((key.clone(), bucket.last_refill));
+            idle.push((key.clone(), bucket.last_used));
         }
     }
-    idle.sort_by_key(|(_, last_refill)| *last_refill);
+    idle.sort_by_key(|(_, last_used)| *last_used);
     for (key, _) in idle {
         if buckets.len() < max_keys {
             break;
@@ -939,5 +943,118 @@ mod tests {
             stored_key.starts_with("sha256:"),
             "stored key must be hashed, got {stored_key:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn short_keys_remain_raw_and_long_keys_are_stable() {
+        let clock = Arc::new(ManualClock::new());
+        let handler = config(
+            Arc::clone(&clock),
+            serde_json::json!({"rate": "1r/s", "burst": 1}),
+        );
+
+        assert!(matches!(
+            outcome(&handler, "user-1").await,
+            Outcome::Continue(_)
+        ));
+        let state = handler.limiter.state.lock().unwrap();
+        assert!(state.buckets.contains_key("user-1"));
+        drop(state);
+
+        let req = request(&"b".repeat(500));
+        let first = handler.bucket_key(&req);
+        let second = handler.bucket_key(&req);
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 71);
+
+        let other = handler.bucket_key(&request(&"c".repeat(500)));
+        assert_ne!(
+            first, other,
+            "distinct long keys must use distinct SHA-256 bucket keys"
+        );
+    }
+
+    #[tokio::test]
+    async fn many_distinct_long_keys_remain_bounded() {
+        let clock = Arc::new(ManualClock::new());
+        let handler = config(
+            Arc::clone(&clock),
+            serde_json::json!({"rate": "1r/s", "burst": 1, "max_keys": 32}),
+        );
+
+        for i in 0..128usize {
+            let key = format!("{i:048}{}", "x".repeat(452));
+            let _ = outcome(&handler, &key).await;
+        }
+
+        let state = handler.limiter.state.lock().unwrap();
+        assert!(state.buckets.len() <= 32);
+        assert!(state.buckets.keys().all(|key| key.len() <= 71));
+    }
+
+    #[tokio::test]
+    async fn flood_cannot_evict_active_legitimate_bucket() {
+        let clock = Arc::new(ManualClock::new());
+        let handler = config(
+            Arc::clone(&clock),
+            serde_json::json!({"rate": "1r/s", "burst": 1, "max_keys": 2}),
+        );
+
+        assert!(matches!(
+            outcome(&handler, "victim").await,
+            Outcome::Continue(_)
+        ));
+        assert!(matches!(
+            outcome(&handler, "idle").await,
+            Outcome::Continue(_)
+        ));
+
+        // Both buckets are active; the next distinct key must fail closed and must not clear
+        // victim/idle state or admit new keys merely because an attacker is flooding.
+        assert!(matches!(
+            outcome(&handler, "attacker").await,
+            Outcome::Respond(_)
+        ));
+        assert_eq!(handler.limiter.bucket_count(), 2);
+        assert!(matches!(
+            outcome(&handler, "victim").await,
+            Outcome::Respond(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn oldest_idle_bucket_is_evicted_before_active_victim() {
+        let clock = Arc::new(ManualClock::new());
+        let handler = config(
+            Arc::clone(&clock),
+            serde_json::json!({"rate": "1r/s", "burst": 1, "max_keys": 2}),
+        );
+
+        assert!(matches!(
+            outcome(&handler, "victim").await,
+            Outcome::Continue(_)
+        ));
+        assert!(matches!(
+            outcome(&handler, "idle").await,
+            Outcome::Continue(_)
+        ));
+        clock.advance(Duration::from_secs(1));
+
+        // Refill and consume victim, making it active at t1. "idle" also refills but is untouched
+        // since t0, so it is the oldest idle bucket and is eligible for eviction.
+        assert!(matches!(
+            outcome(&handler, "victim").await,
+            Outcome::Continue(_)
+        ));
+        assert!(matches!(
+            outcome(&handler, "attacker").await,
+            Outcome::Continue(_)
+        ));
+
+        assert!(matches!(
+            outcome(&handler, "victim").await,
+            Outcome::Respond(_)
+        ));
+        assert_eq!(handler.limiter.bucket_count(), 2);
     }
 }
