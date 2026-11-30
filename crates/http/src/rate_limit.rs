@@ -135,6 +135,7 @@ struct Bucket {
 #[derive(Debug)]
 struct LimiterState {
     buckets: HashMap<String, Bucket>,
+    eviction_scans: usize,
 }
 
 /// Token-bucket limiter with per-key buckets and a bounded idle-evicting map.
@@ -171,6 +172,7 @@ impl TokenBucketLimiter {
             clock,
             state: Mutex::new(LimiterState {
                 buckets: HashMap::new(),
+                eviction_scans: 0,
             }),
         }
     }
@@ -185,7 +187,7 @@ impl TokenBucketLimiter {
         let burst = f64::from(self.config.burst);
 
         if !state.buckets.contains_key(key) && state.buckets.len() >= self.config.max_keys {
-            evict_idle_buckets(&mut state.buckets, now, rate, burst, self.config.max_keys);
+            evict_idle_buckets(&mut state, now, rate, burst, self.config.max_keys);
             if state.buckets.len() >= self.config.max_keys {
                 // The map is full of active buckets: fail closed for a *new* key so memory stays
                 // bounded and existing keys keep their exact bucket state.
@@ -247,25 +249,32 @@ fn refill(bucket: &mut Bucket, now: Instant, rate: f64, burst: f64) {
 /// Evict fully refilled buckets, oldest first, until the map is below its bound. This is only
 /// called when a new key arrives at capacity; it cannot delete an active (token-consuming) bucket.
 fn evict_idle_buckets(
-    buckets: &mut HashMap<String, Bucket>,
+    state: &mut LimiterState,
     now: Instant,
     rate: f64,
     burst: f64,
     max_keys: usize,
 ) {
-    let mut idle: Vec<(String, Instant)> = Vec::new();
-    for (key, bucket) in buckets.iter_mut() {
+    const MAX_SCAN: usize = 64;
+    let mut idle: Vec<(String, Instant)> = Vec::with_capacity(MAX_SCAN);
+    let mut scanned = 0usize;
+    for (key, bucket) in state.buckets.iter_mut() {
+        if scanned >= MAX_SCAN {
+            break;
+        }
+        scanned += 1;
+        state.eviction_scans = state.eviction_scans.saturating_add(1);
         refill(bucket, now, rate, burst);
         if bucket.tokens >= burst {
             idle.push((key.clone(), bucket.last_used));
         }
     }
-    idle.sort_by_key(|(_, last_used)| *last_used);
+    idle.sort_unstable_by_key(|(_, last_used)| *last_used);
     for (key, _) in idle {
-        if buckets.len() < max_keys {
+        if state.buckets.len() < max_keys {
             break;
         }
-        buckets.remove(&key);
+        state.buckets.remove(&key);
     }
 }
 
@@ -1056,5 +1065,75 @@ mod tests {
             Outcome::Respond(_)
         ));
         assert_eq!(handler.limiter.bucket_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn several_idle_buckets_evict_the_oldest_last_use_exactly() {
+        let clock = Arc::new(ManualClock::new());
+        let handler = config(
+            Arc::clone(&clock),
+            serde_json::json!({"rate": "1r/s", "burst": 1, "max_keys": 4}),
+        );
+
+        assert!(matches!(
+            outcome(&handler, "oldest").await,
+            Outcome::Continue(_)
+        ));
+        clock.advance(Duration::from_secs(1));
+        assert!(matches!(
+            outcome(&handler, "middle").await,
+            Outcome::Continue(_)
+        ));
+        clock.advance(Duration::from_secs(1));
+        assert!(matches!(
+            outcome(&handler, "newest").await,
+            Outcome::Continue(_)
+        ));
+        clock.advance(Duration::from_secs(1));
+        assert!(matches!(
+            outcome(&handler, "victim").await,
+            Outcome::Continue(_)
+        ));
+        clock.advance(Duration::from_secs(1));
+        assert!(matches!(
+            outcome(&handler, "attacker").await,
+            Outcome::Continue(_)
+        ));
+
+        let state = handler.limiter.state.lock().unwrap();
+        assert!(!state.buckets.contains_key("oldest"));
+        assert!(state.buckets.contains_key("middle"));
+        assert!(state.buckets.contains_key("newest"));
+        assert!(state.buckets.contains_key("victim"));
+    }
+
+    #[tokio::test]
+    async fn active_capacity_flood_has_bounded_eviction_scans() {
+        let clock = Arc::new(ManualClock::new());
+        let handler = config(
+            Arc::clone(&clock),
+            serde_json::json!({"rate": "0.000001r/s", "burst": 1, "max_keys": 8}),
+        );
+        for i in 0..8 {
+            assert!(matches!(
+                outcome(&handler, &format!("active-{i}")).await,
+                Outcome::Continue(_)
+            ));
+        }
+
+        let before = handler.limiter.state.lock().unwrap().eviction_scans;
+        for i in 0..1000 {
+            assert!(matches!(
+                outcome(&handler, &format!("flood-{i}")).await,
+                Outcome::Respond(_)
+            ));
+        }
+        let state = handler.limiter.state.lock().unwrap();
+        assert_eq!(
+            state.eviction_scans - before,
+            8 * 1000,
+            "every flood key performs at most the bounded 64-entry scan; here only 8 buckets exist"
+        );
+        assert_eq!(state.buckets.len(), 8);
     }
 }
