@@ -200,6 +200,35 @@ async fn unix_http_listeners_apply_modes_and_plain_default() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn duplicate_normalized_http_unix_path_with_different_modes_is_rejected() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("shared.sock");
+    let config = Config::from_value(serde_json::json!({
+        "admin": {"disabled": true},
+        "apps": {"http": {"servers": {
+            "srv0": {
+                "listen": [format!("unix/{}|0200", path.display())],
+                "routes": [{"handle": [{"handler": "static_response", "body": "first"}]}]
+            },
+            "srv1": {
+                "listen": [format!("unix/{}|0600", path.display())],
+                "routes": [{"handle": [{"handler": "static_response", "body": "second"}]}]
+            }
+        }}}
+    }))
+    .expect("test config decodes");
+    let store = Arc::new(GenerationStore::with_builtin_registry());
+    let error = store
+        .load(config)
+        .expect_err("two modes for one normalized HTTP Unix socket must be rejected");
+    assert!(
+        error.to_string().contains(&path.display().to_string()),
+        "error should name the shared normalized socket: {error}"
+    );
+}
+
 #[tokio::test]
 async fn unmatched_configured_listener_falls_back_to_binding() {
     // One inherited descriptor claims the first listener; the second has no inherited socket and

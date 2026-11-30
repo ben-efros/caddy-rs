@@ -981,7 +981,7 @@ impl Validator<'_> {
             }
         }
 
-        let mut listeners: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut listeners: BTreeMap<String, &str> = BTreeMap::new();
         for (server_name, server) in &http.servers {
             let server_path = format!("apps.http.servers.{server_name}");
             if server.listen.is_empty() {
@@ -1037,12 +1037,25 @@ impl Validator<'_> {
                         }
                     }
                 }
-                if let Some(previous) = listeners.insert(listen.as_str(), server_name) {
-                    return Err(Error::invalid(
-                        format!("{server_path}.listen[{index}]"),
+                let listener_key = if parsed.network == crate::Network::Unix {
+                    format!("unix\0{}", parsed.address)
+                } else {
+                    listen.clone()
+                };
+                if let Some(previous) = listeners.insert(listener_key, server_name) {
+                    let reason = if parsed.network == crate::Network::Unix {
+                        format!(
+                            "duplicate listener `{listen}`: normalized Unix socket path `{}` is already used by server `{previous}`",
+                            parsed.address
+                        )
+                    } else {
                         format!(
                             "duplicate listener `{listen}`: already used by server `{previous}`"
-                        ),
+                        )
+                    };
+                    return Err(Error::invalid(
+                        format!("{server_path}.listen[{index}]"),
+                        reason,
                     ));
                 }
             }
@@ -1994,6 +2007,26 @@ mod tests {
         .unwrap();
         let error = validate_config(&config, &registry()).expect_err("duplicate listener");
         assert!(error.to_string().contains("already used by server `srv0`"));
+    }
+
+    #[test]
+    fn rejects_duplicate_normalized_http_unix_listener_across_modes() {
+        let config = Config::from_value(serde_json::json!({
+            "apps": {"http": {"servers": {
+                "srv0": {"listen": ["unix//tmp/shared.sock|0200"], "routes": []},
+                "srv1": {"listen": ["unix//tmp/shared.sock|0600"], "routes": []}
+            }}}
+        }))
+        .unwrap();
+        let error = validate_config(&config, &registry())
+            .expect_err("normalized Unix path collision must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("apps.http.servers.srv1.listen[0]"),
+            "{message}"
+        );
+        assert!(message.contains("/tmp/shared.sock"), "{message}");
+        assert!(message.contains("normalized Unix socket path"), "{message}");
     }
 
     #[test]
