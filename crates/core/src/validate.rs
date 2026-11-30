@@ -1957,6 +1957,33 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_http_unix_modes_with_located_listen_error() {
+        for listen in [
+            "unix//run/admin.sock|0400",
+            "unix//run/admin.sock|0100",
+            "unix//run/admin.sock|0522",
+            "unix//run/admin.sock|abc",
+            "unix//run/admin.sock|0600|0700",
+        ] {
+            let config = Config::from_value(serde_json::json!({
+                "apps": {"http": {"servers": {"srv0": {
+                    "listen": [listen],
+                    "routes": []
+                }}}}
+            }))
+            .expect("model decodes");
+            let error = validate_config(&config, &registry())
+                .expect_err("invalid HTTP Unix mode must fail");
+            let message = error.to_string();
+            assert!(
+                message.contains("apps.http.servers.srv0.listen[0]"),
+                "{listen}: {message}"
+            );
+            assert!(message.contains("mode suffix"), "{listen}: {message}");
+        }
+    }
+
+    #[test]
     fn rejects_duplicate_listener_across_servers() {
         let config = Config::from_value(serde_json::json!({
             "apps": {"http": {"servers": {

@@ -157,6 +157,49 @@ async fn inherited_unix_socket_is_served_without_rebinding() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_http_listeners_apply_modes_and_plain_default() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+
+    for (filename, suffix, expected) in [
+        ("http-0200.sock", "|0200", 0o200),
+        ("http-0600.sock", "|0600", 0o600),
+        ("http-default.sock", "", 0o200),
+    ] {
+        let path = directory.path().join(filename);
+        let listen = format!("unix/{}{}", path.display(), suffix);
+        let store = store_with(config(std::slice::from_ref(&listen), filename));
+        let mut runtime = ServerRuntime::new(Arc::clone(&store));
+        runtime.apply().await.expect("HTTP Unix listener applies");
+
+        for _ in 0..500 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(path.exists(), "HTTP Unix socket {listen} was not bound");
+        let mode = std::fs::metadata(&path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, expected,
+            "HTTP Unix listen {listen} should apply mode {expected:o}"
+        );
+        let response = unix_get(&path).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "HTTP Unix listener {listen} should serve requests: {response:?}"
+        );
+        runtime.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn unmatched_configured_listener_falls_back_to_binding() {
     // One inherited descriptor claims the first listener; the second has no inherited socket and

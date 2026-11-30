@@ -368,6 +368,7 @@ pub(crate) async fn bind(
         }
         Network::Unix => {
             let path = address.address.clone();
+            let fresh = inherited.is_none();
             let listener = match inherited {
                 Some(socket) => {
                     if !matches!(socket.local(), LocalSocket::Unix(_)) {
@@ -397,6 +398,13 @@ pub(crate) async fn bind(
                     UnixListener::bind(&path).map_err(|error| Error::bind(configured, error))?
                 }
             };
+            let mode = address.unix_mode.unwrap_or(0o200);
+            if let Err(error) = set_unix_socket_permissions(std::path::Path::new(&path), mode) {
+                if fresh {
+                    let _ = std::fs::remove_file(&path);
+                }
+                return Err(Error::bind(configured, error));
+            }
             let (shutdown, receiver) = watch::channel(false);
             let (force, force_receiver) = watch::channel(false);
             let tracker = Arc::new(ConnectionTracker::default());
@@ -3136,10 +3144,10 @@ impl Drop for AdminSocketPath {
     }
 }
 
-/// Set the admin Unix socket permissions parsed from Caddy's optional mode suffix.
+/// Set Unix socket permissions parsed from Caddy's optional mode suffix.
 ///
 /// Plain `unix/<path>` uses Caddy's `0200` default. An explicit `|<octal mode>` suffix replaces it.
-fn set_admin_socket_permissions(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+fn set_unix_socket_permissions(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
@@ -3159,7 +3167,7 @@ async fn bind_admin_unix(
     }
     let listener =
         UnixListener::bind(socket_path).map_err(|error| Error::bind(configured, error))?;
-    if let Err(error) = set_admin_socket_permissions(socket_path, mode) {
+    if let Err(error) = set_unix_socket_permissions(socket_path, mode) {
         let _ = std::fs::remove_file(socket_path);
         return Err(Error::bind(configured, error));
     }
