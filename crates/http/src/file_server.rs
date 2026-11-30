@@ -2137,6 +2137,8 @@ fn finish_opened(file: std::fs::File) -> std::io::Result<Opened> {
 
 #[cfg(not(unix))]
 async fn open_regular_path(path: &Path) -> std::io::Result<Opened> {
+    #[cfg(test)]
+    run_before_open_hook(path);
     let mut options = fs::OpenOptions::new();
     options.read(true);
     let file = match options.open(path).await {
