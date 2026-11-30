@@ -247,22 +247,22 @@ impl Matcher for PathMatcher {
         let path = request.path();
         self.patterns.iter().any(|pattern| {
             // Caddy: `matchPattern = repl.ReplaceAll(matchPattern, "")` in MatchPath.
-            let pattern = request.replace_all(pattern).to_ascii_lowercase();
+            let pattern = request.replace_all(pattern);
             if pattern == "*" {
                 return true;
             }
-            let merge_slashes = !pattern.contains("//");
+            let pattern_normalized = normalize_match_path(&pattern);
+            let merge_slashes = !pattern_normalized.contains("//");
             // A '%' in the pattern means that part of the path is compared in raw/escaped space
             // (Caddy: `if strings.Contains(matchPattern, "%")` in MatchPath.matches).
-            if pattern.contains('%') {
-                let escaped = normalize_match_backslashes(path);
+            if pattern_normalized.contains('%') {
+                let escaped = normalize_match_path(path);
                 let escaped = clean_match_path(&escaped, merge_slashes);
-                match_pattern_with_escape_sequence(&escaped, &pattern)
+                match_pattern_with_escape_sequence(&escaped, &pattern_normalized)
             } else {
-                let decoded =
-                    normalize_match_backslashes(&percent_decode(path)).to_ascii_lowercase();
+                let decoded = normalize_match_path(&percent_decode(path));
                 let cleaned = clean_match_path(&decoded, merge_slashes);
-                caddy_path_match(&pattern, &cleaned)
+                caddy_path_match(&pattern_normalized, &cleaned)
             }
         })
     }
@@ -1824,11 +1824,13 @@ pub fn glob_match(pattern: &str, value: &str, case_insensitive: bool) -> bool {
     p == pattern.len()
 }
 
-/// Normalize decoded and escaped backslashes before MatchPath comparison.
-fn normalize_match_backslashes(path: &str) -> String {
+fn normalize_match_path(path: &str) -> String {
     path.replace('\\', "/")
         .replace("%5c", "%2f")
         .replace("%5C", "%2f")
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn clean_match_path(path: &str, merge_slashes: bool) -> String {
@@ -1905,7 +1907,10 @@ fn caddy_path_match(pattern: &str, path: &str) -> bool {
 /// span starting at an escape sequence cannot swallow a percent-encoded separator (`%2f`) and
 /// over-match a `path` pattern (a matcher-integrity/access-control bypass).
 fn match_pattern_with_escape_sequence(escaped_path: &str, match_pattern: &str) -> bool {
-    let escaped_path = escaped_path.to_ascii_lowercase();
+    let escaped_path = escaped_path
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect::<String>();
     let escaped_path = escaped_path.as_str();
     let path = escaped_path.as_bytes();
     let pattern = match_pattern.as_bytes();
@@ -2202,9 +2207,17 @@ mod tests {
     }
 
     #[test]
+    fn path_matcher_unicode_case_is_folded() {
+        let matcher = PathMatcher {
+            patterns: vec!["/ünïcode/*".to_string()],
+        };
+        assert!(matcher.matches(&request("/Ünïcode/a.txt", "example.com")));
+    }
+
+    #[test]
     fn escaped_path_pattern_matches_normalized_encoded_backslash() {
         assert_eq!(
-            normalize_match_backslashes("/private%5csecret/a.txt"),
+            normalize_match_path("/private%5csecret/a.txt"),
             "/private%2fsecret/a.txt"
         );
         let matcher = PathMatcher {
