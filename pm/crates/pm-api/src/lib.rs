@@ -122,7 +122,8 @@ pub struct ApiState {
     /// One-time token `POST /auth/setup` must present in `X-Setup-Token`. `None` (the library
     /// default, used by tests) keeps the loopback-only guard as the sole check; the daemon always
     /// sets one when no administrator exists, so a restart cannot be raced by a local caller.
-    setup_token: Option<Arc<str>>,
+    setup_token: Option<Arc<std::sync::RwLock<Option<Arc<str>>>>>,
+    setup_token_path: Option<Arc<std::path::Path>>,
 }
 
 impl ApiState {
@@ -137,13 +138,22 @@ impl ApiState {
             bootstrap_window: false,
             login_limiter: Arc::new(crate::auth::LoginLimiter::new()),
             setup_token: None,
+            setup_token_path: None,
         }
     }
 
     /// Require `token` in the `X-Setup-Token` header of `POST /auth/setup`.
     #[must_use]
     pub fn with_setup_token(mut self, token: String) -> Self {
-        self.setup_token = Some(Arc::from(token));
+        self.setup_token = Some(Arc::new(std::sync::RwLock::new(Some(Arc::from(token)))));
+        self
+    }
+
+    /// Configure a setup token and the one-time 0600 file that delivers it.
+    #[must_use]
+    pub fn with_setup_token_file(mut self, token: String, path: std::path::PathBuf) -> Self {
+        self.setup_token = Some(Arc::new(std::sync::RwLock::new(Some(Arc::from(token)))));
+        self.setup_token_path = Some(Arc::from(path));
         self
     }
 
@@ -820,7 +830,32 @@ async fn auth_setup_handler(
     headers: HeaderMap,
     Json(request): Json<SetupRequest>,
 ) -> Result<(StatusCode, Json<CreateUserResponse>), ApiError> {
-    if let Some(expected) = &state.setup_token {
+    // Once any administrator exists, setup is replay/second-admin creation and always answers 409,
+    // even if the original setup token has since been invalidated or is absent.
+    if !state
+        .authn
+        .list_users()
+        .await
+        .map_err(|error| ApiError::Internal(format!("failed to inspect the user store: {error}")))?
+        .is_empty()
+    {
+        return Err(ApiError::Conflict(
+            "first-run setup is already complete".to_owned(),
+        ));
+    }
+
+    if let Some(expected_slot) = &state.setup_token {
+        let expected_guard = expected_slot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let expected = match expected_guard.as_deref() {
+            Some(token) => token,
+            None => {
+                return Err(ApiError::Unauthorized(
+                    "first-run setup token has already been used".to_owned(),
+                ))
+            }
+        };
         let presented = headers
             .get("x-setup-token")
             .and_then(|value| value.to_str().ok())
@@ -828,9 +863,14 @@ async fn auth_setup_handler(
         // An empty configured token must never match (a missing header reads as empty).
         if expected.is_empty() || !caddy_rs_authn::secrets_match(expected, presented) {
             return Err(ApiError::Unauthorized(
-                "first-run setup requires the setup token printed at daemon start-up".to_owned(),
+                "first-run setup requires the setup token from the daemon data directory"
+                    .to_owned(),
             ));
         }
+    } else {
+        return Err(ApiError::Unauthorized(
+            "first-run setup requires the setup token from the daemon data directory".to_owned(),
+        ));
     }
     let (user, token_pair) = state
         .authn
@@ -848,6 +888,15 @@ async fn auth_setup_handler(
             }
             other => auth::internal_error(other),
         })?;
+
+    if let Some(expected_slot) = &state.setup_token {
+        *expected_slot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        if let Some(path) = &state.setup_token_path {
+            let _ = std::fs::remove_file(path.as_ref());
+        }
+    }
 
     Ok((
         StatusCode::CREATED,

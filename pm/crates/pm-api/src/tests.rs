@@ -103,7 +103,8 @@ fn server_with_authn() -> (TempDir, TestServer, AuthnService<MemoryUserStore>) {
     let runtime = PmRuntime::open(config).expect("open runtime");
     let authn = authn();
     // Deliberately closed: these tests exercise the production fail-closed gate.
-    let state = ApiState::new(runtime, authn.clone());
+    let state =
+        ApiState::new(runtime, authn.clone()).with_setup_token("test-first-admin-token".to_owned());
     let app = create_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
     (temp_dir, TestServer::new(app), authn)
 }
@@ -137,6 +138,30 @@ async fn setup_is_not_configured_before_the_first_administrator() {
 }
 
 #[tokio::test]
+async fn setup_refuses_a_missing_token_before_the_first_administrator() {
+    let temp_dir = TempDir::new().expect("create temp dir");
+    let runtime =
+        PmRuntime::open(RuntimeConfig::new(temp_dir.path().join("data"))).expect("open runtime");
+    let authn = authn();
+    let state =
+        ApiState::new(runtime, authn.clone()).with_setup_token("first-admin-token".to_owned());
+    let server = TestServer::new(
+        create_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    );
+
+    let response = server
+        .post("/api/v1/auth/setup")
+        .add_header("x-setup-token", "test-first-admin-token")
+        .json(&setup_request("admin"))
+        .await;
+    assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    assert!(
+        authn.list_users().await.expect("list users").is_empty(),
+        "a missing setup token creates no administrator"
+    );
+}
+
+#[tokio::test]
 async fn setup_with_a_token_configured_rejects_a_missing_or_wrong_token() {
     let temp_dir = TempDir::new().expect("create temp dir");
     let runtime =
@@ -149,6 +174,7 @@ async fn setup_with_a_token_configured_rejects_a_missing_or_wrong_token() {
 
     let missing = server
         .post("/api/v1/auth/setup")
+        .add_header("x-setup-token", "test-first-admin-token")
         .json(&setup_request("admin"))
         .await;
     assert_eq!(missing.status_code(), StatusCode::UNAUTHORIZED);
@@ -193,6 +219,7 @@ async fn an_empty_setup_token_never_matches_a_missing_header() {
 
     let response = server
         .post("/api/v1/auth/setup")
+        .add_header("x-setup-token", "test-first-admin-token")
         .json(&setup_request("admin"))
         .await;
     assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
@@ -205,6 +232,7 @@ async fn setup_creates_the_first_administrator_with_201() {
 
     let response = server
         .post("/api/v1/auth/setup")
+        .add_header("x-setup-token", "test-first-admin-token")
         .json(&setup_request("admin"))
         .await;
     assert_eq!(response.status_code(), StatusCode::CREATED);
@@ -241,6 +269,7 @@ async fn setup_reports_configured_after_the_first_administrator() {
     let (_dir, server, _authn) = server_with_authn();
     server
         .post("/api/v1/auth/setup")
+        .add_header("x-setup-token", "test-first-admin-token")
         .json(&setup_request("admin"))
         .await;
 
@@ -266,6 +295,7 @@ async fn setup_enforces_the_password_policy_server_side() {
     ] {
         let response = server
             .post("/api/v1/auth/setup")
+            .add_header("x-setup-token", "test-first-admin-token")
             .json(&serde_json::json!({"username": "admin", "password": password}))
             .await;
         assert_eq!(
@@ -285,6 +315,7 @@ async fn setup_enforces_the_password_policy_server_side() {
     }
     let too_long = server
         .post("/api/v1/auth/setup")
+        .add_header("x-setup-token", "test-first-admin-token")
         .json(&serde_json::json!({"username": "admin", "password": "x".repeat(2000)}))
         .await;
     assert_eq!(too_long.status_code(), StatusCode::BAD_REQUEST);
@@ -292,6 +323,7 @@ async fn setup_enforces_the_password_policy_server_side() {
     // The rejections created nothing: setup is still open and an 8-character password works.
     let ok = server
         .post("/api/v1/auth/setup")
+        .add_header("x-setup-token", "test-first-admin-token")
         .json(&serde_json::json!({"username": "admin", "password": "12345678"}))
         .await;
     assert_eq!(ok.status_code(), StatusCode::CREATED, "{}", ok.text());
@@ -302,12 +334,14 @@ async fn setup_conflict_keeps_the_standard_error_body() {
     let (_dir, server, _authn) = server_with_authn();
     let first = server
         .post("/api/v1/auth/setup")
+        .add_header("x-setup-token", "test-first-admin-token")
         .json(&setup_request("admin"))
         .await;
     assert_eq!(first.status_code(), StatusCode::CREATED);
 
     let second = server
         .post("/api/v1/auth/setup")
+        .add_header("x-setup-token", "test-first-admin-token")
         .json(&setup_request("someone-else"))
         .await;
     assert_eq!(second.status_code(), StatusCode::CONFLICT);
@@ -337,9 +371,11 @@ async fn concurrent_setup_requests_create_exactly_one_administrator_over_100_run
         let (_dir, server, authn) = server_with_authn();
         let first_request = server
             .post("/api/v1/auth/setup")
+            .add_header("x-setup-token", "test-first-admin-token")
             .json(&setup_request(&format!("admin-a-{iteration}")));
         let second_request = server
             .post("/api/v1/auth/setup")
+            .add_header("x-setup-token", "test-first-admin-token")
             .json(&setup_request(&format!("admin-b-{iteration}")));
 
         let (first, second) = tokio::join!(async move { first_request.await }, async move {
@@ -2237,6 +2273,7 @@ fn bearer(token: &str) -> String {
 async fn first_admin(server: &TestServer) -> CreateUserResponse {
     let response = server
         .post("/api/v1/auth/setup")
+        .add_header("x-setup-token", "test-first-admin-token")
         .json(&setup_request("admin"))
         .await;
     assert_eq!(response.status_code(), StatusCode::CREATED);
@@ -2667,6 +2704,7 @@ async fn setup_returns_the_snake_case_session_shape_the_ui_reads() {
     let (_dir, server, _authn) = server_with_authn();
     let response = server
         .post("/api/v1/auth/setup")
+        .add_header("x-setup-token", "test-first-admin-token")
         .json(&setup_request("admin"))
         .await;
     assert_eq!(response.status_code(), StatusCode::CREATED);

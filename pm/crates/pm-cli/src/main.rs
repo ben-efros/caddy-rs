@@ -1123,6 +1123,33 @@ async fn issue_setup_token(store: &MemoryUserStore) -> Option<String> {
     (!has_administrator).then(caddy_rs_authn::generate_setup_token)
 }
 
+#[cfg(unix)]
+fn write_setup_token_file(data_dir: &Path, token: &str) -> Result<PathBuf, CliError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let pm_dir = data_dir.join("pm");
+    std::fs::create_dir_all(&pm_dir)?;
+    let path = pm_dir.join("first-admin.setup-token");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true).mode(0o600);
+    let mut file = options.open(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    use std::io::Write;
+    file.write_all(token.as_bytes())?;
+    file.sync_all()?;
+    Ok(path)
+}
+
+#[cfg(not(unix))]
+fn write_setup_token_file(data_dir: &Path, token: &str) -> Result<PathBuf, CliError> {
+    let pm_dir = data_dir.join("pm");
+    std::fs::create_dir_all(&pm_dir)?;
+    let path = pm_dir.join("first-admin.setup-token");
+    std::fs::write(&path, token.as_bytes())?;
+    Ok(path)
+}
+
 async fn bootstrap_admin(
     authn: &AuthnService<MemoryUserStore>,
     store: &MemoryUserStore,
@@ -1267,17 +1294,22 @@ async fn serve(global: GlobalArgs, args: ServeArgs) -> Result<(), CliError> {
     // With no administrator, first-run setup additionally requires a one-time token (printed once
     // below). Without it, every restart (the user store is in memory) would let the first local
     // caller, or a same-host reverse proxy sending `Host: localhost`, become administrator.
-    let mut state = ApiState::new(runtime, authn)
+    let mut state = ApiState::new(runtime.clone(), authn)
         .with_applier(applier)
         .with_inventory(inventory);
     if let Some(setup_token) = issue_setup_token(&authn_store).await {
-        warn!(
-            setup_token = %setup_token,
-            "no administrator exists: POST /api/v1/auth/setup requires this token in the \
-             X-Setup-Token header (valid until the first administrator is created or the daemon \
-             restarts)"
+        let setup_token_path = write_setup_token_file(&runtime.config().data_dir, &setup_token)
+            .map_err(|error| {
+                CliError::Anyhow(anyhow::anyhow!(
+                    "failed to write first-admin setup token file: {error}"
+                ))
+            })?;
+        info!(
+            setup_token_file = %setup_token_path.display(),
+            "no administrator exists: read the first-admin setup token from this 0600 file; \
+             POST /api/v1/auth/setup requires X-Setup-Token"
         );
-        state = state.with_setup_token(setup_token);
+        state = state.with_setup_token_file(setup_token, setup_token_path);
     }
 
     // Build the router.
@@ -2574,6 +2606,63 @@ mod tests {
             issue_setup_token(&store).await.is_none(),
             "once an administrator exists setup needs no token (it answers 409)"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_token_file_is_owner_only_and_never_contains_a_log_line() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let token = caddy_rs_authn::generate_setup_token();
+        let path = write_setup_token_file(dir.path(), &token).expect("write setup token");
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("read mode")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::info!(
+            setup_token_file = %path.display(),
+            "no administrator exists: setup token is read from this file"
+        );
+        drop(_guard);
+
+        let output = String::from_utf8(capture.0.lock().unwrap().clone()).expect("UTF-8 log");
+        assert!(
+            !output.contains(&token),
+            "tracing output must never contain the setup secret"
+        );
+        assert!(output.contains(&path.display().to_string()));
     }
 
     #[tokio::test]
