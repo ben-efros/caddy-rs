@@ -2010,8 +2010,6 @@ async fn open_regular(path: &Path, root: &Path) -> std::io::Result<Opened> {
             }
         }
     }
-    #[cfg(test)]
-    run_before_open_hook(path);
     #[cfg(unix)]
     {
         return open_regular_unix(path, root).await;
@@ -2024,6 +2022,23 @@ async fn open_regular(path: &Path, root: &Path) -> std::io::Result<Opened> {
 
 #[cfg(unix)]
 async fn open_regular_unix(path: &Path, root: &Path) -> std::io::Result<Opened> {
+    let path = path.to_owned();
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || open_regular_unix_sync(&path, &root))
+        .await
+        .map_err(join_error_to_io)?
+}
+
+#[cfg(unix)]
+fn join_error_to_io(error: tokio::task::JoinError) -> std::io::Error {
+    std::io::Error::other(format!("blocked file-server open task failed: {error}"))
+}
+
+#[cfg(unix)]
+fn open_regular_unix_sync(path: &Path, root: &Path) -> std::io::Result<Opened> {
+    #[cfg(test)]
+    run_before_open_hook(path);
+
     use nix::fcntl::OFlag;
     use nix::sys::stat::Mode;
 
@@ -2299,49 +2314,20 @@ async fn browse_html(
     let mut names: Vec<(String, bool, Option<String>, Option<SystemTime>)>;
     #[cfg(unix)]
     {
-        let Some(mut entries) = open_browse_directory(root, site_root).await? else {
+        let Some(entries) = open_browse_directory(
+            root,
+            site_root,
+            options.reveal_symlinks,
+            options.plain_time_format.is_some(),
+        )
+        .await?
+        else {
             return Ok(None);
         };
-        names = Vec::new();
-        use nix::dir::Type;
-        let mut directory_entries = Vec::new();
-        for entry in entries.iter() {
-            let entry = entry.map_err(|error| Error::Io(std::io::Error::from(error)))?;
-            directory_entries.push((entry.file_name().to_owned(), entry.file_type()));
-        }
-        for (entry_name, entry_type) in directory_entries {
-            let name = entry_name.to_string_lossy().to_string();
-            let path = root.join(&name);
-            if is_hidden(&path.to_string_lossy()) {
-                continue;
-            }
-            let is_dir = entry_type == Some(Type::Directory);
-            let is_symlink = entry_type == Some(Type::Symlink);
-            let symlink_target = if is_symlink && options.reveal_symlinks {
-                nix::fcntl::readlinkat(&entries, entry_name.as_c_str())
-                    .ok()
-                    .map(|target| target.to_string_lossy().to_string())
-            } else {
-                None
-            };
-            let modified = if options.plain_time_format.is_some() {
-                nix::sys::stat::fstatat(
-                    &entries,
-                    entry_name.as_c_str(),
-                    nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-                )
-                .ok()
-                .and_then(|stat| {
-                    SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(
-                        stat.st_mtime as u64,
-                        stat.st_mtime_nsec as u32,
-                    ))
-                })
-            } else {
-                None
-            };
-            names.push((name, is_dir, symlink_target, modified));
-        }
+        names = entries
+            .into_iter()
+            .filter(|(name, _, _, _)| !is_hidden(&root.join(name).to_string_lossy()))
+            .collect();
     }
     #[cfg(not(unix))]
     {
@@ -2416,28 +2402,49 @@ async fn browse_html(
 }
 
 #[cfg(unix)]
-async fn open_browse_directory(root: &Path, site_root: &Path) -> Result<Option<nix::dir::Dir>> {
+async fn open_browse_directory(
+    root: &Path,
+    site_root: &Path,
+    reveal_symlinks: bool,
+    plain_time_format: bool,
+) -> Result<Option<Vec<(String, bool, Option<String>, Option<SystemTime>)>>> {
+    let root = root.to_owned();
+    let site_root = site_root.to_owned();
+    let opened = tokio::task::spawn_blocking(move || {
+        open_browse_directory_sync(&root, &site_root, reveal_symlinks, plain_time_format)
+    })
+    .await
+    .map_err(join_error_to_io)?;
+    Ok(opened.map_err(Error::Io)?)
+}
+
+#[cfg(unix)]
+fn open_browse_directory_sync(
+    root: &Path,
+    site_root: &Path,
+    reveal_symlinks: bool,
+    plain_time_format: bool,
+) -> std::io::Result<Option<Vec<(String, bool, Option<String>, Option<SystemTime>)>>> {
     #[cfg(test)]
     run_before_browse_open_hook(root);
 
     use nix::fcntl::OFlag;
     use nix::sys::stat::Mode;
+
     let relative = root.strip_prefix(site_root).map_err(|_| {
-        Error::Io(std::io::Error::new(
+        std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "browse path escapes file-server root",
-        ))
+        )
     })?;
     let root_fd = nix::fcntl::open(
         site_root,
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
         Mode::empty(),
-    )
-    .map_err(|error| Error::Io(std::io::Error::from(error)))?;
+    )?;
     if relative.as_os_str().is_empty() {
-        return nix::dir::Dir::from_fd(root_fd)
-            .map(Some)
-            .map_err(|error| Error::Io(std::io::Error::from(error)));
+        let mut entries = nix::dir::Dir::from_fd(root_fd).map_err(std::io::Error::from)?;
+        return collect_browse_entries(&mut entries, root, reveal_symlinks, plain_time_format);
     }
 
     #[cfg(target_os = "linux")]
@@ -2449,21 +2456,78 @@ async fn open_browse_directory(root: &Path, site_root: &Path) -> Result<Option<n
         for _ in 0..16 {
             match openat2(&root_fd, relative, how) {
                 Ok(fd) => {
-                    return nix::dir::Dir::from_fd(fd)
-                        .map(Some)
-                        .map_err(|error| Error::Io(std::io::Error::from(error)));
+                    let mut entries = nix::dir::Dir::from_fd(fd).map_err(std::io::Error::from)?;
+                    return collect_browse_entries(
+                        &mut entries,
+                        root,
+                        reveal_symlinks,
+                        plain_time_format,
+                    );
                 }
                 Err(nix::errno::Errno::EAGAIN) | Err(nix::errno::Errno::EINTR) => continue,
                 Err(nix::errno::Errno::ENOSYS) | Err(nix::errno::Errno::EPERM) => break,
                 Err(nix::errno::Errno::ELOOP)
                 | Err(nix::errno::Errno::ENOTDIR)
                 | Err(nix::errno::Errno::EXDEV) => return Ok(None),
-                Err(error) => return Err(Error::Io(std::io::Error::from(error))),
+                Err(error) => return Err(std::io::Error::from(error)),
             }
         }
     }
 
-    open_browse_component_walk(root_fd, relative).map_err(Error::Io)
+    match open_browse_component_walk(root_fd, relative)? {
+        Some(mut entries) => {
+            collect_browse_entries(&mut entries, root, reveal_symlinks, plain_time_format)
+        }
+        None => Ok(None),
+    }
+}
+
+#[cfg(unix)]
+fn collect_browse_entries(
+    entries: &mut nix::dir::Dir,
+    _root: &Path,
+    reveal_symlinks: bool,
+    plain_time_format: bool,
+) -> std::io::Result<Option<Vec<(String, bool, Option<String>, Option<SystemTime>)>>> {
+    use nix::dir::Type;
+    use nix::fcntl::AtFlags;
+
+    let mut names = Vec::new();
+    let mut directory_entries = Vec::new();
+    for entry in entries.iter() {
+        let entry = entry.map_err(std::io::Error::from)?;
+        directory_entries.push((entry.file_name().to_owned(), entry.file_type()));
+    }
+    for (entry_name, entry_type) in directory_entries {
+        let name = entry_name.to_string_lossy().to_string();
+        let is_dir = entry_type == Some(Type::Directory);
+        let is_symlink = entry_type == Some(Type::Symlink);
+        let symlink_target = if is_symlink && reveal_symlinks {
+            nix::fcntl::readlinkat(&mut *entries, entry_name.as_c_str())
+                .ok()
+                .map(|target| target.to_string_lossy().to_string())
+        } else {
+            None
+        };
+        let modified = if plain_time_format {
+            nix::sys::stat::fstatat(
+                &mut *entries,
+                entry_name.as_c_str(),
+                AtFlags::AT_SYMLINK_NOFOLLOW,
+            )
+            .ok()
+            .and_then(|stat| {
+                SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(
+                    stat.st_mtime as u64,
+                    stat.st_mtime_nsec as u32,
+                ))
+            })
+        } else {
+            None
+        };
+        names.push((name, is_dir, symlink_target, modified));
+    }
+    Ok(Some(names))
 }
 
 #[cfg(unix)]
