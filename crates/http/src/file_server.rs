@@ -520,7 +520,7 @@ impl FileServerHandler {
         // handle's `fstat`, and the bytes are read from the same handle, so a file swapped after
         // the path checks cannot be served under another file's validators, and a final symlink
         // swapped in is refused by the open itself (`O_NOFOLLOW`).
-        let (original_file, original_metadata) = match open_regular(filename).await {
+        let (original_file, original_metadata) = match open_regular(filename, root).await {
             Ok(Opened::Regular(file, metadata)) => (file, metadata),
             Ok(Opened::Symlink) => return Ok(forbidden()),
             Ok(Opened::NotRegular) => return self.not_found(request),
@@ -556,7 +556,7 @@ impl FileServerHandler {
                     "403 Forbidden",
                 )));
             }
-            let (sidecar_file, info) = match open_regular(&sidecar).await {
+            let (sidecar_file, info) = match open_regular(&sidecar, root).await {
                 Ok(Opened::Regular(file, metadata)) => (file, metadata),
                 Ok(Opened::Symlink) => return Ok(forbidden()),
                 Ok(Opened::NotRegular) | Err(_) => continue,
@@ -609,7 +609,7 @@ impl FileServerHandler {
             .to_string();
         if etag.is_empty() && !self.etag_file_extensions.is_empty() {
             if let Some(from_file) =
-                read_etag_sidecar(&representation, &self.etag_file_extensions).await?
+                read_etag_sidecar(&representation, root, &self.etag_file_extensions).await?
             {
                 etag = from_file;
             }
@@ -1222,14 +1222,18 @@ async fn path_contains_symlink(path: &Path, root: &Path) -> Result<bool> {
 const MAX_ETAG_SIDECAR: u64 = 1024;
 
 /// Read an ETag from a sidecar file (`etag_file_extensions`), removing newlines like Caddy.
-async fn read_etag_sidecar(filename: &Path, suffixes: &[String]) -> Result<Option<String>> {
+async fn read_etag_sidecar(
+    filename: &Path,
+    root: &Path,
+    suffixes: &[String],
+) -> Result<Option<String>> {
     use tokio::io::AsyncReadExt;
     for suffix in suffixes {
         let candidate = PathBuf::from(format!("{}{suffix}", filename.display()));
         // Opened like the served file: a symlinked or special sidecar is ignored (never followed),
         // and at most `MAX_ETAG_SIDECAR + 1` bytes are read; a longer one is ignored too.
         let read = async {
-            let Opened::Regular(file, _) = open_regular(&candidate).await? else {
+            let Opened::Regular(file, _) = open_regular(&candidate, root).await? else {
                 return Ok(None);
             };
             let mut bytes = Vec::new();
@@ -1968,18 +1972,11 @@ enum Opened {
     Symlink,
 }
 
-/// Open `path` for reading. The path's own `lstat` type is checked first, so a special file
-/// (device, FIFO, socket) or symlink is never opened at all. On unix the open then uses
-/// `O_NOFOLLOW` (a symlink swapped in after [`path_contains_symlink`] fails instead of being
-/// followed) and `O_NONBLOCK` (a FIFO swapped in cannot hang the open); the handle's `fstat` is
-/// re-checked to be a regular file.
-///
-/// Residual: `O_NOFOLLOW` covers only the last component; an intermediate directory swapped for a
-/// symlink inside the same window is not caught by the open. Closing that needs
-/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` or a per-component `openat` walk (for example
-/// via `rustix`, present in the lock file only as a transitive dependency); this crate does not
-/// add a direct dependency for it. Exploiting it needs write access inside the web root.
-async fn open_regular(path: &Path) -> std::io::Result<Opened> {
+/// Open `path` for reading. On Linux it is resolved relative to `root` with openat2
+/// (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) or, when openat2 is unavailable, a
+/// descriptor-relative component walk. Other Unix platforms retain the existing lstat plus
+/// final-component `O_NOFOLLOW` behavior; non-Unix uses path-based opens.
+async fn open_regular(path: &Path, root: &Path) -> std::io::Result<Opened> {
     if let Ok(link) = fs::symlink_metadata(path).await {
         let kind = link.file_type();
         if kind.is_symlink() {
@@ -1991,10 +1988,106 @@ async fn open_regular(path: &Path) -> std::io::Result<Opened> {
     }
     #[cfg(test)]
     run_before_open_hook(path);
+    #[cfg(unix)]
+    {
+        return open_regular_unix(path, root).await;
+    }
+    #[cfg(not(unix))]
+    {
+        open_regular_path(path).await
+    }
+}
+
+#[cfg(unix)]
+async fn open_regular_unix(path: &Path, root: &Path) -> std::io::Result<Opened> {
+    use nix::fcntl::{openat2, OFlag, OpenHow, ResolveFlag};
+    use nix::sys::stat::Mode;
+
+    let relative = path.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path escapes file-server root",
+        )
+    })?;
+    let root_fd = nix::fcntl::open(
+        root,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+
+    #[cfg(target_os = "linux")]
+    if !force_open_fallback() {
+        let how = OpenHow::new()
+            .flags(OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)
+            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
+        match openat2(&root_fd, relative, how) {
+            Ok(fd) => return finish_opened(std::fs::File::from(fd)),
+            Err(nix::errno::Errno::ENOSYS) | Err(nix::errno::Errno::EPERM) => {}
+            Err(error)
+                if error == nix::errno::Errno::ELOOP
+                    || error == nix::errno::Errno::ENOTDIR
+                    || error == nix::errno::Errno::EXDEV =>
+            {
+                return Ok(Opened::Symlink);
+            }
+            Err(error) => return Err(std::io::Error::from(error)),
+        }
+    }
+
+    open_regular_component_walk(root_fd, relative)
+}
+
+#[cfg(unix)]
+fn open_regular_component_walk(
+    root_fd: std::os::fd::OwnedFd,
+    relative: &Path,
+) -> std::io::Result<Opened> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::Mode;
+    use std::os::fd::OwnedFd;
+
+    let mut current: OwnedFd = root_fd;
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "path contains an unsafe component",
+            ));
+        };
+        let final_component = components.peek().is_none();
+        let flags = if final_component {
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC
+        } else {
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+        };
+        match openat(&current, name, flags, Mode::empty()) {
+            Ok(fd) => current = fd,
+            Err(error)
+                if error == nix::errno::Errno::ELOOP || error == nix::errno::Errno::ENOTDIR =>
+            {
+                return Ok(Opened::Symlink);
+            }
+            Err(error) => return Err(std::io::Error::from(error)),
+        }
+    }
+    finish_opened(std::fs::File::from(current))
+}
+
+#[cfg(unix)]
+fn finish_opened(file: std::fs::File) -> std::io::Result<Opened> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Ok(Opened::NotRegular);
+    }
+    Ok(Opened::Regular(tokio::fs::File::from_std(file), metadata))
+}
+
+#[cfg(not(unix))]
+async fn open_regular_path(path: &Path) -> std::io::Result<Opened> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = match options.open(path).await {
         Ok(file) => file,
         Err(error) if is_symlink_refusal(&error) => return Ok(Opened::Symlink),
@@ -2042,6 +2135,20 @@ type OpenHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 #[cfg(test)]
 static BEFORE_OPEN_HOOKS: std::sync::Mutex<Vec<(PathBuf, OpenHook)>> =
     std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, target_os = "linux"))]
+static FORCE_OPEN_FALLBACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(test, target_os = "linux"))]
+fn force_open_fallback() -> bool {
+    FORCE_OPEN_FALLBACK.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+fn force_open_fallback() -> bool {
+    false
+}
 
 #[cfg(test)]
 fn run_before_open_hook(path: &Path) {
@@ -2565,6 +2672,39 @@ mod tests {
             .push((path, std::sync::Arc::new(hook)));
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn forced_fallback_walk_refuses_swapped_intermediate_symlink() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"TOP SECRET").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let served = nested.join("file.txt");
+        std::fs::write(&served, b"public").unwrap();
+        let target = nested.clone();
+        install_open_hook(served.clone(), move || {
+            std::fs::rename(&target, target.with_file_name("nested-old")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &target).unwrap();
+        });
+
+        let handler = handler(dir.path()).await;
+        FORCE_OPEN_FALLBACK.store(true, std::sync::atomic::Ordering::SeqCst);
+        let outcome = handler
+            .handle(make_request(Method::GET, "/nested/file.txt"))
+            .await;
+        FORCE_OPEN_FALLBACK.store(false, std::sync::atomic::Ordering::SeqCst);
+        let leaked = matches!(
+            &outcome,
+            Ok(Outcome::Respond(response)) if response.body.starts_with(b"TOP")
+        );
+        assert!(!leaked, "fallback walk read the secret outside the root");
+        let Ok(Outcome::Respond(response)) = outcome else {
+            panic!("expected a response");
+        };
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
+    }
+
     /// SEC-MEDIUM-HTTP B2 review: the symlink policy is checked on the path, so a regular file
     /// swapped for a symlink between that check and the `open` must still be refused (the open
     /// itself must not follow a final symlink), not served from outside the root.
@@ -2589,6 +2729,39 @@ mod tests {
             Ok(Outcome::Respond(response)) if response.body.starts_with(b"TOP")
         );
         assert!(!leaked, "a symlink swapped in after the check was followed");
+        let Ok(Outcome::Respond(response)) = outcome else {
+            panic!("expected a response");
+        };
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
+    }
+
+    /// Replacing an intermediate directory after validation must not let the open follow the
+    /// replacement symlink outside the site root.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn intermediate_directory_swapped_to_outside_symlink_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"TOP SECRET").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let served = nested.join("file.txt");
+        std::fs::write(&served, b"public").unwrap();
+        let target = nested.clone();
+        install_open_hook(served.clone(), move || {
+            std::fs::rename(&target, target.with_file_name("nested-old")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &target).unwrap();
+        });
+
+        let handler = handler(dir.path()).await;
+        let outcome = handler
+            .handle(make_request(Method::GET, "/nested/file.txt"))
+            .await;
+        let leaked = matches!(
+            &outcome,
+            Ok(Outcome::Respond(response)) if response.body.starts_with(b"TOP")
+        );
+        assert!(!leaked, "secret outside the root was read");
         let Ok(Outcome::Respond(response)) = outcome else {
             panic!("expected a response");
         };

@@ -60,6 +60,7 @@ maxminddb = "0.33.0"
 # (no unsafe code; the crate stays `forbid(unsafe_code)`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
+nix = { version = "0.32.0", features = ["fs"] }
 
 [dev-dependencies]
 caddy-rs-config = { workspace = true }
