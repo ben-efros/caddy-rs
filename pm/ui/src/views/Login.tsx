@@ -119,7 +119,14 @@ export function Login(): JSX.Element {
           {configured ? null : (
             <div className="form-group">
               <label htmlFor="setupToken">Setup token</label>
-              <input id="setupToken" name="setupToken" autoComplete="off" required />
+              <input
+                id="setupToken"
+                name="setupToken"
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                required
+              />
               <span className="form-hint">
                 Read from the 0600 file <code>&lt;PM_DATA_DIR&gt;/pm/first-admin.setup-token</code>.
               </span>

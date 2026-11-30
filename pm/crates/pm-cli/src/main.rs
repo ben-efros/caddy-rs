@@ -2124,6 +2124,38 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn setup_token_rename_failure_removes_temporary_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let pm_dir = dir.path().join("pm");
+        std::fs::create_dir(&pm_dir).unwrap();
+        std::fs::set_permissions(&pm_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // A directory at the destination makes rename(temp, destination) fail. The writer must
+        // remove the protected temporary file rather than leave the secret on disk.
+        std::fs::create_dir(pm_dir.join("first-admin.setup-token")).unwrap();
+        let error = write_setup_token_file(dir.path(), "cleanup-me").unwrap_err();
+        assert!(error.to_string().contains("atomically install"));
+
+        let leftovers: Vec<_> = std::fs::read_dir(&pm_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".first-admin.setup-token.tmp-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary setup-token file was left behind"
+        );
+    }
+
     /// Assert a unit line has exactly one `key=` label and return its value.
     ///
     /// This exists because the older helper stripped the prefix and then discarded the next token
