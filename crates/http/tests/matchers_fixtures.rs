@@ -339,3 +339,30 @@ async fn normalized_path_guard_cannot_be_bypassed_in_front_of_file_server() {
         );
     }
 }
+
+#[tokio::test]
+async fn percent_encoded_backslash_cannot_bypass_private_path_guard() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let private = directory.path().join("private").join("secret");
+    std::fs::create_dir_all(&private).expect("creates private secret directory");
+    std::fs::write(private.join("a.txt"), b"secret").expect("writes fixture");
+
+    let routes = json!([
+        {"match": [{"path": ["/private/secret/*"]}],
+         "handle": [{"handler": "static_response", "status_code": 403, "body": "blocked"}]},
+        {"handle": [{"handler": "file_server", "root": directory.path().to_string_lossy(), "hide": []}]}
+    ]);
+    let router = RouterBuilder::new()
+        .build(routes.as_array().unwrap())
+        .expect("guarded file-server routes construct");
+
+    let response = router
+        .handle(request("/private%5csecret/a.txt"))
+        .await
+        .expect("serves");
+    assert_eq!(
+        response.status,
+        http::StatusCode::FORBIDDEN,
+        "encoded backslash bypassed /private/secret/*"
+    );
+}

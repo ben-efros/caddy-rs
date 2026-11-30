@@ -258,7 +258,7 @@ impl Matcher for PathMatcher {
                 let escaped = clean_match_path(path, merge_slashes);
                 match_pattern_with_escape_sequence(&escaped, &pattern)
             } else {
-                let decoded = percent_decode(path).to_ascii_lowercase();
+                let decoded = percent_decode(path).replace('\\', "/").to_ascii_lowercase();
                 let cleaned = clean_match_path(&decoded, merge_slashes);
                 caddy_path_match(&pattern, &cleaned)
             }
