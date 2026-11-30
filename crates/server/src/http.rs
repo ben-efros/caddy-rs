@@ -223,6 +223,9 @@ pub(crate) async fn serve_internal_h3(
     sni: Option<String>,
     access_log: Option<Arc<AccessLogContext>>,
 ) -> ServedResponse {
+    let mut parts = parts;
+    // HTTP/3 alias filtering happens before body-limit decisions and routing.
+    limits.filter_headers(&mut parts.headers);
     let limit = limits.max_request_body_size;
     let path = parts.uri.path().to_string();
     let declared_length = declared_content_length(&parts.headers);
@@ -439,6 +442,9 @@ pub(crate) async fn serve_request_with_automatic_upgradable(
         }
     }
     let (mut parts, body) = request.into_parts();
+    // Filter at the protocol boundary, before body-limit checks or routing.
+    // This protects every handler, including FastCGI/CGI and error routes.
+    limits.filter_headers(&mut parts.headers);
     if extended_connect {
         // Caddy's prepareRequest equivalent: give the HTTP/1.1 upstream client a WebSocket upgrade
         // request. The h2 request body is empty (bytes arrive on the upgraded stream after the 2xx
