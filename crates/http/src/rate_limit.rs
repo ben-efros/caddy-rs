@@ -131,12 +131,14 @@ struct Bucket {
     last_refill: Instant,
     last_used: Instant,
     touch_tick: u64,
+    idle_due: Option<Instant>,
 }
 
 #[derive(Debug)]
 struct LimiterState {
     buckets: HashMap<String, Bucket>,
     lru: BTreeMap<(Instant, u64, String), ()>,
+    idle_due: BTreeMap<(Instant, String), ()>,
     next_tick: u64,
     eviction_scans: usize,
 }
@@ -176,6 +178,7 @@ impl TokenBucketLimiter {
             state: Mutex::new(LimiterState {
                 buckets: HashMap::new(),
                 lru: BTreeMap::new(),
+                idle_due: BTreeMap::new(),
                 next_tick: 0,
                 eviction_scans: 0,
             }),
@@ -207,11 +210,14 @@ impl TokenBucketLimiter {
         let old_touch = state
             .buckets
             .get(&key_owned)
-            .map(|bucket| (bucket.last_used, bucket.touch_tick));
-        if let Some((old_last_used, old_tick)) = old_touch {
+            .map(|bucket| (bucket.last_used, bucket.touch_tick, bucket.idle_due));
+        if let Some((old_last_used, old_tick, old_idle_due)) = old_touch {
             state
                 .lru
                 .remove(&(old_last_used, old_tick, key_owned.clone()));
+            if let Some(due) = old_idle_due {
+                state.idle_due.remove(&(due, key_owned.clone()));
+            }
         }
         state.next_tick = state.next_tick.wrapping_add(1);
         let touch_tick = state.next_tick;
@@ -220,12 +226,19 @@ impl TokenBucketLimiter {
             last_refill: now,
             last_used: now,
             touch_tick,
+            idle_due: None,
         });
         refill(bucket, now, rate, burst);
         bucket.last_used = now;
         bucket.touch_tick = touch_tick;
+        bucket.idle_due = None;
         let admission = if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
+            let deficit = (burst - bucket.tokens).max(0.0);
+            if deficit > 0.0 {
+                let due = now + Duration::from_secs_f64(deficit / rate);
+                bucket.idle_due = Some(due);
+            }
             Admission {
                 allowed: true,
                 retry_after: Duration::ZERO,
@@ -239,6 +252,9 @@ impl TokenBucketLimiter {
                 retry_after: Duration::from_secs_f64(seconds),
             }
         };
+        if let Some(due) = bucket.idle_due {
+            state.idle_due.insert((due, key_owned.clone()), ());
+        }
         state.lru.insert((now, touch_tick, key_owned), ());
         admission
     }
@@ -273,26 +289,32 @@ fn evict_idle_buckets(
     burst: f64,
     max_keys: usize,
 ) {
-    const MAX_ORDERED_CHECKS: usize = 64;
-    let oldest = state
-        .lru
+    const MAX_ORDERED_CHECKS: usize = 128;
+    let due_entries = state
+        .idle_due
         .keys()
         .take(MAX_ORDERED_CHECKS)
         .cloned()
         .collect::<Vec<_>>();
-    for (last_used, touch_tick, key) in oldest {
+    for (idle_due, key) in due_entries {
+        if idle_due > now {
+            break;
+        }
         state.eviction_scans = state.eviction_scans.saturating_add(1);
         let Some(bucket) = state.buckets.get_mut(&key) else {
-            state.lru.remove(&(last_used, touch_tick, key));
+            state.idle_due.remove(&(idle_due, key.clone()));
             continue;
         };
-        if bucket.last_used != last_used || bucket.touch_tick != touch_tick {
-            state.lru.remove(&(last_used, touch_tick, key.clone()));
+        if bucket.idle_due != Some(idle_due) {
+            state.idle_due.remove(&(idle_due, key.clone()));
             continue;
         }
         refill(bucket, now, rate, burst);
         if bucket.tokens >= burst {
-            state.lru.remove(&(last_used, touch_tick, key.clone()));
+            state.idle_due.remove(&(idle_due, key.clone()));
+            state
+                .lru
+                .remove(&(bucket.last_used, bucket.touch_tick, key.clone()));
             state.buckets.remove(&key);
             if state.buckets.len() < max_keys {
                 return;
@@ -1158,6 +1180,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refilled_bucket_beyond_oldest_64_is_evicted() {
+        let clock = Arc::new(ManualClock::new());
+        let handler = config(
+            Arc::clone(&clock),
+            serde_json::json!({"rate": "1r/s", "burst": 10, "max_keys": 128}),
+        );
+
+        for i in 0..128 {
+            assert!(matches!(
+                outcome(&handler, &format!("bucket-{i}")).await,
+                Outcome::Continue(_)
+            ));
+        }
+        for i in 0..64 {
+            for _ in 0..10 {
+                let _ = outcome(&handler, &format!("bucket-{i}")).await;
+            }
+        }
+        clock.advance(Duration::from_secs(10));
+
+        assert!(matches!(
+            outcome(&handler, "new-key").await,
+            Outcome::Continue(_)
+        ));
+        let state = handler.limiter.state.lock().unwrap();
+        assert!(state.buckets.len() <= 128);
+    }
+
+    #[tokio::test]
     async fn lru_index_stays_consistent_after_insert_touch_and_evict() {
         let clock = Arc::new(ManualClock::new());
         let handler = config(
@@ -1208,8 +1259,8 @@ mod tests {
         let state = handler.limiter.state.lock().unwrap();
         assert_eq!(
             state.eviction_scans - before,
-            8 * 1000,
-            "every flood key performs at most the bounded 64-entry scan; here only 8 buckets exist"
+            0,
+            "active buckets have no due entries, so the due-index path performs zero scans"
         );
         assert_eq!(state.buckets.len(), 8);
     }
