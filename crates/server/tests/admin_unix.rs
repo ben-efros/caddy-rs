@@ -111,6 +111,50 @@ async fn unix_admin_serves_the_api_and_the_socket_is_removed_on_shutdown() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_admin_applies_explicit_octal_modes_and_plain_default() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+
+    for (filename, suffix, expected) in [
+        ("admin-0200.sock", "|0200", 0o200),
+        ("admin-0600.sock", "|0600", 0o600),
+    ] {
+        let path = directory.path().join(filename);
+        let configured = format!("unix/{}{}", path.display(), suffix);
+        let (_store, runtime) = runtime_with_admin(serde_json::json!({"listen": configured})).await;
+        wait_for_socket(&path).await;
+        let mode = std::fs::metadata(&path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, expected,
+            "suffix {suffix} should set mode {expected:o}"
+        );
+        runtime.shutdown().await;
+    }
+
+    let plain_path = directory.path().join("admin-default.sock");
+    let plain_configured = format!("unix/{}", plain_path.display());
+    let (_store, runtime) =
+        runtime_with_admin(serde_json::json!({"listen": plain_configured})).await;
+    wait_for_socket(&plain_path).await;
+    let mode = std::fs::metadata(&plain_path)
+        .expect("socket metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o200,
+        "plain Unix admin listen uses Caddy's 0200 default"
+    );
+    runtime.shutdown().await;
+}
+
 #[tokio::test]
 async fn reload_from_unix_to_tcp_removes_the_socket() {
     let directory = tempfile::tempdir().expect("temporary directory");

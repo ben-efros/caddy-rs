@@ -1,7 +1,7 @@
 //! Integration tests for the Unix-domain-socket admin listener.
 //!
 //! Covers the acceptance matrix for `admin.listen: "unix/<absolute path>"`: the admin API answers
-//! over the socket, the socket is owner-only, requests without an `Origin` header are allowed,
+//! over the socket, the socket uses Caddy's owner-write-only default, requests without an `Origin` header are allowed,
 //! reload and stop work through the socket, TCP<->Unix transitions clean up socket files, and
 //! concurrent requests are served.
 
@@ -124,7 +124,10 @@ async fn socket_file_is_owner_only() {
         .permissions()
         .mode()
         & 0o777;
-    assert_eq!(mode, 0o600, "admin socket is owner-only, got {mode:o}");
+    assert_eq!(
+        mode, 0o200,
+        "admin socket uses Caddy's 0200 default, got {mode:o}"
+    );
     runtime.shutdown().await;
 }
 

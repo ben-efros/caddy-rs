@@ -44,6 +44,8 @@ pub struct ListenAddr {
     pub network: Network,
     /// Address portion: `host:port` for TCP/UDP, filesystem path for Unix.
     pub address: String,
+    /// Explicit Unix socket mode suffix, if present.
+    pub unix_mode: Option<u32>,
 }
 
 impl ListenAddr {
@@ -64,12 +66,39 @@ impl ListenAddr {
 
         match network {
             Network::Unix => {
-                if !address.starts_with('/') {
+                let (path, explicit_mode) = if let Some((path, mode)) = address.rsplit_once('|') {
+                    if path.is_empty() {
+                        return Err("unix socket mode suffix has an empty path".to_string());
+                    }
+                    if mode.is_empty() {
+                        return Err("unix socket mode suffix is empty".to_string());
+                    }
+                    if !mode.bytes().all(|byte| matches!(byte, b'0'..=b'7')) {
+                        return Err(format!(
+                            "unsupported Unix socket mode suffix `|{mode}`; expected an octal mode"
+                        ));
+                    }
+                    let mode = u32::from_str_radix(mode, 8).map_err(|_| {
+                        format!(
+                            "unsupported Unix socket mode suffix `|{mode}`; expected an octal mode"
+                        )
+                    })?;
+                    if mode > 0o777 {
+                        return Err(format!(
+                            "unsupported Unix socket mode suffix `|{mode:o}`; mode exceeds 0777"
+                        ));
+                    }
+                    (path, Some(mode))
+                } else {
+                    (address, None)
+                };
+                if !path.starts_with('/') {
                     return Err("unix socket path must be absolute".to_string());
                 }
                 Ok(Self {
                     network,
-                    address: address.to_string(),
+                    address: path.to_string(),
+                    unix_mode: explicit_mode,
                 })
             }
             Network::Tcp | Network::Udp => {
@@ -77,6 +106,7 @@ impl ListenAddr {
                 Ok(Self {
                     network,
                     address: address.to_string(),
+                    unix_mode: None,
                 })
             }
         }
@@ -157,7 +187,11 @@ impl fmt::Display for ListenAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.network {
             Network::Tcp => f.write_str(&self.address),
-            _ => write!(f, "{}/{}", self.network, self.address),
+            Network::Udp => write!(f, "{}/{}", self.network, self.address),
+            Network::Unix => match self.unix_mode {
+                Some(mode) => write!(f, "unix/{}|{mode:04o}", self.address),
+                None => write!(f, "unix/{}", self.address),
+            },
         }
     }
 }
@@ -188,6 +222,27 @@ mod tests {
         for input in ["", "localhost", "tcp/", "unix/relative.sock", "[::1]"] {
             let err = ListenAddr::parse(input).expect_err(input);
             assert!(!err.is_empty(), "reason for {input}");
+        }
+    }
+
+    #[test]
+    fn parses_unix_socket_modes_and_rejects_malformed_suffixes() {
+        let owner_write = ListenAddr::parse("unix//run/admin.sock|0200").unwrap();
+        assert_eq!(owner_write.address, "/run/admin.sock");
+        assert_eq!(owner_write.unix_mode, Some(0o200));
+
+        let owner_rw = ListenAddr::parse("unix//run/admin.sock|0600").unwrap();
+        assert_eq!(owner_rw.address, "/run/admin.sock");
+        assert_eq!(owner_rw.unix_mode, Some(0o600));
+
+        for input in [
+            "unix//run/admin.sock|",
+            "unix//run/admin.sock|abc",
+            "unix//run/admin.sock|0888",
+            "unix//run/admin.sock|1000",
+        ] {
+            let err = ListenAddr::parse(input).expect_err(input);
+            assert!(err.contains("mode suffix"), "{input}: {err}");
         }
     }
 

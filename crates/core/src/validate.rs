@@ -3321,6 +3321,27 @@ mod tests {
     }
 
     #[test]
+    fn accepts_admin_unix_socket_octal_modes_and_rejects_malformed_suffixes() {
+        for listen in ["unix//run/admin.sock|0200", "unix//run/admin.sock|0600"] {
+            let config = Config::from_value(serde_json::json!({ "admin": { "listen": listen } }))
+                .expect("model decodes");
+            validate_config(&config, &registry())
+                .unwrap_or_else(|error| panic!("valid mode {listen}: {error}"));
+        }
+
+        for listen in [
+            "unix//run/admin.sock|",
+            "unix//run/admin.sock|abc",
+            "unix//run/admin.sock|0888",
+            "unix//run/admin.sock|1000",
+        ] {
+            let message = admin_listen_error(listen);
+            assert!(message.contains("admin.listen"), "{listen}: {message}");
+            assert!(message.contains("mode suffix"), "{listen}: {message}");
+        }
+    }
+
+    #[test]
     fn rejects_admin_unix_socket_path_with_missing_parent() {
         let message = admin_listen_error("unix//nonexistent-caddy-admin-dir/caddy-admin.sock");
         assert!(message.contains("admin.listen"), "{message}");
