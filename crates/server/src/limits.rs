@@ -683,8 +683,13 @@ fn should_keep_header(
             return true;
         };
         let normalized = name.to_ascii_lowercase();
-        for (entry_name, _) in entries {
-            if normalized == entry_name.replace(separator, "-") {
+        for (entry_name, is_prefix_glob) in entries {
+            if *is_prefix_glob {
+                let hyphen_prefix = entry_name.replace(separator, "-");
+                if normalized.starts_with(&hyphen_prefix) {
+                    return false;
+                }
+            } else if normalized == entry_name.replace(separator, "-") {
                 return false;
             }
         }
@@ -1089,6 +1094,17 @@ mod tests {
             &allowlist_dot_glob,
             '.'
         )); // underscore not in dot list
+    }
+
+    #[test]
+    fn should_drop_hyphen_variant_of_allowlist_glob() {
+        let underscore = Some(vec![("webhook_".to_string(), true)]);
+        assert!(!should_keep_header("Webhook-User", &underscore, '_'));
+        assert!(should_keep_header("Good-Header", &underscore, '_'));
+
+        let dot = Some(vec![("webhook.".to_string(), true)]);
+        assert!(!should_keep_header("Webhook-Foo", &dot, '.'));
+        assert!(should_keep_header("Good-Header", &dot, '.'));
     }
 
     #[test]

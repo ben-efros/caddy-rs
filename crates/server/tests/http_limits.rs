@@ -114,6 +114,45 @@ async fn oversized_content_length_body_returns_413() {
 }
 
 #[tokio::test]
+async fn oversized_body_413_never_exposes_alias_to_error_route_placeholder() {
+    let mut stream_server = serde_json::json!({
+        "listen": ["127.0.0.1:0"],
+        "max_request_body_size": 8,
+        "routes": [{"handle": [{"handler": "static_response", "body": "ok"}]}]
+    });
+    let mut http = serde_json::json!({"servers": {"srv0": stream_server}});
+    http["http_port"] = serde_json::json!(0);
+    let config = Config::from_value(serde_json::json!({
+        "admin": {"disabled": true},
+        "apps": {"http": http}
+    }))
+    .expect("test config decodes");
+    let store = Arc::new(GenerationStore::with_builtin_registry());
+    store.load(config).expect("test config validates");
+    let mut runtime = ServerRuntime::new(store);
+    runtime.apply().await.expect("runtime applies");
+    let address = runtime.listener_address("127.0.0.1:0").expect("listener");
+
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    stream
+        .write_all(
+            b"POST / HTTP/1.1\r\n\
+              Host: example.com\r\n\
+              Content-Length: 64\r\n\
+              Remote_user: admin\r\n\
+              \r\n\
+              0123456789012345678901234567890123456789012345678901234567890123",
+        )
+        .await
+        .expect("write");
+    let response = read_until_close(&mut stream, Duration::from_secs(2)).await;
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 413"), "{response:?}");
+    assert!(!response.contains("admin"), "{response:?}");
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn oversized_chunked_body_returns_413() {
     let (_store, runtime, address) = start(serde_json::json!({
         "max_request_body_size": 8
@@ -328,6 +367,68 @@ async fn http1_and_h2c_share_one_listener() {
     let (status, body) = http_request(address, "GET", "/", None).await;
     assert_eq!(status, 200);
     assert_eq!(body, Bytes::from_static(b"ok"));
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn h2_alias_header_is_hidden_from_matchers_and_placeholders() {
+    let mut server = serde_json::json!({
+        "listen": ["127.0.0.1:0"],
+        "routes": [
+            {
+                "match": [{"header": {"Remote_user": ["*"]}}],
+                "handle": [{"handler": "static_response", "body": "matched"}]
+            },
+            {
+                "handle": [{
+                    "handler": "static_response",
+                    "body": "alias={http.request.header.Remote_User};good={http.request.header.Good-Header}"
+                }]
+            }
+        ]
+    });
+    server["expected_underscore_headers"] = serde_json::json!(["other_header"]);
+    let mut http = serde_json::json!({"servers": {"srv0": server}});
+    http["http_port"] = serde_json::json!(0);
+    let config = Config::from_value(serde_json::json!({
+        "admin": {"disabled": true},
+        "apps": {"http": http}
+    }))
+    .expect("test config decodes");
+    let store = Arc::new(GenerationStore::with_builtin_registry());
+    store.load(config).expect("test config validates");
+    let mut runtime = ServerRuntime::new(store);
+    runtime.apply().await.expect("runtime applies");
+    let address = runtime
+        .listener_address("127.0.0.1:0")
+        .expect("listener is bound");
+
+    let stream = TcpStream::connect(address).await.expect("h2 connect");
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .expect("h2c prior-knowledge handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = hyper::Request::builder()
+        .method("GET")
+        .uri(format!("http://{address}/"))
+        .header(http::header::HOST, "example.com")
+        .header("Remote_User", "spoof")
+        .header("Good-Header", "kept")
+        .body(Full::<Bytes>::new(Bytes::new()))
+        .expect("valid h2 request");
+    let response = sender.send_request(request).await.expect("h2 request");
+    assert_eq!(response.status(), 200);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("h2 body")
+        .to_bytes();
+    assert_eq!(body, Bytes::from_static(b"alias=;good=kept"));
 
     runtime.shutdown().await;
 }
