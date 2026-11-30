@@ -235,10 +235,17 @@ impl ServerLimits {
     pub(crate) fn filter_headers(&self, headers: &mut http::HeaderMap) {
         let names: Vec<http::HeaderName> = headers.keys().cloned().collect();
         for name in names {
-            let keep_underscore =
-                should_keep_header(name.as_str(), &self.expected_underscore_headers, '_');
-            let keep_dot = should_keep_header(name.as_str(), &self.expected_dot_headers, '.');
-            if !keep_underscore || !keep_dot {
+            let keep = if name.as_str().contains('_') && name.as_str().contains('.') {
+                false
+            } else if name.as_str().contains('_') {
+                should_keep_header(name.as_str(), &self.expected_underscore_headers, '_')
+            } else if name.as_str().contains('.') {
+                should_keep_header(name.as_str(), &self.expected_dot_headers, '.')
+            } else {
+                should_keep_header(name.as_str(), &self.expected_underscore_headers, '_')
+                    && should_keep_header(name.as_str(), &self.expected_dot_headers, '.')
+            };
+            if !keep {
                 headers.remove(&name);
             } else if (name.as_str().contains('_') || name.as_str().contains('.'))
                 && headers.get_all(&name).iter().count() != 1
@@ -676,8 +683,19 @@ fn should_keep_header(
     allowlist: &Option<Vec<(String, bool)>>,
     separator: char,
 ) -> bool {
-    // Hyphenated names without this alias separator are ordinary headers and must remain.
-    // They are only deleted when they are the hyphenated variant of an allowlisted alias.
+    // Cross-list names and mixed separator names are never matched by this
+    // allowlist. The two lists remain independent.
+    let normalized = name.to_ascii_lowercase();
+    if separator == '_' {
+        if normalized.contains('.') {
+            return false;
+        }
+    } else if normalized.contains('_') {
+        return false;
+    }
+
+    // Hyphenated names without an alias separator are ordinary headers unless
+    // they are an exact or prefix-glob hyphenated variant of this allowlist.
     if !name.contains(separator) {
         let Some(entries) = allowlist else {
             return true;

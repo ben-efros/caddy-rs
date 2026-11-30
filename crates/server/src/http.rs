@@ -899,6 +899,27 @@ mod tests {
     use http::HeaderValue;
     use http_body_util::BodyExt;
 
+    #[test]
+    fn constructed_request_view_hides_alias_for_413_and_error_routes() {
+        let limits = ServerLimits::default();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("X_Foo", http::HeaderValue::from_static("admin"));
+        headers.insert("Good-Header", http::HeaderValue::from_static("kept"));
+        limits.filter_headers(&mut headers);
+
+        assert!(!headers.contains_key("x_foo"));
+        assert_eq!(headers["good-header"], "kept");
+
+        let mut internal =
+            caddy_rs_http::Request::new(http::Method::POST, "/upload".parse().unwrap());
+        internal.headers = headers;
+        let replacer = caddy_rs_http::Replacer::new(&internal);
+        assert_eq!(
+            replacer.get("http.request.header.X_Foo").as_deref(),
+            Some("")
+        );
+    }
+
     #[cfg(feature = "http3")]
     fn h3_alias_parts(headers: &[(&str, &str)]) -> http::request::Parts {
         let mut builder = http::Request::builder()

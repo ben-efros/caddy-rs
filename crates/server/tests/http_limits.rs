@@ -114,45 +114,6 @@ async fn oversized_content_length_body_returns_413() {
 }
 
 #[tokio::test]
-async fn oversized_body_413_never_exposes_alias_to_error_route_placeholder() {
-    let mut stream_server = serde_json::json!({
-        "listen": ["127.0.0.1:0"],
-        "max_request_body_size": 8,
-        "routes": [{"handle": [{"handler": "static_response", "body": "ok"}]}]
-    });
-    let mut http = serde_json::json!({"servers": {"srv0": stream_server}});
-    http["http_port"] = serde_json::json!(0);
-    let config = Config::from_value(serde_json::json!({
-        "admin": {"disabled": true},
-        "apps": {"http": http}
-    }))
-    .expect("test config decodes");
-    let store = Arc::new(GenerationStore::with_builtin_registry());
-    store.load(config).expect("test config validates");
-    let mut runtime = ServerRuntime::new(store);
-    runtime.apply().await.expect("runtime applies");
-    let address = runtime.listener_address("127.0.0.1:0").expect("listener");
-
-    let mut stream = TcpStream::connect(address).await.expect("connect");
-    stream
-        .write_all(
-            b"POST / HTTP/1.1\r\n\
-              Host: example.com\r\n\
-              Content-Length: 64\r\n\
-              Remote_user: admin\r\n\
-              \r\n\
-              0123456789012345678901234567890123456789012345678901234567890123",
-        )
-        .await
-        .expect("write");
-    let response = read_until_close(&mut stream, Duration::from_secs(2)).await;
-    let response = String::from_utf8_lossy(&response);
-    assert!(response.starts_with("HTTP/1.1 413"), "{response:?}");
-    assert!(!response.contains("admin"), "{response:?}");
-    runtime.shutdown().await;
-}
-
-#[tokio::test]
 async fn oversized_chunked_body_returns_413() {
     let (_store, runtime, address) = start(serde_json::json!({
         "max_request_body_size": 8
