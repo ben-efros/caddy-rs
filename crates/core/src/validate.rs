@@ -93,11 +93,13 @@ pub fn validate_config(config: &Config, registry: &ModuleRegistry) -> Result<Val
                 validator.pki(pki)?;
             }
             if let Some(http) = &apps.http {
-                if let Some(http_admin_listen) = config
-                    .admin
-                    .as_ref()
-                    .and_then(|admin| admin.listen.as_ref())
-                {
+                if let Some(http_admin_listen) = config.admin.as_ref().and_then(|admin| {
+                    if admin.disabled {
+                        None
+                    } else {
+                        admin.listen.as_ref()
+                    }
+                }) {
                     if let Ok(admin_address) = crate::ListenAddr::parse(http_admin_listen) {
                         if admin_address.network == crate::Network::Unix {
                             let admin_path =
@@ -2096,6 +2098,62 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("admin.listen"), "{message}");
+    }
+
+    #[test]
+    fn allows_http_admin_cross_role_collision_when_admin_disabled() {
+        let config = Config::from_value(serde_json::json!({
+            "admin": {"disabled": true, "listen": "unix//tmp/shared.sock|0600"},
+            "apps": {"http": {"servers": {
+                "srv0": {"listen": ["unix//tmp/shared.sock|0200"], "routes": []}
+            }}}
+        }))
+        .unwrap();
+        validate_config(&config, &registry())
+            .expect("disabled admin listener must not participate in cross-role collision checks");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_cross_role_symlink_dot_dot_collision() {
+        use std::os::unix::fs::symlink;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("caddy-rs-cross-role-posix-{nanos}"));
+        std::fs::create_dir(&directory).expect("create temp directory");
+        let _cleanup = Cleanup(directory.clone());
+        let real = directory.join("real");
+        let nested = real.join("nested");
+        std::fs::create_dir_all(&nested).expect("create real nested directory");
+        let link = directory.join("link");
+        symlink(&nested, &link).expect("create symlink");
+        let aliased = link.join("..").join("app.sock");
+
+        let config = Config::from_value(serde_json::json!({
+            "admin": {"listen": format!("unix/{}|0600", aliased.display())},
+            "apps": {"http": {"servers": {
+                "srv0": {"listen": [format!("unix/{}|0200", real.join("app.sock").display())], "routes": []}
+            }}}
+        }))
+        .unwrap();
+        let error = validate_config(&config, &registry())
+            .expect_err("POSIX symlink and dot-dot alias must collide");
+        assert!(
+            error
+                .to_string()
+                .contains("apps.http.servers.srv0.listen[0]"),
+            "{error}"
+        );
     }
 
     #[test]

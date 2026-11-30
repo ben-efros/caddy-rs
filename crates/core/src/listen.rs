@@ -204,28 +204,29 @@ pub fn normalized_unix_socket_path(path: &str) -> String {
     use std::path::{Component, Path, PathBuf};
 
     let path = Path::new(path);
-    let mut lex = PathBuf::new();
-    for component in path.components() {
+    let components: Vec<Component<'_>> = path.components().collect();
+    let mut resolved = PathBuf::new();
+    for (index, component) in components.iter().enumerate() {
         match component {
-            Component::Prefix(prefix) => lex.push(prefix.as_os_str()),
-            Component::RootDir => lex.push(Path::new("/")),
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(Path::new("/")),
             Component::CurDir => {}
             Component::ParentDir => {
-                lex.pop();
+                resolved.pop();
             }
-            Component::Normal(name) => lex.push(name),
+            Component::Normal(name) => {
+                let candidate = resolved.join(name);
+                let is_final_name = index + 1 == components.len();
+                resolved = if is_final_name {
+                    candidate
+                } else {
+                    std::fs::canonicalize(&candidate).unwrap_or(candidate)
+                };
+            }
         }
     }
 
-    let parent = lex.parent().unwrap_or_else(|| Path::new("/"));
-    let name = lex.file_name();
-    if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
-        if let Some(name) = name {
-            return canonical_parent.join(name).to_string_lossy().into_owned();
-        }
-        return canonical_parent.to_string_lossy().into_owned();
-    }
-    lex.to_string_lossy().into_owned()
+    resolved.to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -320,5 +321,39 @@ mod tests {
             "dot and symlink-parent aliases must collide"
         );
         std::fs::remove_dir_all(directory).expect("cleanup temp directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_dot_dot_after_a_symlink_in_posix_order() {
+        use std::os::unix::fs::symlink;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("caddy-rs-listen-posix-{nanos}"));
+        std::fs::create_dir(&directory).expect("create temp directory");
+        let _cleanup = Cleanup(directory.clone());
+        let real = directory.join("real");
+        let nested = real.join("nested");
+        std::fs::create_dir_all(&nested).expect("create real nested directory");
+        let link = directory.join("link");
+        symlink(&nested, &link).expect("create symlink");
+
+        let aliased =
+            normalized_unix_socket_path(&link.join("..").join("app.sock").display().to_string());
+        let direct = normalized_unix_socket_path(&real.join("app.sock").display().to_string());
+        assert_eq!(
+            aliased, direct,
+            "POSIX resolves link before `..`, so {link:?}/../app.sock is {direct:?}"
+        );
     }
 }
