@@ -2172,6 +2172,10 @@ type OpenHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 static BEFORE_OPEN_HOOKS: std::sync::Mutex<Vec<(PathBuf, OpenHook)>> =
     std::sync::Mutex::new(Vec::new());
 
+#[cfg(test)]
+static BEFORE_BROWSE_OPEN_HOOKS: std::sync::Mutex<Vec<(PathBuf, OpenHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
 #[cfg(all(test, target_os = "linux"))]
 static FORCE_OPEN_FALLBACK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -2188,12 +2192,27 @@ fn force_open_fallback() -> bool {
 
 #[cfg(test)]
 fn run_before_open_hook(path: &Path) {
-    let hook = BEFORE_OPEN_HOOKS
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(hooked, _)| hooked == path)
-        .map(|(_, hook)| hook.clone());
+    let hook = {
+        let mut hooks = BEFORE_OPEN_HOOKS.lock().unwrap();
+        hooks
+            .iter()
+            .position(|(hooked, _)| hooked == path)
+            .map(|index| hooks.remove(index).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn run_before_browse_open_hook(path: &Path) {
+    let hook = {
+        let mut hooks = BEFORE_BROWSE_OPEN_HOOKS.lock().unwrap();
+        hooks
+            .iter()
+            .position(|(hooked, _)| hooked == path)
+            .map(|index| hooks.remove(index).1)
+    };
     if let Some(hook) = hook {
         hook();
     }
@@ -2399,7 +2418,7 @@ async fn browse_html(
 #[cfg(unix)]
 async fn open_browse_directory(root: &Path, site_root: &Path) -> Result<Option<nix::dir::Dir>> {
     #[cfg(test)]
-    run_before_open_hook(root);
+    run_before_browse_open_hook(root);
 
     use nix::fcntl::OFlag;
     use nix::sys::stat::Mode;
@@ -2837,6 +2856,13 @@ mod tests {
             .push((path, std::sync::Arc::new(hook)));
     }
 
+    fn install_browse_open_hook(path: PathBuf, hook: impl Fn() + Send + Sync + 'static) {
+        BEFORE_BROWSE_OPEN_HOOKS
+            .lock()
+            .unwrap()
+            .push((path, std::sync::Arc::new(hook)));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn browse_swapped_intermediate_directory_is_refused() {
@@ -2847,17 +2873,21 @@ mod tests {
         std::fs::create_dir(&nested).unwrap();
         std::fs::write(nested.join("public.txt"), b"public").unwrap();
         let target = nested.clone();
-        install_open_hook(nested.clone(), move || {
+        install_browse_open_hook(nested.clone(), move || {
             std::fs::rename(&target, target.with_file_name("nested-old")).unwrap();
             std::os::unix::fs::symlink(outside.path(), &target).unwrap();
         });
 
         let handler = configured_handler(dir.path(), serde_json::json!({"browse": true}));
         let response = respond(&handler, make_request(Method::GET, "/nested/")).await;
-        assert_ne!(
-            String::from_utf8_lossy(&response.body).contains("TOP SECRET"),
-            true,
-            "browse must not read the outside directory"
+        let body = String::from_utf8_lossy(&response.body);
+        assert!(
+            !body.contains("TOP SECRET"),
+            "browse listed outside content"
+        );
+        assert!(
+            !body.contains("secret.txt"),
+            "browse listed outside entries"
         );
         assert_eq!(response.status, StatusCode::FORBIDDEN);
     }
@@ -2957,6 +2987,89 @@ mod tests {
             panic!("expected a response");
         };
         assert_eq!(response.status, StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn index_candidate_intermediate_directory_swap_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("index.html"), b"OUTSIDE INDEX SECRET").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let candidate = nested.join("index.html");
+        let target = nested.clone();
+        install_open_hook(candidate.clone(), move || {
+            std::fs::rename(&target, target.with_file_name("nested-old")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &target).unwrap();
+        });
+        let handler = FileServerHandler::from_json(
+            &serde_json::json!({
+                "handler": "file_server",
+                "root": dir.path(),
+                "index_names": ["index.html"]
+            }),
+            "handler",
+        )
+        .unwrap();
+        let response = respond(&handler, make_request(Method::GET, "/nested/")).await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
+        assert!(!String::from_utf8_lossy(&response.body).contains("OUTSIDE INDEX SECRET"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn precompressed_sidecar_intermediate_directory_swap_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("side.txt.gz"), b"OUTSIDE GZIP SECRET").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("side.txt"), b"public").unwrap();
+        let candidate = nested.join("side.txt.gz");
+        let target = nested.clone();
+        install_open_hook(candidate.clone(), move || {
+            std::fs::rename(&target, target.with_file_name("nested-old")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &target).unwrap();
+        });
+        let handler = precompressed_handler(dir.path(), &["gzip"]).await;
+        let mut request = make_request(Method::GET, "/nested/side.txt");
+        request
+            .headers
+            .insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        let response = respond(&handler, request).await;
+        assert_ne!(
+            String::from_utf8_lossy(&response.body).contains("OUTSIDE GZIP SECRET"),
+            true
+        );
+        assert_ne!(header(&response, header::CONTENT_ENCODING), "gzip");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn etag_sidecar_intermediate_directory_swap_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("x.txt.etag"),
+            b"\"OUTSIDE-ETAG-SECRET\"",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("x.txt"), b"public").unwrap();
+        let candidate = nested.join("x.txt.etag");
+        let target = nested.clone();
+        install_open_hook(candidate.clone(), move || {
+            std::fs::rename(&target, target.with_file_name("nested-old")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &target).unwrap();
+        });
+        let response = respond(
+            &etag_handler(dir.path()),
+            make_request(Method::GET, "/nested/x.txt"),
+        )
+        .await;
+        assert_ne!(header(&response, header::ETAG), "\"OUTSIDE-ETAG-SECRET\"");
     }
 
     /// The validators (ETag, Content-Length) must describe the file that is actually served, taken
