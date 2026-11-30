@@ -118,6 +118,25 @@ fn setup_request(username: &str) -> SetupRequest {
 }
 
 #[tokio::test]
+async fn fresh_instance_requires_a_configured_setup_token() {
+    let temp_dir = TempDir::new().expect("create temp dir");
+    let runtime =
+        PmRuntime::open(RuntimeConfig::new(temp_dir.path().join("data"))).expect("open runtime");
+    let authn = authn();
+    let state = ApiState::new(runtime, authn.clone());
+    let server = TestServer::new(
+        create_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    );
+
+    let response = server
+        .post("/api/v1/auth/setup")
+        .json(&setup_request("admin"))
+        .await;
+    assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    assert!(authn.list_users().await.expect("list users").is_empty());
+}
+
+#[tokio::test]
 async fn health_reports_ok() {
     let (_dir, server) = server();
     let response = server.get("/api/v1/health").await;

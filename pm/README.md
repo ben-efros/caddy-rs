@@ -388,6 +388,11 @@ For first boot until `pm/ui/dist` is rebuilt, use the API directly: read the tok
 reported an uncached npm tarball (`whatwg-url-17.3.0.tgz`). This is not a substitute for rebuilding
 dist before release; it is the supported first-boot procedure while the rebuild is pending.
 
+On non-Unix platforms, PM refuses to create this token file and requires an external owner-only
+delivery integration or environment-based bootstrap (`PM_BOOTSTRAP_ADMIN_EMAIL`/
+`PM_BOOTSTRAP_ADMIN_PASSWORD`). Unix token delivery uses `OpenOptions::mode(0600)` and re-applies
+`0600` after creation.
+
 ### User administration
 
 `GET /users`, `PATCH /users/{id}` and `DELETE /users/{id}` require a bearer token with the matching

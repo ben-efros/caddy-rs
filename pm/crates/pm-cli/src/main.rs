@@ -1143,11 +1143,21 @@ fn write_setup_token_file(data_dir: &Path, token: &str) -> Result<PathBuf, CliEr
 
 #[cfg(not(unix))]
 fn write_setup_token_file(data_dir: &Path, token: &str) -> Result<PathBuf, CliError> {
-    let pm_dir = data_dir.join("pm");
-    std::fs::create_dir_all(&pm_dir)?;
-    let path = pm_dir.join("first-admin.setup-token");
-    std::fs::write(&path, token.as_bytes())?;
-    Ok(path)
+    let _ = (data_dir, token);
+    Err(CliError::InvalidArg(
+        "secure first-admin setup-token files are unsupported on this non-Unix platform; use \
+         PM_BOOTSTRAP_ADMIN_EMAIL and PM_BOOTSTRAP_ADMIN_PASSWORD for unattended setup, or provide \
+         a platform integration that guarantees owner-only token-file delivery"
+            .to_owned(),
+    ))
+}
+
+fn setup_token_delivery_policy(unix: bool) -> Result<(), &'static str> {
+    if unix {
+        Ok(())
+    } else {
+        Err("setup-token files require Unix owner-only 0600 permissions")
+    }
 }
 
 async fn bootstrap_admin(
@@ -1945,6 +1955,15 @@ fn decode_token_claims(token: &str) -> Result<serde_json::Value, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_token_delivery_policy_is_fail_closed_off_unix() {
+        assert!(setup_token_delivery_policy(true).is_ok());
+        assert_eq!(
+            setup_token_delivery_policy(false),
+            Err("setup-token files require Unix owner-only 0600 permissions")
+        );
+    }
 
     /// Assert a unit line has exactly one `key=` label and return its value.
     ///
