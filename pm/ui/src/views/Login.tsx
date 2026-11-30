@@ -121,7 +121,7 @@ export function Login(): JSX.Element {
               <label htmlFor="setupToken">Setup token</label>
               <input id="setupToken" name="setupToken" autoComplete="off" required />
               <span className="form-hint">
-                Read from the 0600 first-admin setup-token file printed by the daemon at start-up.
+                Read from the 0600 file <code>&lt;PM_DATA_DIR&gt;/pm/first-admin.setup-token</code>.
               </span>
             </div>
           )}

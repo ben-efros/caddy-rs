@@ -61,7 +61,8 @@ fn server_with_totp_window() -> (TempDir, TestServer, AuthnService<MemoryUserSto
     };
     let authn =
         AuthnService::new(MemoryUserStore::new(), authn_config).expect("create authn service");
-    let state = ApiState::new(runtime, authn.clone());
+    let state =
+        ApiState::new(runtime, authn.clone()).with_setup_token("test-first-admin-token".to_owned());
     let app = create_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
     (temp_dir, TestServer::new(app), authn)
 }
@@ -151,7 +152,6 @@ async fn setup_refuses_a_missing_token_before_the_first_administrator() {
 
     let response = server
         .post("/api/v1/auth/setup")
-        .add_header("x-setup-token", "test-first-admin-token")
         .json(&setup_request("admin"))
         .await;
     assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
@@ -174,7 +174,6 @@ async fn setup_with_a_token_configured_rejects_a_missing_or_wrong_token() {
 
     let missing = server
         .post("/api/v1/auth/setup")
-        .add_header("x-setup-token", "test-first-admin-token")
         .json(&setup_request("admin"))
         .await;
     assert_eq!(missing.status_code(), StatusCode::UNAUTHORIZED);
@@ -219,7 +218,6 @@ async fn an_empty_setup_token_never_matches_a_missing_header() {
 
     let response = server
         .post("/api/v1/auth/setup")
-        .add_header("x-setup-token", "test-first-admin-token")
         .json(&setup_request("admin"))
         .await;
     assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
