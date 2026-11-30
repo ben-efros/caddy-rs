@@ -93,6 +93,38 @@ pub fn validate_config(config: &Config, registry: &ModuleRegistry) -> Result<Val
                 validator.pki(pki)?;
             }
             if let Some(http) = &apps.http {
+                if let Some(http_admin_listen) = config
+                    .admin
+                    .as_ref()
+                    .and_then(|admin| admin.listen.as_ref())
+                {
+                    if let Ok(admin_address) = crate::ListenAddr::parse(http_admin_listen) {
+                        if admin_address.network == crate::Network::Unix {
+                            let admin_path =
+                                crate::listen::normalized_unix_socket_path(&admin_address.address);
+                            for (server_name, server) in &http.servers {
+                                for (index, listen) in server.listen.iter().enumerate() {
+                                    if let Ok(address) = crate::ListenAddr::parse(listen) {
+                                        if address.network == crate::Network::Unix {
+                                            let http_path =
+                                                crate::listen::normalized_unix_socket_path(
+                                                    &address.address,
+                                                );
+                                            if http_path == admin_path {
+                                                return Err(Error::invalid(
+                                                    format!("apps.http.servers.{server_name}.listen[{index}]"),
+                                                    format!(
+                                                        "Unix socket path `{http_path}` collides with `admin.listen`; HTTP and admin listeners are not safely multiplexed in this build"
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 validator.http(http)?;
             }
             if let Some(tls) = &apps.tls {
@@ -1038,15 +1070,18 @@ impl Validator<'_> {
                     }
                 }
                 let listener_key = if parsed.network == crate::Network::Unix {
-                    format!("unix\0{}", parsed.address)
+                    let normalized = crate::listen::normalized_unix_socket_path(&parsed.address);
+                    format!("unix\0{}", normalized)
                 } else {
                     listen.clone()
                 };
                 if let Some(previous) = listeners.insert(listener_key, server_name) {
                     let reason = if parsed.network == crate::Network::Unix {
+                        let normalized =
+                            crate::listen::normalized_unix_socket_path(&parsed.address);
                         format!(
                             "duplicate listener `{listen}`: normalized Unix socket path `{}` is already used by server `{previous}`",
-                            parsed.address
+                            normalized
                         )
                     } else {
                         format!(
@@ -2027,6 +2062,40 @@ mod tests {
         );
         assert!(message.contains("/tmp/shared.sock"), "{message}");
         assert!(message.contains("normalized Unix socket path"), "{message}");
+    }
+
+    #[test]
+    fn rejects_http_unix_listener_aliases_with_dot_components() {
+        let config = Config::from_value(serde_json::json!({
+            "apps": {"http": {"servers": {
+                "srv0": {"listen": ["unix//tmp/app.sock"], "routes": []},
+                "srv1": {"listen": ["unix//tmp/./app.sock|0600"], "routes": []}
+            }}}
+        }))
+        .unwrap();
+        let error = validate_config(&config, &registry())
+            .expect_err("dot-component Unix path aliases must collide");
+        let message = error.to_string();
+        assert!(message.contains("/tmp/app.sock"), "{message}");
+    }
+
+    #[test]
+    fn rejects_http_admin_cross_role_unix_collision() {
+        let config = Config::from_value(serde_json::json!({
+            "admin": {"listen": "unix//tmp/shared.sock|0600"},
+            "apps": {"http": {"servers": {
+                "srv0": {"listen": ["unix//tmp/shared.sock|0200"], "routes": []}
+            }}}
+        }))
+        .unwrap();
+        let error = validate_config(&config, &registry())
+            .expect_err("HTTP/admin Unix path collision must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("apps.http.servers.srv0.listen[0]"),
+            "{message}"
+        );
+        assert!(message.contains("admin.listen"), "{message}");
     }
 
     #[test]

@@ -196,6 +196,38 @@ impl fmt::Display for ListenAddr {
     }
 }
 
+/// Normalize a Unix filesystem socket path for collision checks and binding.
+///
+/// This lexically removes `.`/`..`, canonicalizes an existing parent directory (including symlinks),
+/// and deliberately does not canonicalize the final socket name, which need not exist yet.
+pub fn normalized_unix_socket_path(path: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+
+    let path = Path::new(path);
+    let mut lex = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => lex.push(prefix.as_os_str()),
+            Component::RootDir => lex.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lex.pop();
+            }
+            Component::Normal(name) => lex.push(name),
+        }
+    }
+
+    let parent = lex.parent().unwrap_or_else(|| Path::new("/"));
+    let name = lex.file_name();
+    if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+        if let Some(name) = name {
+            return canonical_parent.join(name).to_string_lossy().into_owned();
+        }
+        return canonical_parent.to_string_lossy().into_owned();
+    }
+    lex.to_string_lossy().into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,5 +295,30 @@ mod tests {
     fn displays_unix_address_with_network_prefix() {
         let addr = ListenAddr::parse("unix//run/caddy.sock").unwrap();
         assert_eq!(addr.to_string(), "unix//run/caddy.sock");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalizes_dot_and_symlink_parent_unix_paths() {
+        use std::os::unix::fs::symlink;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("caddy-rs-listen-{nanos}"));
+        std::fs::create_dir(&directory).expect("create temp directory");
+        let real = directory.join("real");
+        std::fs::create_dir(&real).expect("create real directory");
+        let alias = directory.join("alias");
+        symlink(&real, &alias).expect("create parent symlink");
+
+        let direct = normalized_unix_socket_path(&real.join("app.sock").display().to_string());
+        let aliased = normalized_unix_socket_path(&alias.join("./app.sock").display().to_string());
+        assert_eq!(
+            direct, aliased,
+            "dot and symlink-parent aliases must collide"
+        );
+        std::fs::remove_dir_all(directory).expect("cleanup temp directory");
     }
 }
