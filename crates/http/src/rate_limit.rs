@@ -1108,6 +1108,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn round3_direct_refilled_beyond_oldest_64_is_evicted() {
+        let clock = Arc::new(ManualClock::new());
+        let handler = config(
+            Arc::clone(&clock),
+            serde_json::json!({"rate":"1r/s","burst":10,"max_keys":128}),
+        );
+        for i in 0..128 {
+            assert!(matches!(
+                outcome(&handler, &format!("bucket-{i}")).await,
+                Outcome::Continue(_)
+            ));
+        }
+        {
+            let mut state = handler.limiter.state.lock().unwrap();
+            for i in 0..128 {
+                let bucket = state.buckets.get_mut(&format!("bucket-{i}")).unwrap();
+                bucket.tokens = if i < 64 { 0.0 } else { 10.0 };
+                bucket.last_refill = clock.now();
+            }
+        }
+        assert!(matches!(
+            outcome(&handler, "new-key").await,
+            Outcome::Continue(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn active_capacity_flood_has_bounded_eviction_scans() {
         let clock = Arc::new(ManualClock::new());
         let handler = config(
