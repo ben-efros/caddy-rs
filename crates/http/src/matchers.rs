@@ -252,17 +252,34 @@ impl Matcher for PathMatcher {
                 return true;
             }
             let pattern_normalized = normalize_match_path(&pattern);
-            let merge_slashes = !pattern_normalized.contains("//");
             // A '%' in the pattern means that part of the path is compared in raw/escaped space
             // (Caddy: `if strings.Contains(matchPattern, "%")` in MatchPath.matches).
             if pattern_normalized.contains('%') {
                 let escaped = normalize_match_path(path);
-                let escaped = clean_match_path(&escaped, merge_slashes);
-                match_pattern_with_escape_sequence(&escaped, &pattern_normalized)
+                let raw = clean_match_path(&escaped, false);
+                if match_pattern_with_escape_sequence(&raw, &pattern_normalized) {
+                    return true;
+                }
+                if pattern_normalized.contains("//") {
+                    let merged = clean_match_path(&escaped, true);
+                    let merged_pattern = pattern_normalized.replace("//", "/");
+                    match_pattern_with_escape_sequence(&merged, &merged_pattern)
+                } else {
+                    false
+                }
             } else {
                 let decoded = normalize_match_path(&percent_decode(path));
-                let cleaned = clean_match_path(&decoded, merge_slashes);
-                caddy_path_match(&pattern_normalized, &cleaned)
+                let raw = clean_match_path(&decoded, true);
+                if caddy_path_match(&pattern_normalized, &raw) {
+                    return true;
+                }
+                if pattern_normalized.contains("//") {
+                    let merged = clean_match_path(&decoded, true);
+                    let merged_pattern = pattern_normalized.replace("//", "/");
+                    caddy_path_match(&merged_pattern, &merged)
+                } else {
+                    false
+                }
             }
         })
     }
@@ -1829,8 +1846,12 @@ fn normalize_match_path(path: &str) -> String {
         .replace("%5c", "%2f")
         .replace("%5C", "%2f")
         .chars()
-        .flat_map(char::to_lowercase)
+        .filter_map(simple_lower_char)
         .collect()
+}
+
+fn simple_lower_char(ch: char) -> Option<char> {
+    ch.to_lowercase().next()
 }
 
 fn clean_match_path(path: &str, merge_slashes: bool) -> String {
@@ -1909,7 +1930,7 @@ fn caddy_path_match(pattern: &str, path: &str) -> bool {
 fn match_pattern_with_escape_sequence(escaped_path: &str, match_pattern: &str) -> bool {
     let escaped_path = escaped_path
         .chars()
-        .flat_map(char::to_lowercase)
+        .filter_map(simple_lower_char)
         .collect::<String>();
     let escaped_path = escaped_path.as_str();
     let path = escaped_path.as_bytes();
@@ -2212,6 +2233,29 @@ mod tests {
             patterns: vec!["/ünïcode/*".to_string()],
         };
         assert!(matcher.matches(&request("/Ünïcode/a.txt", "example.com")));
+    }
+
+    #[test]
+    fn path_matcher_simple_unicode_lowercase_matches_i_dot() {
+        let matcher = PathMatcher {
+            patterns: vec!["/i/*".to_string()],
+        };
+        assert!(matcher.matches(&request("/İ/a.txt", "example.com")));
+    }
+
+    #[test]
+    fn double_slash_pattern_matches_raw_and_merged_request_paths() {
+        let matcher = PathMatcher {
+            patterns: vec!["/private//*".to_string()],
+        };
+        assert!(matcher.matches(&request("/private/secret/a.txt", "example.com")));
+        assert!(matcher.matches(&request("/private//secret/a.txt", "example.com")));
+
+        let normal = PathMatcher {
+            patterns: vec!["/private/*".to_string()],
+        };
+        assert!(normal.matches(&request("/private/secret/a.txt", "example.com")));
+        assert!(normal.matches(&request("/private//secret/a.txt", "example.com")));
     }
 
     #[test]
