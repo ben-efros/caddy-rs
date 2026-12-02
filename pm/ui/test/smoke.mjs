@@ -14,12 +14,18 @@ import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 
 // --- bundle the source without CSS ---------------------------------------------------------
+
+const loginSource = await readFile(path.join(root, 'src/views/Login.tsx'), 'utf8');
+assert.match(loginSource, /type="password"/, 'setup-token input is password-masked');
+assert.match(loginSource, /autoComplete="off"/, 'setup-token input disables autocomplete');
+assert.match(loginSource, /spellCheck=\{false\}/, 'setup-token input disables spell checking');
 
 const bundled = await build({
   entryPoints: [path.join(root, 'src/main.tsx')],

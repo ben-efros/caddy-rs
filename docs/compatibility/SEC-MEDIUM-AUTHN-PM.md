@@ -352,6 +352,35 @@ tracing output; with the old `warn!(totp_uri = ...)` it fails with the secret in
 - **Deleted user (nit).** `store_refresh_token` refuses an insert for a user that no longer exists
   (`a_login_racing_a_user_deletion_gets_no_token`).
 
+## T-PM-149 — first-admin setup token delivery
+
+The proxy-manager first administrator is no longer created by an unauthenticated setup request.
+On Unix, startup generates a high-entropy 256-bit token, writes it atomically to
+`<PM_DATA_DIR>/pm/first-admin.setup-token` with mode `0600`, and prints only the file path.
+The PM API requires `X-Setup-Token` using constant-time comparison. Missing or wrong tokens are
+`401`; a valid first setup is `201`; replay or setup after an administrator exists is `409`.
+Successful setup invalidates the token in memory and removes the file.
+
+Token-file delivery is fail-closed: the PM directory must exist as a real directory and may not be
+symlinked or group/world-writable. The destination is replaced atomically from a same-directory
+temporary file created with `create_new(true)`, mode `0600`, and `O_NOFOLLOW` on Linux. An existing
+symlink at the destination is replaced rather than followed, and its target is never truncated.
+Non-Unix builds refuse token-file delivery and direct operators to bootstrap environment credentials
+or a platform owner-only integration.
+
+The UI source includes the setup-token field and sends `X-Setup-Token`. The currently embedded
+`pm/ui/dist` bundle could not be rebuilt offline because `whatwg-url-17.3.0.tgz` was missing from
+the npm cache, so the documented first boot fallback uses an owner-only header file and
+`curl --header "@$headers"`; no token is placed in command-line arguments.
+
+Tests: `setup_refuses_a_missing_token_before_the_first_administrator`,
+`setup_with_a_token_configured_rejects_a_missing_or_wrong_token`,
+`fresh_instance_requires_a_configured_setup_token`, `setup_conflict_keeps_the_standard_error_body`,
+`setup_token_file_is_owner_only_and_never_contains_a_log_line`,
+`setup_token_path_symlink_is_replaced_without_touching_target`,
+`setup_token_parent_must_not_be_symlink_or_loose`, and
+`setup_token_delivery_policy_is_fail_closed_off_unix`.
+
 ## Exact program-repository text to merge
 
 `docs/compatibility/BEHAVIOR-DIVERGENCES.md`, new entry (`caddy-rs extension`, no stock Caddy

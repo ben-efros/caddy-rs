@@ -196,7 +196,7 @@ export const auth = {
     request<Session>('/auth/setup', {
       method: 'POST',
       auth: false,
-      // The daemon prints a one-time setup token at start-up while no administrator exists.
+      // The daemon writes a one-time setup token to an owner-only file while no administrator exists.
       headers: setupToken ? { 'x-setup-token': setupToken } : {},
       body: { username, password, totp_code: totpCode || null },
     }),

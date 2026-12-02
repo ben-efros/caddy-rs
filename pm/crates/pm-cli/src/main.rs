@@ -1123,6 +1123,133 @@ async fn issue_setup_token(store: &MemoryUserStore) -> Option<String> {
     (!has_administrator).then(caddy_rs_authn::generate_setup_token)
 }
 
+#[cfg(unix)]
+fn write_setup_token_file(data_dir: &Path, token: &str) -> Result<PathBuf, CliError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    setup_token_delivery_policy(cfg!(unix))
+        .map_err(|reason| CliError::InvalidArg(reason.to_owned()))?;
+    let pm_dir = data_dir.join("pm");
+    match std::fs::symlink_metadata(&pm_dir) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(CliError::InvalidArg(format!(
+                    "PM setup-token directory {} is a symlink; refusing owner-only secret delivery",
+                    pm_dir.display()
+                )));
+            }
+            if !metadata.is_dir() {
+                return Err(CliError::InvalidArg(format!(
+                    "PM setup-token directory {} is not a directory",
+                    pm_dir.display()
+                )));
+            }
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(CliError::InvalidArg(format!(
+                    "PM setup-token directory {} is group/world accessible (mode {:04o}); refusing setup-token file delivery",
+                    pm_dir.display(),
+                    mode
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&pm_dir).map_err(|io| {
+                CliError::InvalidArg(format!(
+                    "failed to create PM setup-token directory {}: {io}",
+                    pm_dir.display()
+                ))
+            })?;
+            std::fs::set_permissions(&pm_dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                |io| {
+                    CliError::InvalidArg(format!(
+                        "failed to protect PM setup-token directory {}: {io}",
+                        pm_dir.display()
+                    ))
+                },
+            )?;
+        }
+        Err(error) => {
+            return Err(CliError::InvalidArg(format!(
+                "cannot inspect PM setup-token directory {}: {error}",
+                pm_dir.display()
+            )));
+        }
+    }
+    let path = pm_dir.join("first-admin.setup-token");
+    use std::io::Write;
+
+    let mut suffix = 0_u64;
+    loop {
+        let temp_path = pm_dir.join(format!(
+            ".first-admin.setup-token.tmp-{}-{suffix}",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        #[cfg(target_os = "linux")]
+        options.custom_flags(131_072); // O_NOFOLLOW
+
+        match options.open(&temp_path) {
+            Ok(mut file) => {
+                if let Err(error) = file
+                    .write_all(token.as_bytes())
+                    .and_then(|_| file.sync_all())
+                {
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(CliError::Io(error));
+                }
+                std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|error| {
+                        let _ = std::fs::remove_file(&temp_path);
+                        CliError::Io(error)
+                    })?;
+                match std::fs::rename(&temp_path, &path) {
+                    Ok(()) => return Ok(path),
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&temp_path);
+                        return Err(CliError::InvalidArg(format!(
+                            "failed to atomically install PM setup-token file {}: {error}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix.wrapping_add(1);
+            }
+            Err(error) => {
+                return Err(CliError::InvalidArg(format!(
+                    "failed to create protected temporary setup-token file in {}: {error}",
+                    pm_dir.display()
+                )));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn write_setup_token_file(data_dir: &Path, token: &str) -> Result<PathBuf, CliError> {
+    setup_token_delivery_policy(cfg!(unix))
+        .map_err(|reason| CliError::InvalidArg(reason.to_owned()))?;
+    let _ = (data_dir, token);
+    Err(CliError::InvalidArg(
+        "secure first-admin setup-token files are unsupported on this non-Unix platform; use \
+         PM_BOOTSTRAP_ADMIN_EMAIL and PM_BOOTSTRAP_ADMIN_PASSWORD for unattended setup, or provide \
+         a platform integration that guarantees owner-only token-file delivery"
+            .to_owned(),
+    ))
+}
+
+fn setup_token_delivery_policy(unix: bool) -> Result<(), &'static str> {
+    if unix {
+        Ok(())
+    } else {
+        Err("setup-token files require Unix owner-only 0600 permissions")
+    }
+}
+
 async fn bootstrap_admin(
     authn: &AuthnService<MemoryUserStore>,
     store: &MemoryUserStore,
@@ -1267,17 +1394,22 @@ async fn serve(global: GlobalArgs, args: ServeArgs) -> Result<(), CliError> {
     // With no administrator, first-run setup additionally requires a one-time token (printed once
     // below). Without it, every restart (the user store is in memory) would let the first local
     // caller, or a same-host reverse proxy sending `Host: localhost`, become administrator.
-    let mut state = ApiState::new(runtime, authn)
+    let mut state = ApiState::new(runtime.clone(), authn)
         .with_applier(applier)
         .with_inventory(inventory);
     if let Some(setup_token) = issue_setup_token(&authn_store).await {
-        warn!(
-            setup_token = %setup_token,
-            "no administrator exists: POST /api/v1/auth/setup requires this token in the \
-             X-Setup-Token header (valid until the first administrator is created or the daemon \
-             restarts)"
+        let setup_token_path = write_setup_token_file(&runtime.config().data_dir, &setup_token)
+            .map_err(|error| {
+                CliError::Anyhow(anyhow::anyhow!(
+                    "failed to write first-admin setup token file: {error}"
+                ))
+            })?;
+        info!(
+            setup_token_file = %setup_token_path.display(),
+            "no administrator exists: read the first-admin setup token from this 0600 file; \
+             POST /api/v1/auth/setup requires X-Setup-Token"
         );
-        state = state.with_setup_token(setup_token);
+        state = state.with_setup_token_file(setup_token, setup_token_path);
     }
 
     // Build the router.
@@ -1913,6 +2045,116 @@ fn decode_token_claims(token: &str) -> Result<serde_json::Value, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_token_delivery_policy_is_fail_closed_off_unix() {
+        assert!(setup_token_delivery_policy(true).is_ok());
+        assert_eq!(
+            setup_token_delivery_policy(false),
+            Err("setup-token files require Unix owner-only 0600 permissions")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_token_path_symlink_is_replaced_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let data_dir = dir.path();
+        let pm_dir = data_dir.join("pm");
+        std::fs::create_dir(&pm_dir).expect("create pm dir");
+        std::fs::set_permissions(&pm_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let target = data_dir.join("symlink-target");
+        std::fs::write(&target, b"DO-NOT-TOUCH").unwrap();
+        let token_path = pm_dir.join("first-admin.setup-token");
+        symlink(&target, &token_path).unwrap();
+
+        let token = caddy_rs_authn::generate_setup_token();
+        let result = write_setup_token_file(data_dir, &token);
+        assert!(
+            result.is_ok(),
+            "symlink destination must be replaced safely"
+        );
+
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"DO-NOT-TOUCH",
+            "the symlink target must never be truncated"
+        );
+        let metadata = std::fs::symlink_metadata(&token_path).unwrap();
+        assert_eq!(metadata.file_type().is_symlink(), false);
+        assert!(metadata.is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&token_path).unwrap(), token);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_token_parent_must_not_be_symlink_or_loose() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let loose = dir.path().join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let loose_pm = loose.join("pm");
+        std::fs::create_dir(&loose_pm).unwrap();
+        std::fs::set_permissions(&loose_pm, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let loose_error = write_setup_token_file(&loose, "test-token").unwrap_err();
+        assert!(
+            loose_error
+                .to_string()
+                .contains(&loose.join("pm").display().to_string()),
+            "loose-parent error must name the PM directory"
+        );
+
+        let symlink_parent = dir.path().join("symlink-parent");
+        std::fs::create_dir(&symlink_parent).unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&real, &symlink_parent.join("pm")).unwrap();
+        let symlink_error = write_setup_token_file(&symlink_parent, "test-token").unwrap_err();
+        assert!(
+            symlink_error.to_string().contains("symlink"),
+            "symlink-parent error must identify the unsafe PM directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_token_rename_failure_removes_temporary_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let pm_dir = dir.path().join("pm");
+        std::fs::create_dir(&pm_dir).unwrap();
+        std::fs::set_permissions(&pm_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // A directory at the destination makes rename(temp, destination) fail. The writer must
+        // remove the protected temporary file rather than leave the secret on disk.
+        std::fs::create_dir(pm_dir.join("first-admin.setup-token")).unwrap();
+        let error = write_setup_token_file(dir.path(), "cleanup-me").unwrap_err();
+        assert!(error.to_string().contains("atomically install"));
+
+        let leftovers: Vec<_> = std::fs::read_dir(&pm_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".first-admin.setup-token.tmp-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary setup-token file was left behind"
+        );
+    }
 
     /// Assert a unit line has exactly one `key=` label and return its value.
     ///
@@ -2574,6 +2816,63 @@ mod tests {
             issue_setup_token(&store).await.is_none(),
             "once an administrator exists setup needs no token (it answers 409)"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_token_file_is_owner_only_and_never_contains_a_log_line() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let token = caddy_rs_authn::generate_setup_token();
+        let path = write_setup_token_file(dir.path(), &token).expect("write setup token");
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("read mode")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::info!(
+            setup_token_file = %path.display(),
+            "no administrator exists: setup token is read from this file"
+        );
+        drop(_guard);
+
+        let output = String::from_utf8(capture.0.lock().unwrap().clone()).expect("UTF-8 log");
+        assert!(
+            !output.contains(&token),
+            "tracing output must never contain the setup secret"
+        );
+        assert!(output.contains(&path.display().to_string()));
     }
 
     #[tokio::test]
