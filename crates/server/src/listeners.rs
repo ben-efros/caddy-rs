@@ -368,6 +368,7 @@ pub(crate) async fn bind(
         }
         Network::Unix => {
             let path = address.address.clone();
+            let fresh = inherited.is_none();
             let listener = match inherited {
                 Some(socket) => {
                     if !matches!(socket.local(), LocalSocket::Unix(_)) {
@@ -397,6 +398,13 @@ pub(crate) async fn bind(
                     UnixListener::bind(&path).map_err(|error| Error::bind(configured, error))?
                 }
             };
+            let mode = address.unix_mode.unwrap_or(0o200);
+            if let Err(error) = set_unix_socket_permissions(std::path::Path::new(&path), mode) {
+                if fresh {
+                    let _ = std::fs::remove_file(&path);
+                }
+                return Err(Error::bind(configured, error));
+            }
             let (shutdown, receiver) = watch::channel(false);
             let (force, force_receiver) = watch::channel(false);
             let tracker = Arc::new(ConnectionTracker::default());
@@ -615,6 +623,7 @@ fn bind_tcp_ip(
             let address = ListenAddr {
                 network: Network::Tcp,
                 address: socket_addr.to_string(),
+                unix_mode: None,
             };
             match crate::bindcap::with_bind_capability(&address, error, move || {
                 std::net::TcpListener::bind(socket_addr)
@@ -827,6 +836,7 @@ fn bind_udp_ipv4_wildcard(port: u16, configured: &str) -> Result<UdpSocket, Erro
             let address = ListenAddr {
                 network: Network::Udp,
                 address: wildcard.to_string(),
+                unix_mode: None,
             };
             crate::bindcap::with_bind_capability(&address, error, move || {
                 std::net::UdpSocket::bind(wildcard)
@@ -891,6 +901,7 @@ fn bind_udp_socket_addr(
                 let address = ListenAddr {
                     network: Network::Udp,
                     address: socket_addr.to_string(),
+                    unix_mode: None,
                 };
                 crate::bindcap::with_bind_capability(&address, error, move || {
                     std::net::UdpSocket::bind(socket_addr)
@@ -3171,20 +3182,19 @@ impl Drop for AdminSocketPath {
     }
 }
 
-/// Set the admin Unix socket to owner-only access (not Caddy's `0200` default).
+/// Set Unix socket permissions parsed from Caddy's optional mode suffix.
 ///
-/// Clients only need write permission to `connect(2)`, but an owner-only socket keeps the admin
-/// API unreachable for other users of the host, which is the reason to use a Unix socket instead
-/// of a loopback TCP port.
-fn set_admin_socket_permissions(path: &std::path::Path) -> std::io::Result<()> {
+/// Plain `unix/<path>` uses Caddy's `0200` default. An explicit `|<octal mode>` suffix replaces it.
+fn set_unix_socket_permissions(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
 /// Bind the admin API to a Unix domain socket.
 async fn bind_admin_unix(
     configured: &str,
     path: &str,
+    mode: u32,
     api: AdminApi,
 ) -> Result<ListenerHandle, Error> {
     let socket_path = std::path::Path::new(path);
@@ -3195,7 +3205,7 @@ async fn bind_admin_unix(
     }
     let listener =
         UnixListener::bind(socket_path).map_err(|error| Error::bind(configured, error))?;
-    if let Err(error) = set_admin_socket_permissions(socket_path) {
+    if let Err(error) = set_unix_socket_permissions(socket_path, mode) {
         let _ = std::fs::remove_file(socket_path);
         return Err(Error::bind(configured, error));
     }
@@ -3267,7 +3277,13 @@ pub(crate) async fn bind_admin(
         reason,
     })?;
     if address.network == Network::Unix {
-        return bind_admin_unix(configured, &address.address, api).await;
+        return bind_admin_unix(
+            configured,
+            &address.address,
+            address.unix_mode.unwrap_or(0o200),
+            api,
+        )
+        .await;
     }
     if address.network != Network::Tcp {
         return Err(Error::NotImplemented {
@@ -4264,7 +4280,7 @@ mod admin_unix_tests {
             .permissions()
             .mode()
             & 0o777;
-        assert_eq!(mode, 0o600, "admin socket is owner-only");
+        assert_eq!(mode, 0o200, "plain admin socket uses Caddy's 0200 default");
         let mut stream = UnixStream::connect(&path)
             .await
             .expect("connect to the admin socket");

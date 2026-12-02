@@ -1429,8 +1429,10 @@ impl ServerRuntime {
                 // The `/stop` exit path removes this file itself if the runtime has not finished
                 // shutting down within its budget: `process::exit` skips the listener task's
                 // `Drop` guard, and a stale socket would survive the process.
-                if let Some(path) = listen.strip_prefix("unix/") {
-                    self.shutdown_latch.own_socket_path(path);
+                if let Ok(address) = caddy_rs_core::ListenAddr::parse(listen) {
+                    if address.network == caddy_rs_core::Network::Unix {
+                        self.shutdown_latch.own_socket_path(&address.address);
+                    }
                 }
                 self.admin = Some(handle);
             }
@@ -3466,6 +3468,31 @@ mod shutdown_latch_tests {
         assert!(
             !socket.exists(),
             "the /stop exit path removes the admin socket the process owns"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_suffixed_unix_admin_socket_is_removed_by_the_exit_path() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let socket = directory.path().join("admin-suffixed.sock");
+        let store = Arc::new(GenerationStore::with_builtin_registry());
+        let mut runtime = ServerRuntime::new(Arc::clone(&store));
+        store
+            .load(
+                Config::from_value(serde_json::json!({
+                    "admin": {"listen": format!("unix/{}|0600", socket.display())},
+                    "apps": {"http": {"servers": {"srv0": {"listen": ["127.0.0.1:0"]}}}}
+                }))
+                .expect("configuration decodes"),
+            )
+            .expect("configuration loads");
+        runtime.apply().await.expect("initial apply");
+        assert!(socket.exists(), "the suffixed admin Unix socket was bound");
+
+        runtime.shutdown_latch.remove_owned_socket_paths();
+        assert!(
+            !socket.exists(),
+            "the /stop exit path removes the actual suffixed admin socket path"
         );
         runtime.stop_all().await;
     }

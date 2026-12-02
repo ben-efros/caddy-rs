@@ -93,6 +93,40 @@ pub fn validate_config(config: &Config, registry: &ModuleRegistry) -> Result<Val
                 validator.pki(pki)?;
             }
             if let Some(http) = &apps.http {
+                if let Some(http_admin_listen) = config.admin.as_ref().and_then(|admin| {
+                    if admin.disabled {
+                        None
+                    } else {
+                        admin.listen.as_ref()
+                    }
+                }) {
+                    if let Ok(admin_address) = crate::ListenAddr::parse(http_admin_listen) {
+                        if admin_address.network == crate::Network::Unix {
+                            let admin_path =
+                                crate::listen::normalized_unix_socket_path(&admin_address.address);
+                            for (server_name, server) in &http.servers {
+                                for (index, listen) in server.listen.iter().enumerate() {
+                                    if let Ok(address) = crate::ListenAddr::parse(listen) {
+                                        if address.network == crate::Network::Unix {
+                                            let http_path =
+                                                crate::listen::normalized_unix_socket_path(
+                                                    &address.address,
+                                                );
+                                            if http_path == admin_path {
+                                                return Err(Error::invalid(
+                                                    format!("apps.http.servers.{server_name}.listen[{index}]"),
+                                                    format!(
+                                                        "Unix socket path `{http_path}` collides with `admin.listen`; HTTP and admin listeners are not safely multiplexed in this build"
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 validator.http(http)?;
             }
             if let Some(tls) = &apps.tls {
@@ -981,7 +1015,7 @@ impl Validator<'_> {
             }
         }
 
-        let mut listeners: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut listeners: BTreeMap<String, &str> = BTreeMap::new();
         for (server_name, server) in &http.servers {
             let server_path = format!("apps.http.servers.{server_name}");
             if server.listen.is_empty() {
@@ -1037,12 +1071,28 @@ impl Validator<'_> {
                         }
                     }
                 }
-                if let Some(previous) = listeners.insert(listen.as_str(), server_name) {
-                    return Err(Error::invalid(
-                        format!("{server_path}.listen[{index}]"),
+                let listener_key = if parsed.network == crate::Network::Unix {
+                    let normalized = crate::listen::normalized_unix_socket_path(&parsed.address);
+                    format!("unix\0{}", normalized)
+                } else {
+                    listen.clone()
+                };
+                if let Some(previous) = listeners.insert(listener_key, server_name) {
+                    let reason = if parsed.network == crate::Network::Unix {
+                        let normalized =
+                            crate::listen::normalized_unix_socket_path(&parsed.address);
+                        format!(
+                            "duplicate listener `{listen}`: normalized Unix socket path `{}` is already used by server `{previous}`",
+                            normalized
+                        )
+                    } else {
                         format!(
                             "duplicate listener `{listen}`: already used by server `{previous}`"
-                        ),
+                        )
+                    };
+                    return Err(Error::invalid(
+                        format!("{server_path}.listen[{index}]"),
+                        reason,
                     ));
                 }
             }
@@ -1957,6 +2007,33 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_http_unix_modes_with_located_listen_error() {
+        for listen in [
+            "unix//run/admin.sock|0400",
+            "unix//run/admin.sock|0100",
+            "unix//run/admin.sock|0522",
+            "unix//run/admin.sock|abc",
+            "unix//run/admin.sock|0600|0700",
+        ] {
+            let config = Config::from_value(serde_json::json!({
+                "apps": {"http": {"servers": {"srv0": {
+                    "listen": [listen],
+                    "routes": []
+                }}}}
+            }))
+            .expect("model decodes");
+            let error = validate_config(&config, &registry())
+                .expect_err("invalid HTTP Unix mode must fail");
+            let message = error.to_string();
+            assert!(
+                message.contains("apps.http.servers.srv0.listen[0]"),
+                "{listen}: {message}"
+            );
+            assert!(message.contains("mode suffix"), "{listen}: {message}");
+        }
+    }
+
+    #[test]
     fn rejects_duplicate_listener_across_servers() {
         let config = Config::from_value(serde_json::json!({
             "apps": {"http": {"servers": {
@@ -1967,6 +2044,116 @@ mod tests {
         .unwrap();
         let error = validate_config(&config, &registry()).expect_err("duplicate listener");
         assert!(error.to_string().contains("already used by server `srv0`"));
+    }
+
+    #[test]
+    fn rejects_duplicate_normalized_http_unix_listener_across_modes() {
+        let config = Config::from_value(serde_json::json!({
+            "apps": {"http": {"servers": {
+                "srv0": {"listen": ["unix//tmp/shared.sock|0200"], "routes": []},
+                "srv1": {"listen": ["unix//tmp/shared.sock|0600"], "routes": []}
+            }}}
+        }))
+        .unwrap();
+        let error = validate_config(&config, &registry())
+            .expect_err("normalized Unix path collision must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("apps.http.servers.srv1.listen[0]"),
+            "{message}"
+        );
+        assert!(message.contains("/tmp/shared.sock"), "{message}");
+        assert!(message.contains("normalized Unix socket path"), "{message}");
+    }
+
+    #[test]
+    fn rejects_http_unix_listener_aliases_with_dot_components() {
+        let config = Config::from_value(serde_json::json!({
+            "apps": {"http": {"servers": {
+                "srv0": {"listen": ["unix//tmp/app.sock"], "routes": []},
+                "srv1": {"listen": ["unix//tmp/./app.sock|0600"], "routes": []}
+            }}}
+        }))
+        .unwrap();
+        let error = validate_config(&config, &registry())
+            .expect_err("dot-component Unix path aliases must collide");
+        let message = error.to_string();
+        assert!(message.contains("/tmp/app.sock"), "{message}");
+    }
+
+    #[test]
+    fn rejects_http_admin_cross_role_unix_collision() {
+        let config = Config::from_value(serde_json::json!({
+            "admin": {"listen": "unix//tmp/shared.sock|0600"},
+            "apps": {"http": {"servers": {
+                "srv0": {"listen": ["unix//tmp/shared.sock|0200"], "routes": []}
+            }}}
+        }))
+        .unwrap();
+        let error = validate_config(&config, &registry())
+            .expect_err("HTTP/admin Unix path collision must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("apps.http.servers.srv0.listen[0]"),
+            "{message}"
+        );
+        assert!(message.contains("admin.listen"), "{message}");
+    }
+
+    #[test]
+    fn allows_http_admin_cross_role_collision_when_admin_disabled() {
+        let config = Config::from_value(serde_json::json!({
+            "admin": {"disabled": true, "listen": "unix//tmp/shared.sock|0600"},
+            "apps": {"http": {"servers": {
+                "srv0": {"listen": ["unix//tmp/shared.sock|0200"], "routes": []}
+            }}}
+        }))
+        .unwrap();
+        validate_config(&config, &registry())
+            .expect("disabled admin listener must not participate in cross-role collision checks");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_cross_role_symlink_dot_dot_collision() {
+        use std::os::unix::fs::symlink;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("caddy-rs-cross-role-posix-{nanos}"));
+        std::fs::create_dir(&directory).expect("create temp directory");
+        let _cleanup = Cleanup(directory.clone());
+        let real = directory.join("real");
+        let nested = real.join("nested");
+        std::fs::create_dir_all(&nested).expect("create real nested directory");
+        let link = directory.join("link");
+        symlink(&nested, &link).expect("create symlink");
+        let aliased = link.join("..").join("app.sock");
+
+        let config = Config::from_value(serde_json::json!({
+            "admin": {"listen": format!("unix/{}|0600", aliased.display())},
+            "apps": {"http": {"servers": {
+                "srv0": {"listen": [format!("unix/{}|0200", real.join("app.sock").display())], "routes": []}
+            }}}
+        }))
+        .unwrap();
+        let error = validate_config(&config, &registry())
+            .expect_err("POSIX symlink and dot-dot alias must collide");
+        assert!(
+            error
+                .to_string()
+                .contains("apps.http.servers.srv0.listen[0]"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3318,6 +3505,31 @@ mod tests {
         assert!(message.contains("admin.listen"), "{message}");
         assert!(message.contains("unix/caddy-admin.sock"), "{message}");
         assert!(message.contains("must be absolute"), "{message}");
+    }
+
+    #[test]
+    fn accepts_admin_unix_socket_octal_modes_and_rejects_malformed_suffixes() {
+        for listen in ["unix//run/admin.sock|0200", "unix//run/admin.sock|0600"] {
+            let config = Config::from_value(serde_json::json!({ "admin": { "listen": listen } }))
+                .expect("model decodes");
+            validate_config(&config, &registry())
+                .unwrap_or_else(|error| panic!("valid mode {listen}: {error}"));
+        }
+
+        for listen in [
+            "unix//run/admin.sock|",
+            "unix//run/admin.sock|abc",
+            "unix//run/admin.sock|0888",
+            "unix//run/admin.sock|1000",
+            "unix//run/admin.sock|0400",
+            "unix//run/admin.sock|0100",
+            "unix//run/admin.sock|0522",
+            "unix//run/admin.sock|0600|0700",
+        ] {
+            let message = admin_listen_error(listen);
+            assert!(message.contains("admin.listen"), "{listen}: {message}");
+            assert!(message.contains("mode suffix"), "{listen}: {message}");
+        }
     }
 
     #[test]

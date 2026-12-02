@@ -559,7 +559,10 @@ fn parse_header_allowlist(
     let Some(arr) = value.as_array() else {
         return Err(CoreError::invalid(
             format!("{base}.{field}"),
-            format!("`{field}` must be an array of strings, got {}", json_kind(value)),
+            format!(
+                "`{field}` must be an array of strings, got {}",
+                json_kind(value)
+            ),
         ));
     };
     let mut result: Vec<(String, bool)> = Vec::with_capacity(arr.len());
@@ -568,7 +571,10 @@ fn parse_header_allowlist(
         let Some(raw) = item.as_str() else {
             return Err(CoreError::invalid(
                 format!("{base}.{field}[{index}]"),
-                format!("`{field}[{index}]` must be a string, got {}", json_kind(item)),
+                format!(
+                    "`{field}[{index}]` must be a string, got {}",
+                    json_kind(item)
+                ),
             ));
         };
         // R3: entry must be ASCII only
@@ -595,7 +601,11 @@ fn parse_header_allowlist(
         }
         // R3: reject `*` anywhere but the trailing position
         let ends_with_star = raw.ends_with('*');
-        let body = if ends_with_star { &raw[..raw.len() - 1] } else { raw };
+        let body = if ends_with_star {
+            &raw[..raw.len() - 1]
+        } else {
+            raw
+        };
         if body.contains('*') {
             return Err(CoreError::invalid(
                 format!("{base}.{field}[{index}]"),
@@ -627,7 +637,6 @@ fn parse_header_allowlist(
     Ok(Some(result))
 }
 
-
 /// Validate that a request header name is allowed by the allowlist configuration.
 ///
 /// Returns `true` if the header should be KEPT, `false` if it should be DELETED.
@@ -641,7 +650,11 @@ fn parse_header_allowlist(
 ///   - Hyphenated variant: implicitly deleted because hyphens aren't `_` or `.` (R5).
 ///   - Multi-value: caller must drop the entire header entry (R6).
 ///   - List independence (R7): underscore list never matches dot names and vice versa.
-fn should_keep_header(name: &str, allowlist: &Option<Vec<(String, bool)>>, separator: char) -> bool {
+fn should_keep_header(
+    name: &str,
+    allowlist: &Option<Vec<(String, bool)>>,
+    separator: char,
+) -> bool {
     let Some(entries) = allowlist else {
         // R1: default secure - delete all headers containing separator
         return !name.contains(separator);
@@ -861,9 +874,14 @@ mod tests {
                 Value::String("X-Dot.Header".to_string()),
             ]),
         );
-        let underscore = parse_header_allowlist(&extra, "apps.http.servers.srv0", "expected_underscore_headers", '_')
-            .unwrap()
-            .unwrap();
+        let underscore = parse_header_allowlist(
+            &extra,
+            "apps.http.servers.srv0",
+            "expected_underscore_headers",
+            '_',
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             underscore,
             vec![
@@ -872,9 +890,14 @@ mod tests {
                 ("plain_text".to_string(), false),
             ]
         );
-        let dot = parse_header_allowlist(&extra, "apps.http.servers.srv0", "expected_dot_headers", '.')
-            .unwrap()
-            .unwrap();
+        let dot = parse_header_allowlist(
+            &extra,
+            "apps.http.servers.srv0",
+            "expected_dot_headers",
+            '.',
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             dot,
             vec![
@@ -892,8 +915,13 @@ mod tests {
             "expected_underscore_headers".to_string(),
             Value::Array(vec![Value::String("Remote_Üser".to_string())]),
         );
-        let err = parse_header_allowlist(&extra, "apps.http.servers.srv0", "expected_underscore_headers", '_')
-            .unwrap_err();
+        let err = parse_header_allowlist(
+            &extra,
+            "apps.http.servers.srv0",
+            "expected_underscore_headers",
+            '_',
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("non-ASCII"));
 
         // `*` anywhere but trailing
@@ -902,8 +930,13 @@ mod tests {
             "expected_underscore_headers".to_string(),
             Value::Array(vec![Value::String("Remote_*User".to_string())]),
         );
-        let err = parse_header_allowlist(&extra, "apps.http.servers.srv0", "expected_underscore_headers", '_')
-            .unwrap_err();
+        let err = parse_header_allowlist(
+            &extra,
+            "apps.http.servers.srv0",
+            "expected_underscore_headers",
+            '_',
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("non-trailing position"));
 
         // missing separator
@@ -912,8 +945,13 @@ mod tests {
             "expected_underscore_headers".to_string(),
             Value::Array(vec![Value::String("RemoteUser".to_string())]),
         );
-        let err = parse_header_allowlist(&extra, "apps.http.servers.srv0", "expected_underscore_headers", '_')
-            .unwrap_err();
+        let err = parse_header_allowlist(
+            &extra,
+            "apps.http.servers.srv0",
+            "expected_underscore_headers",
+            '_',
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("must contain `_`"));
 
         // duplicate entries
@@ -925,8 +963,13 @@ mod tests {
                 Value::String("remote_user".to_string()),
             ]),
         );
-        let err = parse_header_allowlist(&extra, "apps.http.servers.srv0", "expected_underscore_headers", '_')
-            .unwrap_err();
+        let err = parse_header_allowlist(
+            &extra,
+            "apps.http.servers.srv0",
+            "expected_underscore_headers",
+            '_',
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("duplicate entry"));
 
         // wrong separator for the list
@@ -935,8 +978,13 @@ mod tests {
             "expected_underscore_headers".to_string(),
             Value::Array(vec![Value::String("Remote.User".to_string())]),
         );
-        let err = parse_header_allowlist(&extra, "apps.http.servers.srv0", "expected_underscore_headers", '_')
-            .unwrap_err();
+        let err = parse_header_allowlist(
+            &extra,
+            "apps.http.servers.srv0",
+            "expected_underscore_headers",
+            '_',
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("`.`"));
 
         // not a string
@@ -945,8 +993,13 @@ mod tests {
             "expected_underscore_headers".to_string(),
             Value::Array(vec![Value::Number(42.into())]),
         );
-        let err = parse_header_allowlist(&extra, "apps.http.servers.srv0", "expected_underscore_headers", '_')
-            .unwrap_err();
+        let err = parse_header_allowlist(
+            &extra,
+            "apps.http.servers.srv0",
+            "expected_underscore_headers",
+            '_',
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("must be a string"));
     }
 
@@ -971,7 +1024,7 @@ mod tests {
         assert!(should_keep_header("REMOTE_USER", &allowlist, '_'));
         assert!(!should_keep_header("Remote-User", &allowlist, '_')); // hyphen variant dropped
         assert!(!should_keep_header("Other_Header", &allowlist, '_')); // not in allowlist
-        // Prefix glob match
+                                                                       // Prefix glob match
         assert!(should_keep_header("X_My_Header_Value", &allowlist, '_'));
         assert!(should_keep_header("x_my_header_anything", &allowlist, '_'));
         // R4: prefix glob never matches name containing the other separator
@@ -982,14 +1035,25 @@ mod tests {
 
     #[test]
     fn should_keep_header_dot_list() {
-        let allowlist = Some(vec![("remote.user".to_string(), false), ("x.dot.header".to_string(), false)]);
+        let allowlist = Some(vec![
+            ("remote.user".to_string(), false),
+            ("x.dot.header".to_string(), false),
+        ]);
         assert!(should_keep_header("Remote.User", &allowlist, '.'));
         assert!(!should_keep_header("Remote_User", &allowlist, '.')); // underscore not in dot list
         assert!(!should_keep_header("x.dot.header.extra", &allowlist, '.'));
         // Dot prefix glob
         let allowlist_dot_glob = Some(vec![("x.dot".to_string(), true)]);
-        assert!(should_keep_header("x.dot.anything", &allowlist_dot_glob, '.'));
-        assert!(!should_keep_header("x_dot.anything", &allowlist_dot_glob, '.')); // underscore not in dot list
+        assert!(should_keep_header(
+            "x.dot.anything",
+            &allowlist_dot_glob,
+            '.'
+        ));
+        assert!(!should_keep_header(
+            "x_dot.anything",
+            &allowlist_dot_glob,
+            '.'
+        )); // underscore not in dot list
     }
 }
 
