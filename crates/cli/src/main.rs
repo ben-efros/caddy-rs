@@ -2822,5 +2822,12 @@ mod tests {
         let request = server.await.expect("server task");
         assert_eq!(response.status, http::StatusCode::OK);
         assert!(request.starts_with("POST /load HTTP/1.1"), "{request}");
+        assert!(
+            request.to_ascii_lowercase().contains(&format!(
+                "host: {}",
+                address.to_string().to_ascii_lowercase()
+            )),
+            "{request}"
+        );
     }
 }

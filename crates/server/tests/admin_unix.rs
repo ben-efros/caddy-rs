@@ -69,7 +69,7 @@ async fn request_tcp(address: SocketAddr, method: &str, target: &str) -> u16 {
     let request = hyper::Request::builder()
         .method(method)
         .uri(format!("http://{address}{target}"))
-        .header(http::header::HOST, "example.com")
+        .header(http::header::HOST, address.to_string())
         .body(Full::new(Bytes::new()))
         .expect("request builds");
     client
@@ -109,6 +109,77 @@ async fn unix_admin_serves_the_api_and_the_socket_is_removed_on_shutdown() {
         !path.exists(),
         "the socket file is removed on graceful shutdown"
     );
+}
+
+#[tokio::test]
+async fn stable_tcp_listener_refreshes_origin_policy_on_reload() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("reserve port")
+        .local_addr()
+        .expect("local addr")
+        .port();
+    let (store, mut runtime) = runtime_with_admin(serde_json::json!({
+        "listen": format!("127.0.0.1:{port}"),
+        "enforce_origin": true,
+        "origins": ["http://allowed.example"]
+    }))
+    .await;
+    let address = runtime.admin_address().expect("TCP admin listener bound");
+
+    let before = request_tcp_with_origin(address, "GET", "/config/", "http://allowed.example");
+    assert_eq!(before.await, 200);
+    let before = request_tcp_with_origin(address, "POST", "/load", "http://allowed.example");
+    assert_eq!(before.await, 200);
+
+    store
+        .load(config_with_admin(serde_json::json!({
+            "listen": format!("127.0.0.1:{port}"),
+            "enforce_origin": true,
+            "origins": ["http://revoked.example"]
+        })))
+        .expect("reload generation loads");
+    runtime.apply().await.expect("reload applies");
+    let address = runtime
+        .admin_address()
+        .expect("TCP admin listener bound after reload");
+
+    let after = request_tcp_with_origin(address, "GET", "/config/", "http://allowed.example");
+    assert_eq!(after.await, 403);
+    let after = request_tcp_with_origin(address, "POST", "/load", "http://allowed.example");
+    assert_eq!(after.await, 403);
+    runtime.shutdown().await;
+}
+
+async fn request_tcp_with_origin(
+    address: SocketAddr,
+    method: &str,
+    target: &str,
+    origin: &str,
+) -> u16 {
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+    let request = hyper::Request::builder()
+        .method(method)
+        .uri(format!("http://{address}{target}"))
+        .header(http::header::HOST, "allowed.example")
+        .header(http::header::ORIGIN, origin)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(if method == "POST" {
+            let config = config_with_admin(serde_json::json!({
+                "listen": "127.0.0.1:0",
+                "enforce_origin": true,
+                "origins": ["http://revoked.example"]
+            }));
+            Bytes::from(serde_json::to_vec(&config.to_value().expect("config JSON")).expect("JSON"))
+        } else {
+            Bytes::new()
+        }))
+        .expect("request builds");
+    client
+        .request(request)
+        .await
+        .expect("admin request")
+        .status()
+        .as_u16()
 }
 
 #[tokio::test]

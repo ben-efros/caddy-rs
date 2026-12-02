@@ -3063,6 +3063,38 @@ struct AdminService {
     api: AdminApi,
 }
 
+/// Resolve the Host value exactly enough for caddy-rs's upstream-compatible origin policy:
+/// URI authority wins, otherwise the Host header; duplicate Host headers are invalid.
+fn admin_request_headers(
+    mut headers: http::HeaderMap,
+    uri: &http::Uri,
+) -> Result<http::HeaderMap, caddy_rs_admin::AdminResponse> {
+    if headers.get_all(http::header::HOST).iter().count() > 1 {
+        return Err(caddy_rs_admin::AdminResponse::api_error(
+            http::StatusCode::BAD_REQUEST,
+            "too many Host headers",
+        ));
+    }
+    if let Some(authority) = uri.authority() {
+        if let Ok(value) = http::HeaderValue::from_str(authority.as_str()) {
+            headers.insert(http::header::HOST, value);
+        }
+    } else if !headers.contains_key(http::header::HOST) {
+        headers.insert(http::header::HOST, http::HeaderValue::from_static(""));
+    }
+    Ok(headers)
+}
+
+fn admin_hyper_response(response: caddy_rs_admin::AdminResponse) -> hyper::Response<Body> {
+    let mut builder = hyper::Response::builder().status(response.status);
+    for (name, value) in &response.headers {
+        builder = builder.header(name, value);
+    }
+    builder
+        .body(Body::from_bytes(response.body))
+        .expect("admin response is valid")
+}
+
 impl Clone for AdminService {
     fn clone(&self) -> Self {
         Self {
@@ -3082,6 +3114,12 @@ impl hyper::service::Service<hyper::Request<Incoming>> for AdminService {
         let api = self.api.clone();
         Box::pin(async move {
             let (parts, body) = request.into_parts();
+            let headers = match admin_request_headers(parts.headers, &parts.uri) {
+                Ok(headers) => headers,
+                Err(rejection) => {
+                    return Ok::<_, std::convert::Infallible>(admin_hyper_response(rejection))
+                }
+            };
             let body = match body.collect().await {
                 Ok(collected) => collected.to_bytes(),
                 Err(_) => Bytes::new(),
@@ -3095,7 +3133,7 @@ impl hyper::service::Service<hyper::Request<Incoming>> for AdminService {
                 .handle(AdminRequest {
                     method: parts.method,
                     path,
-                    headers: parts.headers,
+                    headers,
                     body,
                     client_identity: caddy_rs_admin::ClientIdentity::NotPresented,
                 })
@@ -3241,6 +3279,14 @@ pub(crate) async fn bind_admin(
     let socket_addr = listener
         .local_addr()
         .map_err(|error| Error::bind(configured, error))?;
+    let resolved_policy = caddy_rs_admin::OriginPolicy::from_admin(
+        api.store()
+            .current()
+            .and_then(|generation| generation.config().admin.clone())
+            .as_ref(),
+    )
+    .with_resolved_listener(socket_addr);
+    let api = api.with_origin_policy(resolved_policy);
     let (shutdown, mut receiver) = watch::channel(false);
     let (force, mut force_receiver) = watch::channel(false);
     let tracker = Arc::new(ConnectionTracker::default());
@@ -3466,6 +3512,14 @@ pub(crate) async fn bind_admin_remote(
                             let identity = identity.clone();
                             async move {
                                 let (parts, body) = request.into_parts();
+                                let headers = match admin_request_headers(parts.headers, &parts.uri) {
+                                    Ok(headers) => headers,
+                                    Err(rejection) => {
+                                        return Ok::<_, std::convert::Infallible>(
+                                            admin_hyper_response(rejection),
+                                        )
+                                    }
+                                };
                                 let body = match body.collect().await {
                                     Ok(collected) => collected.to_bytes(),
                                     Err(_) => Bytes::new(),
@@ -3479,7 +3533,7 @@ pub(crate) async fn bind_admin_remote(
                                     .handle(AdminRequest {
                                         method: parts.method,
                                         path,
-                                        headers: parts.headers,
+                                        headers,
                                         body,
                                         client_identity: identity,
                                     })
@@ -3531,7 +3585,7 @@ mod remote_admin_tests {
     use super::{bind_admin, bind_admin_remote, remote_admin_tls_config};
     use caddy_rs_admin::AdminApi;
     use caddy_rs_core::{
-        AdminAccess, AdminIdentity, AdminPermissions, AdminRemote, GenerationStore,
+        AdminAccess, AdminIdentity, AdminPermissions, AdminRemote, Config, GenerationStore,
     };
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -3776,6 +3830,59 @@ mod remote_admin_tests {
 
     fn api() -> AdminApi {
         AdminApi::new(Arc::new(GenerationStore::with_builtin_registry()))
+    }
+
+    #[tokio::test]
+    async fn ephemeral_admin_listener_rejects_foreign_host_for_plain_get_and_post() {
+        let store = Arc::new(GenerationStore::with_builtin_registry());
+        store
+            .load(
+                Config::from_value(serde_json::json!({
+                    "admin": {"listen": "127.0.0.1:0", "enforce_origin": false}
+                }))
+                .expect("valid ephemeral admin config"),
+            )
+            .expect("load ephemeral admin config");
+        let handle = bind_admin("127.0.0.1:0", AdminApi::new(store), None)
+            .await
+            .expect("bind ephemeral plaintext admin listener");
+        let address = handle.socket_addr.expect("bound address");
+        let foreign = "evil.example";
+
+        for (method, target, body) in [("GET", "/config/", ""), ("POST", "/load", "{}")] {
+            for host in [foreign, &address.to_string(), "LOCALHOST"] {
+                let mut stream = TcpStream::connect(address)
+                    .await
+                    .expect("connect ephemeral admin listener");
+                let request = format!(
+                    "{method} {target} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .write_all(request.as_bytes())
+                    .await
+                    .expect("write request");
+                let mut response = Vec::new();
+                stream
+                    .read_to_end(&mut response)
+                    .await
+                    .expect("read response");
+                let response = String::from_utf8_lossy(&response);
+                if host == foreign {
+                    assert!(
+                        response.starts_with("HTTP/1.1 403"),
+                        "foreign Host must be rejected for {method} {target}: {response}"
+                    );
+                } else {
+                    assert!(
+                        response.starts_with("HTTP/1.1 200"),
+                        "legitimate Host {host} must pass for {method} {target}: {response}"
+                    );
+                }
+            }
+        }
+
+        handle.stop().await;
     }
 
     fn client_config(

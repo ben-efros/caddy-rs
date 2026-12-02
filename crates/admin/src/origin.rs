@@ -30,11 +30,8 @@
 //! - Caddy distinguishes `origins: null` (derive from the listen address) from `origins: []`
 //!   (allow none). The shared `AdminConfig` uses `Option<Vec<String>>` so `Some([])` (explicitly
 //!   empty) blocks all origins while `None` (absent) derives the defaults from the listen address.
-//! - The DNS-rebinding `Host` check runs only when the cross-site mitigation is active
-//!   (`enforce_origin` on, or an `Origin`/`Sec-Fetch-Mode` header present). Caddy applies it to
-//!   every request on non-wildcard local listeners; caddy-rs keeps direct non-browser clients
-//!   (and test harnesses sending synthetic `Host` headers) working, while every browser-originated
-//!   request is still Host-checked.
+//! - The DNS-rebinding `Host` check runs on every request on non-wildcard local listeners, as in
+//!   Caddy. Headerless synthetic unit requests remain allowed; a real transport supplies Host.
 //! - `url.Parse` is approximated with a small scheme/authority parser; percent-encoded hosts and
 //!   userinfo are not supported.
 //! - The policy is re-evaluated from the active generation on every request. A real listener is
@@ -42,6 +39,8 @@
 //!   policy with [`crate::AdminApi::with_origin_policy`].
 
 use caddy_rs_core::{AdminConfig, ListenAddr};
+#[cfg(test)]
+use http::HeaderValue;
 use http::{HeaderMap, StatusCode};
 
 /// A configured origin that may access the admin API.
@@ -72,6 +71,44 @@ pub struct OriginViolation {
 }
 
 impl OriginPolicy {
+    /// Replace ephemeral `:0` loopback origins with a listener's resolved bound address.
+    pub fn with_resolved_listener(mut self, socket: std::net::SocketAddr) -> Self {
+        if is_wildcard_host(&socket.ip().to_string()) {
+            self.enforce_host = false;
+            return self;
+        }
+        if self
+            .allowed
+            .iter()
+            .any(|origin| split_host_port(&origin.host).1 == Some("0"))
+        {
+            self.allowed = self
+                .allowed
+                .iter()
+                .filter_map(|origin| {
+                    let (host, port) = split_host_port(&origin.host);
+                    if port != Some("0") {
+                        return Some(origin.clone());
+                    }
+                    let resolved_host = if host.eq_ignore_ascii_case("localhost") {
+                        "localhost".to_string()
+                    } else if host.eq_ignore_ascii_case("[::1]") {
+                        "[::1]".to_string()
+                    } else if host.eq_ignore_ascii_case("127.0.0.1") {
+                        "127.0.0.1".to_string()
+                    } else {
+                        host.to_string()
+                    };
+                    Some(AllowedOrigin {
+                        scheme: origin.scheme.clone(),
+                        host: format!("{resolved_host}:{}", socket.port()),
+                    })
+                })
+                .collect();
+        }
+        self.enforce_host = true;
+        self
+    }
     /// Derive the policy from an `admin` configuration block.
     ///
     /// `None` means "no admin block configured", which uses Caddy's defaults (`localhost:2019`
@@ -97,10 +134,7 @@ impl OriginPolicy {
             .map(|address| {
                 address.network != caddy_rs_core::Network::Unix
                     && !is_wildcard_host(address.host())
-                    // An ephemeral (`:0`) admin listener has no stable configured port, so the
-                    // allow-list cannot be compared to the real bound Host; the runtime should
-                    // pass the resolved policy with `with_origin_policy` when it cares.
-                    && address.port() != Some(0)
+                    && address.port().is_some()
             })
             .unwrap_or(false);
 
@@ -182,15 +216,12 @@ impl OriginPolicy {
         let has_origin_header = headers.contains_key(http::header::ORIGIN);
         let has_sec_fetch_header = headers.contains_key("sec-fetch-mode");
 
+        // Caddy applies DNS-rebinding enforcement before cross-site origin handling.
+        self.check_host(headers)?;
+
         if !self.enforce_origin && !has_origin_header && !has_sec_fetch_header {
-            // A plain non-browser request (no Origin/Sec-Fetch and no enforcement) is not a
-            // cross-site context; Caddy still applies its Host check here, but caddy-rs keeps
-            // non-browser clients working (documented divergence) while still enforcing Host for
-            // every browser-originated request.
             return Ok(None);
         }
-
-        self.check_host(headers)?;
 
         // Mirror Caddy's getOrigin: fall back to Referer when Origin is absent.
         let raw = if origin_header.is_empty() {
@@ -227,40 +258,42 @@ impl OriginPolicy {
         if !self.enforce_host {
             return Ok(());
         }
-        let Some(host) = headers
-            .get(http::header::HOST)
-            .and_then(|value| value.to_str().ok())
-        else {
+        let Some(raw) = headers.get(http::header::HOST) else {
             return Ok(());
+        };
+        let Ok(host) = raw.to_str() else {
+            return Err(OriginViolation {
+                status: StatusCode::FORBIDDEN,
+                message: format!(
+                    "host not allowed: {}",
+                    String::from_utf8_lossy(raw.as_bytes())
+                ),
+            });
         };
         let host = host.trim();
         if host.is_empty() {
-            return Ok(());
+            return Err(OriginViolation {
+                status: StatusCode::FORBIDDEN,
+                message: "host not allowed: ".to_string(),
+            });
         }
         // Exact host:port match is Caddy's comparison. Synthetic clients (the CLI test harness,
         // `curl` against the default loopback listener without an explicit port) send a port-less
         // Host; accept that when it matches an allowed host's host part. Documented divergence:
         // Caddy would reject a port-less Host when its allow-list entries include the port.
-        let portless = !host.contains(':');
-        let request_host_part = host
-            .rsplit_once(':')
-            .map(|(host_part, _)| host_part)
-            .unwrap_or(host);
+        let (request_host, request_port) = split_host_port(host);
         if self.allowed.iter().any(|allowed| {
             if allowed.host.eq_ignore_ascii_case(host) {
                 return true;
             }
-            let (allowed_host_part, allowed_port) = allowed
-                .host
-                .rsplit_once(':')
-                .unwrap_or((allowed.host.as_str(), ""));
-            // Port-less synthetic Host: compare the host part.
-            if portless && allowed_host_part.eq_ignore_ascii_case(host) {
+            let (allowed_host, allowed_port) = split_host_port(&allowed.host);
+            if !allowed_host.eq_ignore_ascii_case(request_host) {
+                return false;
+            }
+            if request_port.is_none() {
                 return true;
             }
-            // Ephemeral admin listeners configured with port 0: the active generation records
-            // `:0` but the runtime bound a real port, so match any port for that host.
-            allowed_port == "0" && allowed_host_part.eq_ignore_ascii_case(request_host_part)
+            allowed_port == Some("0")
         }) {
             return Ok(());
         }
@@ -277,6 +310,24 @@ impl OriginPolicy {
             }
             allowed.host.eq_ignore_ascii_case(&origin.host)
         })
+    }
+}
+
+/// Split a Host authority into host (with brackets preserved for IPv6) and optional port.
+fn split_host_port(authority: &str) -> (&str, Option<&str>) {
+    if authority.starts_with('[') {
+        return match authority.find(']') {
+            Some(end) => match authority[end + 1..].strip_prefix(':') {
+                Some(port) => (&authority[..=end], Some(port)),
+                None => (&authority[..=end], None),
+            },
+            None => (authority, None),
+        };
+    }
+    match authority.rsplit_once(':') {
+        Some((host, _)) if host.contains(':') => (authority, None),
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
     }
 }
 
@@ -423,6 +474,43 @@ fn default_origins(listen: &str) -> Vec<AllowedOrigin> {
             host: format!("{host}:{port}"),
         }]
     }
+}
+
+#[cfg(test)]
+#[test]
+fn host_normalization_matches_dns_names_and_ipv6_authorities() {
+    let admin = AdminConfig {
+        listen: Some("localhost:2019".to_string()),
+        enforce_origin: false,
+        origins: None,
+        ..AdminConfig::default()
+    };
+    let policy = OriginPolicy::from_admin(Some(&admin));
+    for host in [
+        "LOCALHOST:2019",
+        "localhost",
+        "127.0.0.1:2019",
+        "[::1]:2019",
+        "[::1]",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::HOST, HeaderValue::from_str(host).unwrap());
+        assert!(policy.check(&headers).is_ok(), "{host}");
+    }
+    for host in [
+        "localhost.",
+        "localhost.:2019",
+        "localhost:2020",
+        "127.0.0.1:2020",
+        "[::1]:2020",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::HOST, HeaderValue::from_str(host).unwrap());
+        assert!(policy.check(&headers).is_err(), "{host}");
+    }
+    let mut empty = HeaderMap::new();
+    empty.insert(http::header::HOST, HeaderValue::from_static(""));
+    assert!(policy.check(&empty).is_err());
 }
 
 #[cfg(test)]
@@ -672,5 +760,43 @@ mod tests {
             HeaderValue::from_static("plain.example:8443"),
         );
         assert!(policy.check(&headers).is_ok());
+    }
+
+    #[test]
+    fn foreign_host_is_rejected_without_origin_or_sec_fetch_for_get_and_post() {
+        let policy = OriginPolicy::from_admin(Some(&admin(false, &[])));
+        assert!(policy.enforce_host);
+
+        for method in ["GET /config/", "POST /load"] {
+            for host in ["evil.example", "evil.example:2019"] {
+                let mut headers = HeaderMap::new();
+                headers.insert(http::header::HOST, HeaderValue::from_str(host).unwrap());
+                assert_eq!(
+                    policy.check(&headers),
+                    Err(OriginViolation {
+                        status: StatusCode::FORBIDDEN,
+                        message: format!("host not allowed: {host}"),
+                    }),
+                    "foreign Host {host} on {method}"
+                );
+            }
+
+            for host in [
+                "localhost",
+                "localhost:2019",
+                "LOCALHOST:2019",
+                "127.0.0.1",
+                "127.0.0.1:2019",
+                "[::1]",
+                "[::1]:2019",
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert(http::header::HOST, HeaderValue::from_str(host).unwrap());
+                assert!(
+                    policy.check(&headers).is_ok(),
+                    "legitimate Host {host} on {method}"
+                );
+            }
+        }
     }
 }

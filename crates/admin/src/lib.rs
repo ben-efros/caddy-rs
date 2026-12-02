@@ -601,7 +601,7 @@ pub struct AdminApi {
     store: Arc<GenerationStore>,
     drain_timeout: Duration,
     reload_notify: Option<Arc<tokio::sync::Notify>>,
-    origin_policy: Option<OriginPolicy>,
+    origin_policy: Arc<std::sync::RwLock<Option<OriginPolicy>>>,
     metrics: MetricsRegistry,
     /// Caddy data directory containing `pki/authorities` (admin `/pki` endpoints).
     data_dir: Option<PathBuf>,
@@ -793,7 +793,7 @@ impl AdminApi {
             store,
             drain_timeout: Duration::from_secs(30),
             reload_notify: None,
-            origin_policy: None,
+            origin_policy: Arc::new(std::sync::RwLock::new(None)),
             metrics: MetricsRegistry::new(),
             data_dir: None,
             upstream_status_source: None,
@@ -943,9 +943,14 @@ impl AdminApi {
     /// that started it. Without this override the policy is derived from the active generation on
     /// every request, which is convenient for tests and for transports that can restart the admin
     /// listener with a new configuration.
-    pub fn with_origin_policy(mut self, policy: OriginPolicy) -> Self {
-        self.origin_policy = Some(policy);
+    pub fn with_origin_policy(self, policy: OriginPolicy) -> Self {
+        *self.origin_policy.write().expect("origin policy lock") = Some(policy);
         self
+    }
+
+    /// Atomically refresh the listener-bound origin policy after a generation reload.
+    pub fn refresh_origin_policy(&self, policy: OriginPolicy) {
+        *self.origin_policy.write().expect("origin policy lock") = Some(policy);
     }
 
     /// Override the graceful-drain timeout for replaced generations.
@@ -968,8 +973,13 @@ impl AdminApi {
     /// The origin policy for this request: an explicit startup policy if configured, otherwise the
     /// active generation's `admin` block (Caddy defaults when there is no generation).
     fn origin_policy(&self) -> OriginPolicy {
-        if let Some(policy) = &self.origin_policy {
-            return policy.clone();
+        if let Some(policy) = self
+            .origin_policy
+            .read()
+            .expect("origin policy lock")
+            .clone()
+        {
+            return policy;
         }
         let admin = self
             .store
