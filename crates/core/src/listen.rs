@@ -44,6 +44,8 @@ pub struct ListenAddr {
     pub network: Network,
     /// Address portion: `host:port` for TCP/UDP, filesystem path for Unix.
     pub address: String,
+    /// Explicit Unix socket mode suffix, if present.
+    pub unix_mode: Option<u32>,
 }
 
 impl ListenAddr {
@@ -64,12 +66,39 @@ impl ListenAddr {
 
         match network {
             Network::Unix => {
-                if !address.starts_with('/') {
+                let (path, explicit_mode) = if let Some((path, mode)) = address.split_once('|') {
+                    if path.is_empty() {
+                        return Err("unix socket mode suffix has an empty path".to_string());
+                    }
+                    if mode.is_empty() {
+                        return Err("unix socket mode suffix is empty".to_string());
+                    }
+                    if !mode.bytes().all(|byte| matches!(byte, b'0'..=b'7')) {
+                        return Err(format!(
+                            "unsupported Unix socket mode suffix `|{mode}`; expected an octal mode"
+                        ));
+                    }
+                    let mode = u32::from_str_radix(mode, 8).map_err(|_| {
+                        format!(
+                            "unsupported Unix socket mode suffix `|{mode}`; expected an octal mode"
+                        )
+                    })?;
+                    if mode & 0o200 == 0 {
+                        return Err(format!(
+                            "unsupported Unix socket mode suffix `|{mode:o}`; owner write permission `-w-` is required"
+                        ));
+                    }
+                    (path, Some(mode))
+                } else {
+                    (address, None)
+                };
+                if !path.starts_with('/') {
                     return Err("unix socket path must be absolute".to_string());
                 }
                 Ok(Self {
                     network,
-                    address: address.to_string(),
+                    address: path.to_string(),
+                    unix_mode: explicit_mode,
                 })
             }
             Network::Tcp | Network::Udp => {
@@ -77,6 +106,7 @@ impl ListenAddr {
                 Ok(Self {
                     network,
                     address: address.to_string(),
+                    unix_mode: None,
                 })
             }
         }
@@ -157,9 +187,46 @@ impl fmt::Display for ListenAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.network {
             Network::Tcp => f.write_str(&self.address),
-            _ => write!(f, "{}/{}", self.network, self.address),
+            Network::Udp => write!(f, "{}/{}", self.network, self.address),
+            Network::Unix => match self.unix_mode {
+                Some(mode) => write!(f, "unix/{}|{mode:04o}", self.address),
+                None => write!(f, "unix/{}", self.address),
+            },
         }
     }
+}
+
+/// Normalize a Unix filesystem socket path for collision checks and binding.
+///
+/// This lexically removes `.`/`..`, canonicalizes an existing parent directory (including symlinks),
+/// and deliberately does not canonicalize the final socket name, which need not exist yet.
+pub fn normalized_unix_socket_path(path: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+
+    let path = Path::new(path);
+    let components: Vec<Component<'_>> = path.components().collect();
+    let mut resolved = PathBuf::new();
+    for (index, component) in components.iter().enumerate() {
+        match component {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                let candidate = resolved.join(name);
+                let is_final_name = index + 1 == components.len();
+                resolved = if is_final_name {
+                    candidate
+                } else {
+                    std::fs::canonicalize(&candidate).unwrap_or(candidate)
+                };
+            }
+        }
+    }
+
+    resolved.to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -192,6 +259,31 @@ mod tests {
     }
 
     #[test]
+    fn parses_unix_socket_modes_and_rejects_malformed_suffixes() {
+        let owner_write = ListenAddr::parse("unix//run/admin.sock|0200").unwrap();
+        assert_eq!(owner_write.address, "/run/admin.sock");
+        assert_eq!(owner_write.unix_mode, Some(0o200));
+
+        let owner_rw = ListenAddr::parse("unix//run/admin.sock|0600").unwrap();
+        assert_eq!(owner_rw.address, "/run/admin.sock");
+        assert_eq!(owner_rw.unix_mode, Some(0o600));
+
+        for input in [
+            "unix//run/admin.sock|",
+            "unix//run/admin.sock|abc",
+            "unix//run/admin.sock|0888",
+            "unix//run/admin.sock|1000",
+            "unix//run/admin.sock|0400",
+            "unix//run/admin.sock|0100",
+            "unix//run/admin.sock|0522",
+            "unix//run/admin.sock|0600|0700",
+        ] {
+            let err = ListenAddr::parse(input).expect_err(input);
+            assert!(err.contains("mode suffix"), "{input}: {err}");
+        }
+    }
+
+    #[test]
     fn extracts_host_and_port() {
         let addr = ListenAddr::parse("[::1]:8443").unwrap();
         assert_eq!(addr.host(), "[::1]");
@@ -204,5 +296,64 @@ mod tests {
     fn displays_unix_address_with_network_prefix() {
         let addr = ListenAddr::parse("unix//run/caddy.sock").unwrap();
         assert_eq!(addr.to_string(), "unix//run/caddy.sock");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalizes_dot_and_symlink_parent_unix_paths() {
+        use std::os::unix::fs::symlink;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("caddy-rs-listen-{nanos}"));
+        std::fs::create_dir(&directory).expect("create temp directory");
+        let real = directory.join("real");
+        std::fs::create_dir(&real).expect("create real directory");
+        let alias = directory.join("alias");
+        symlink(&real, &alias).expect("create parent symlink");
+
+        let direct = normalized_unix_socket_path(&real.join("app.sock").display().to_string());
+        let aliased = normalized_unix_socket_path(&alias.join("./app.sock").display().to_string());
+        assert_eq!(
+            direct, aliased,
+            "dot and symlink-parent aliases must collide"
+        );
+        std::fs::remove_dir_all(directory).expect("cleanup temp directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_dot_dot_after_a_symlink_in_posix_order() {
+        use std::os::unix::fs::symlink;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("caddy-rs-listen-posix-{nanos}"));
+        std::fs::create_dir(&directory).expect("create temp directory");
+        let _cleanup = Cleanup(directory.clone());
+        let real = directory.join("real");
+        let nested = real.join("nested");
+        std::fs::create_dir_all(&nested).expect("create real nested directory");
+        let link = directory.join("link");
+        symlink(&nested, &link).expect("create symlink");
+
+        let aliased =
+            normalized_unix_socket_path(&link.join("..").join("app.sock").display().to_string());
+        let direct = normalized_unix_socket_path(&real.join("app.sock").display().to_string());
+        assert_eq!(
+            aliased, direct,
+            "POSIX resolves link before `..`, so {link:?}/../app.sock is {direct:?}"
+        );
     }
 }
