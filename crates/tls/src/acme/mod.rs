@@ -2198,18 +2198,35 @@ fn storage_path(root: &Path, key: &str) -> Result<PathBuf> {
     Ok(root.join(key))
 }
 
-/// Restrict an existing file or directory to its owner when it is readable or writable by anyone
-/// else. Material written by an earlier version used the default umask (0644 files in 0755
-/// directories); reading or rewriting it must not leave it that way. Best effort: a failure to
-/// chmod must not turn a working ACME account into an outage.
+/// Restrict an existing file or directory to exact owner-only modes and verify it.
 #[cfg(unix)]
-async fn restrict_to_owner(path: &Path, mode: u32) {
+async fn restrict_to_owner(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if let Ok(metadata) = fs::metadata(path).await {
-        if metadata.permissions().mode() & 0o077 != 0 {
-            let _ = fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await;
-        }
+    let metadata = fs::symlink_metadata(path).await?;
+    if metadata.file_type().is_symlink() {
+        return Err(Error::Io(std::io::Error::other(format!(
+            "refusing symlinked private storage path `{}`",
+            path.display()
+        ))));
     }
+    if metadata.permissions().mode() & 0o777 != mode {
+        fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await?;
+    }
+    let metadata = fs::symlink_metadata(path).await?;
+    if metadata.file_type().is_symlink() {
+        return Err(Error::Io(std::io::Error::other(format!(
+            "private storage path `{}` became a symlink",
+            path.display()
+        ))));
+    }
+    let actual = metadata.permissions().mode() & 0o777;
+    if actual != mode {
+        return Err(Error::Io(std::io::Error::other(format!(
+            "private storage path `{}` remains at mode {actual:o}; expected {mode:o}",
+            path.display()
+        ))));
+    }
+    Ok(())
 }
 
 /// [`AcmeStorage`] over the filesystem certificate storage root.
@@ -2224,12 +2241,21 @@ impl AcmeStorage for FileStorage {
 
     async fn load(&self, key: &str) -> Result<Option<Vec<u8>>> {
         let path = storage_path(self.root(), key)?;
+        #[cfg(unix)]
+        if let Ok(metadata) = fs::symlink_metadata(&path).await {
+            if metadata.file_type().is_symlink() {
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "refusing symlinked account storage path `{}`",
+                    path.display()
+                ))));
+            }
+        }
         match fs::read(&path).await {
             Ok(value) => {
                 // Self-heal material an earlier version wrote world-readable (see
                 // `restrict_to_owner`); without this an existing account key stays 0644 forever.
                 #[cfg(unix)]
-                restrict_to_owner(&path, 0o600).await;
+                restrict_to_owner(&path, 0o600).await?;
                 Ok(Some(value))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -2240,6 +2266,47 @@ impl AcmeStorage for FileStorage {
     async fn store(&self, key: &str, value: &[u8]) -> Result<()> {
         let path = storage_path(self.root(), key)?;
         if let Some(parent) = path.parent() {
+            let mut root_builder = fs::DirBuilder::new();
+            root_builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                root_builder.mode(0o700);
+            }
+            root_builder.create(self.root()).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(self.root(), std::fs::Permissions::from_mode(0o700)).await?;
+                let root = fs::canonicalize(self.root()).await.map_err(Error::Io)?;
+                let absolute_path = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    std::env::current_dir().map_err(Error::Io)?.join(&path)
+                };
+                let relative = absolute_path.strip_prefix(&root).map_err(|_| {
+                    Error::Io(std::io::Error::other(format!(
+                        "account storage path `{}` escapes root `{}`",
+                        absolute_path.display(),
+                        root.display()
+                    )))
+                })?;
+                let mut current = root;
+                for component in relative.components() {
+                    current.push(component.as_os_str());
+                    match fs::symlink_metadata(&current).await {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            return Err(Error::Io(std::io::Error::other(format!(
+                                "account storage path component `{}` is a symlink",
+                                current.display()
+                            ))));
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(error) => return Err(Error::Io(error)),
+                    }
+                }
+            }
             // Owner-only directories: ACME account keys live under here, and a default (0755)
             // directory plus a default umask made them readable by every local user.
             let mut builder = fs::DirBuilder::new();
@@ -2255,7 +2322,7 @@ impl AcmeStorage for FileStorage {
                 .skip(1)
                 .take_while(|ancestor| *ancestor != self.root())
             {
-                restrict_to_owner(ancestor, 0o700).await;
+                restrict_to_owner(ancestor, 0o700).await?;
             }
         }
         // A unique temporary name per write, created exclusively and with owner-only permissions
@@ -2281,15 +2348,33 @@ impl AcmeStorage for FileStorage {
         // Opening exclusively means a failure here names a file this call did not create, so it is
         // never removed; only a temporary this call made is cleaned up on a later error.
         let mut file = options.open(&temporary).await?;
+        let mut renamed = false;
         let written = async {
             tokio::io::AsyncWriteExt::write_all(&mut file, value).await?;
             tokio::io::AsyncWriteExt::flush(&mut file).await?;
             file.sync_all().await?;
-            fs::rename(&temporary, &path).await
+            #[cfg(test)]
+            if self.fail_account_key_rename {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "test-injected account-key rename failure",
+                ));
+            }
+            fs::rename(&temporary, &path).await?;
+            renamed = true;
+            #[cfg(unix)]
+            restrict_to_owner(&path, 0o600)
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            Ok::<(), std::io::Error>(())
         }
         .await;
         if let Err(error) = written {
             let _ = fs::remove_file(&temporary).await;
+            #[cfg(unix)]
+            if renamed {
+                let _ = fs::remove_file(&path).await;
+            }
             return Err(Error::Io(error));
         }
         Ok(())

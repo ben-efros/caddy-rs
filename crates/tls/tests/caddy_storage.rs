@@ -32,6 +32,217 @@ fn copy_tree(source: &Path, destination: &Path) {
     }
 }
 
+fn fixture_certificate(name: &str) -> StoredCertificate {
+    StoredCertificate {
+        domains: vec![name.to_string()],
+        certificate_pem: vec![
+            "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----".to_string(),
+        ],
+        private_key_pem: "-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----"
+            .to_string(),
+        token_key: None,
+        not_after_unix: 1,
+        issuer_data: None,
+        metadata_extra: Default::default(),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_key_and_directories_are_owner_only_even_with_permissive_umask() {
+    if std::env::var_os("CADDY_TLS_UMASK_CHILD").is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let storage = FileStorage::new(temporary.path());
+        let key = format!("{}/owned.example", caddy_issuer_key("local"));
+        storage
+            .store(&key, &fixture_certificate("owned.example"))
+            .await
+            .unwrap();
+
+        let directory = temporary
+            .path()
+            .join("certificates")
+            .join("local")
+            .join("owned.example");
+        let key_path = directory.join("owned.example.key");
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("umask 000; exec \"$1\" --exact \"$2\"")
+        .arg("sh")
+        .arg(exe)
+        .arg("private_key_and_directories_are_owner_only_even_with_permissive_umask")
+        .env("CADDY_TLS_UMASK_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "umask child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn existing_loose_key_is_replaced_owner_only_and_tightened() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let directory = temporary
+        .path()
+        .join("certificates")
+        .join("local")
+        .join("loose.example");
+    std::fs::create_dir_all(&directory).unwrap();
+    let key_path = directory.join("loose.example.key");
+    std::fs::write(&key_path, b"old").unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let storage = FileStorage::new(temporary.path());
+    storage
+        .store("local/loose.example", &fixture_certificate("loose.example"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::metadata(key_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn overwriting_hard_linked_loose_key_does_not_leave_old_alias_loose() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let alias = tempfile::tempdir().unwrap();
+    let directory = temporary.path().join("certificates/local/hardlink.example");
+    std::fs::create_dir_all(&directory).unwrap();
+    let key_path = directory.join("hardlink.example.key");
+    std::fs::write(&key_path, b"old-key").unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let alias_path = alias.path().join("old-key.alias");
+    std::fs::hard_link(&key_path, &alias_path).unwrap();
+
+    let storage = FileStorage::new(temporary.path());
+    storage
+        .store(
+            "local/hardlink.example",
+            &fixture_certificate("hardlink.example"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::metadata(&alias_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fresh_absolute_relative_and_existing_roots_are_supported() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = tempfile::tempdir().unwrap();
+
+    let fresh = parent.path().join("fresh");
+    let storage = FileStorage::new(&fresh);
+    storage
+        .store("local/root.example", &fixture_certificate("root.example"))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    let absolute = parent.path().join("absolute");
+    std::fs::create_dir(&absolute).unwrap();
+    let storage = FileStorage::new(&absolute);
+    storage
+        .store(
+            "local/absolute.example",
+            &fixture_certificate("absolute.example"),
+        )
+        .await
+        .unwrap();
+
+    let relative =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target-private-relative-test");
+    let _ = std::fs::remove_dir_all(&relative);
+    let storage = FileStorage::new(&relative);
+    storage
+        .store(
+            "local/relative.example",
+            &fixture_certificate("relative.example"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&relative).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    std::fs::remove_dir_all(&relative).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_certificate_directory_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let certificates = temporary.path().join("certificates");
+    std::fs::create_dir_all(certificates.join("local")).unwrap();
+    std::fs::remove_dir(certificates.join("local")).unwrap();
+    symlink(outside.path(), certificates.join("local")).unwrap();
+
+    let storage = FileStorage::new(temporary.path());
+    let result = storage
+        .store(
+            "local/symlink.example",
+            &fixture_certificate("symlink.example"),
+        )
+        .await;
+
+    assert!(result.is_err(), "symlinked certificate directory must fail");
+    assert!(
+        !outside
+            .path()
+            .join("symlink.example/symlink.example.key")
+            .exists(),
+        "key must not be written outside the storage root"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_key_write_error_is_returned_and_no_key_remains() {
+    let storage = FileStorage::new("/proc");
+    let result = storage
+        .store(
+            "local/read-only.example",
+            &fixture_certificate("read-only.example"),
+        )
+        .await;
+    assert!(result.is_err(), "read-only /proc storage must fail closed");
+
+    assert!(
+        !std::path::Path::new("/proc/certificates/local/read-only.example/read-only.example.key")
+            .exists(),
+        "failed private-key write must not leave key material"
+    );
+}
+
 #[tokio::test]
 async fn loads_caddy_layout_fixture_tree_from_temp_dir() {
     let temporary = tempfile::tempdir().unwrap();
