@@ -683,8 +683,6 @@ fn should_keep_header(
     allowlist: &Option<Vec<(String, bool)>>,
     separator: char,
 ) -> bool {
-<<<<<<< HEAD
-=======
     // Cross-list names and mixed separator names are never matched by this
     // allowlist. The two lists remain independent.
     let normalized = name.to_ascii_lowercase();
@@ -715,7 +713,6 @@ fn should_keep_header(
         }
         return true;
     }
->>>>>>> origin/agent/T-HTTP-173
     let Some(entries) = allowlist else {
         // R1: default secure - delete all headers containing separator
         return !name.contains(separator);
@@ -1115,8 +1112,6 @@ mod tests {
             &allowlist_dot_glob,
             '.'
         )); // underscore not in dot list
-<<<<<<< HEAD
-=======
     }
 
     #[test]
@@ -1159,7 +1154,6 @@ mod tests {
             "repeated alias fields must be dropped"
         );
         assert_eq!(allowed["x.foo"], "dot");
->>>>>>> origin/agent/T-HTTP-173
     }
 }
 
