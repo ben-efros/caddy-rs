@@ -245,16 +245,41 @@ pub struct PathMatcher {
 impl Matcher for PathMatcher {
     fn matches(&self, request: &Request) -> bool {
         let path = request.path();
-        let escaped = percent_decode(path);
         self.patterns.iter().any(|pattern| {
             // Caddy: `matchPattern = repl.ReplaceAll(matchPattern, "")` in MatchPath.
             let pattern = request.replace_all(pattern);
+            if pattern == "*" {
+                return true;
+            }
+            let pattern_normalized = normalize_match_path(&pattern);
             // A '%' in the pattern means that part of the path is compared in raw/escaped space
             // (Caddy: `if strings.Contains(matchPattern, "%")` in MatchPath.matches).
-            if pattern.contains('%') {
-                match_pattern_with_escape_sequence(path, &pattern)
+            if pattern_normalized.contains('%') {
+                let escaped = normalize_match_path(path);
+                let raw = clean_match_path(&escaped, false);
+                if match_pattern_with_escape_sequence(&raw, &pattern_normalized) {
+                    return true;
+                }
+                if pattern_normalized.contains("//") {
+                    let merged = clean_match_path(&escaped, true);
+                    let merged_pattern = pattern_normalized.replace("//", "/");
+                    match_pattern_with_escape_sequence(&merged, &merged_pattern)
+                } else {
+                    false
+                }
             } else {
-                glob_match(&pattern, &escaped, false) || glob_match(&pattern, path, false)
+                let decoded = normalize_match_path(&percent_decode(path));
+                let raw = clean_match_path(&decoded, true);
+                if caddy_path_match(&pattern_normalized, &raw) {
+                    return true;
+                }
+                if pattern_normalized.contains("//") {
+                    let merged = clean_match_path(&decoded, true);
+                    let merged_pattern = pattern_normalized.replace("//", "/");
+                    caddy_path_match(&merged_pattern, &merged)
+                } else {
+                    false
+                }
             }
         })
     }
@@ -1816,6 +1841,84 @@ pub fn glob_match(pattern: &str, value: &str, case_insensitive: bool) -> bool {
     p == pattern.len()
 }
 
+fn normalize_match_path(path: &str) -> String {
+    path.replace('\\', "/")
+        .replace("%5c", "%2f")
+        .replace("%5C", "%2f")
+        .chars()
+        .filter_map(simple_lower_char)
+        .collect()
+}
+
+fn simple_lower_char(ch: char) -> Option<char> {
+    ch.to_lowercase().next()
+}
+
+fn clean_match_path(path: &str, merge_slashes: bool) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    if merge_slashes {
+        let mut cleaned = path_clean(path);
+        if cleaned != "/" && path.ends_with('/') && !cleaned.ends_with('/') {
+            cleaned.push('/');
+        }
+        cleaned
+    } else {
+        let rooted = path.starts_with('/');
+        let trailing = path.ends_with('/');
+        let mut segments: Vec<&str> = Vec::new();
+        for (index, segment) in path.split('/').enumerate() {
+            match segment {
+                "" => {
+                    if index > 0 {
+                        segments.push("");
+                    }
+                }
+                "." => {}
+                ".." => {
+                    if segments
+                        .last()
+                        .is_some_and(|last| !last.is_empty() && *last != "..")
+                    {
+                        segments.pop();
+                    } else if !rooted {
+                        segments.push("..");
+                    }
+                }
+                other => segments.push(other),
+            }
+        }
+        let mut output = String::new();
+        if rooted {
+            output.push('/');
+        }
+        output.push_str(&segments.join("/"));
+        if output.is_empty() {
+            output.push('.');
+        }
+        if trailing && output != "/" && !output.ends_with('/') {
+            output.push('/');
+        }
+        output
+    }
+}
+
+fn caddy_path_match(pattern: &str, path: &str) -> bool {
+    if pattern.matches('*').count() == 2 && pattern.starts_with('*') && pattern.ends_with('*') {
+        return path.contains(&pattern[1..pattern.len() - 1]);
+    }
+    if pattern.matches('*').count() == 1 {
+        if let Some(suffix) = pattern.strip_prefix('*') {
+            return path.ends_with(suffix);
+        }
+        if let Some(prefix) = pattern.strip_suffix('*') {
+            return path.starts_with(prefix);
+        }
+    }
+    escaped_path_glob_match(pattern, path)
+}
+
 /// Match an escaped request path against a pattern containing `%` hints, ported from Caddy
 /// `MatchPath.matchPatternWithEscapeSequence` (upstream c3fab6576f0e).
 ///
@@ -1825,6 +1928,11 @@ pub fn glob_match(pattern: &str, value: &str, case_insensitive: bool) -> bool {
 /// span starting at an escape sequence cannot swallow a percent-encoded separator (`%2f`) and
 /// over-match a `path` pattern (a matcher-integrity/access-control bypass).
 fn match_pattern_with_escape_sequence(escaped_path: &str, match_pattern: &str) -> bool {
+    let escaped_path = escaped_path
+        .chars()
+        .filter_map(simple_lower_char)
+        .collect::<String>();
+    let escaped_path = escaped_path.as_str();
     let path = escaped_path.as_bytes();
     let pattern = match_pattern.as_bytes();
     let mut matched = Vec::with_capacity(path.len());
@@ -2088,6 +2196,78 @@ mod tests {
         assert!(matcher.matches(&request("/api/users", "x")));
         assert!(!matcher.matches(&request("/other", "x")));
         assert!(glob_match("/foo*bar", "/foo/baz/bar", false));
+    }
+
+    #[test]
+    fn path_matcher_normalizes_request_paths_like_caddy() {
+        let matcher = PathMatcher {
+            patterns: vec!["/secret/*".to_string()],
+        };
+        for path in [
+            "//secret/a.txt",
+            "/./secret/a.txt",
+            "/a/../secret/a.txt",
+            "/SECRET/a.txt",
+            "/secret%2fa.txt",
+        ] {
+            assert!(
+                matcher.matches(&request(path, "example.com")),
+                "path /secret/* should match normalized {path}"
+            );
+        }
+        assert!(!matcher.matches(&request("/", "example.com")));
+        assert!(!matcher.matches(&request("/secret/%2e%2e/x", "example.com")));
+        assert!(!matcher.matches(&request("/secret/%2E%2E/x", "example.com")));
+        assert!(matcher.matches(&request("/secret/a.txt/", "example.com")));
+
+        let root = PathMatcher {
+            patterns: vec!["/".to_string()],
+        };
+        assert!(root.matches(&request("//", "example.com")));
+        assert!(root.matches(&request("/.", "example.com")));
+    }
+
+    #[test]
+    fn path_matcher_unicode_case_is_folded() {
+        let matcher = PathMatcher {
+            patterns: vec!["/ünïcode/*".to_string()],
+        };
+        assert!(matcher.matches(&request("/Ünïcode/a.txt", "example.com")));
+    }
+
+    #[test]
+    fn path_matcher_simple_unicode_lowercase_matches_i_dot() {
+        let matcher = PathMatcher {
+            patterns: vec!["/i/*".to_string()],
+        };
+        assert!(matcher.matches(&request("/İ/a.txt", "example.com")));
+    }
+
+    #[test]
+    fn double_slash_pattern_matches_raw_and_merged_request_paths() {
+        let matcher = PathMatcher {
+            patterns: vec!["/private//*".to_string()],
+        };
+        assert!(matcher.matches(&request("/private/secret/a.txt", "example.com")));
+        assert!(matcher.matches(&request("/private//secret/a.txt", "example.com")));
+
+        let normal = PathMatcher {
+            patterns: vec!["/private/*".to_string()],
+        };
+        assert!(normal.matches(&request("/private/secret/a.txt", "example.com")));
+        assert!(normal.matches(&request("/private//secret/a.txt", "example.com")));
+    }
+
+    #[test]
+    fn escaped_path_pattern_matches_normalized_encoded_backslash() {
+        assert_eq!(
+            normalize_match_path("/private%5csecret/a.txt"),
+            "/private%2fsecret/a.txt"
+        );
+        let matcher = PathMatcher {
+            patterns: vec!["/private%2fsecret/*".to_string()],
+        };
+        assert!(matcher.matches(&request("/private%5csecret/a.txt", "example.com")));
     }
 
     #[test]

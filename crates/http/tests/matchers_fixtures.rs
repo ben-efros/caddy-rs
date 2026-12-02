@@ -306,3 +306,63 @@ async fn encoded_slash_path_does_not_skip_a_path_exclusion() {
     let response = router.handle(request("/reports/q1")).await.expect("serves");
     assert_eq!(response.body, Bytes::from_static(b"checked"));
 }
+
+#[tokio::test]
+async fn normalized_path_guard_cannot_be_bypassed_in_front_of_file_server() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let secret = directory.path().join("secret");
+    std::fs::create_dir_all(&secret).expect("creates secret directory");
+    std::fs::write(secret.join("a.txt"), b"secret").expect("writes fixture");
+
+    let routes = json!([
+        {"match": [{"path": ["/secret/*"]}],
+         "handle": [{"handler": "static_response", "status_code": 403, "body": "blocked"}]},
+        {"handle": [{"handler": "file_server", "root": directory.path().to_string_lossy(), "hide": []}]}
+    ]);
+    let router = RouterBuilder::new()
+        .build(routes.as_array().unwrap())
+        .expect("guarded file-server routes construct");
+
+    for path in [
+        "//secret/a.txt",
+        "/./secret/a.txt",
+        "/a/../secret/a.txt",
+        "/SECRET/a.txt",
+        "/secret/%2e%2e/x",
+        "/secret%2fa.txt",
+    ] {
+        let response = router.handle(request(path)).await.expect("serves");
+        assert_ne!(
+            response.status,
+            http::StatusCode::OK,
+            "normalized path guard bypass on {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn percent_encoded_backslash_cannot_bypass_private_path_guard() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let private = directory.path().join("private").join("secret");
+    std::fs::create_dir_all(&private).expect("creates private secret directory");
+    std::fs::write(private.join("a.txt"), b"secret").expect("writes fixture");
+
+    let routes = json!([
+        {"match": [{"path": ["/private/secret/*"]}],
+         "handle": [{"handler": "static_response", "status_code": 403, "body": "blocked"}]},
+        {"handle": [{"handler": "file_server", "root": directory.path().to_string_lossy(), "hide": []}]}
+    ]);
+    let router = RouterBuilder::new()
+        .build(routes.as_array().unwrap())
+        .expect("guarded file-server routes construct");
+
+    let response = router
+        .handle(request("/private%5csecret/a.txt"))
+        .await
+        .expect("serves");
+    assert_eq!(
+        response.status,
+        http::StatusCode::FORBIDDEN,
+        "encoded backslash bypassed /private/secret/*"
+    );
+}
