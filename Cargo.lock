@@ -418,6 +418,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "maxminddb",
+ "nix",
  "ring",
  "rustls",
  "rustls-platform-verifier",

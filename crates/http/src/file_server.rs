@@ -520,8 +520,9 @@ impl FileServerHandler {
         // handle's `fstat`, and the bytes are read from the same handle, so a file swapped after
         // the path checks cannot be served under another file's validators, and a final symlink
         // swapped in is refused by the open itself (`O_NOFOLLOW`).
-        let (original_file, original_metadata) = match open_regular(filename).await {
+        let (original_file, original_metadata) = match open_regular(filename, root).await {
             Ok(Opened::Regular(file, metadata)) => (file, metadata),
+            Ok(Opened::Directory(_)) => return self.not_found(request),
             Ok(Opened::Symlink) => return Ok(forbidden()),
             Ok(Opened::NotRegular) => return self.not_found(request),
             Err(error) => return Err(Error::Io(error)),
@@ -556,10 +557,10 @@ impl FileServerHandler {
                     "403 Forbidden",
                 )));
             }
-            let (sidecar_file, info) = match open_regular(&sidecar).await {
+            let (sidecar_file, info) = match open_regular(&sidecar, root).await {
                 Ok(Opened::Regular(file, metadata)) => (file, metadata),
                 Ok(Opened::Symlink) => return Ok(forbidden()),
-                Ok(Opened::NotRegular) | Err(_) => continue,
+                Ok(Opened::Directory(_)) | Ok(Opened::NotRegular) | Err(_) => continue,
             };
             representation = sidecar;
             representation_metadata = info;
@@ -609,7 +610,7 @@ impl FileServerHandler {
             .to_string();
         if etag.is_empty() && !self.etag_file_extensions.is_empty() {
             if let Some(from_file) =
-                read_etag_sidecar(&representation, &self.etag_file_extensions).await?
+                read_etag_sidecar(&representation, root, &self.etag_file_extensions).await?
             {
                 etag = from_file;
             }
@@ -833,16 +834,17 @@ impl Handler for FileServerHandler {
             )));
         }
 
-        let metadata = match fs::metadata(&full_path).await {
-            Ok(metadata) => metadata,
+        let mut filename = full_path;
+        let mut metadata = match open_regular(&filename, &root).await {
+            Ok(Opened::Regular(_, metadata)) => metadata,
+            Ok(Opened::Directory(metadata)) => metadata,
+            Ok(Opened::Symlink) => return Ok(forbidden()),
+            Ok(Opened::NotRegular) => return self.not_found(request),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return self.not_found(request)
             }
             Err(error) => return Err(Error::Io(error)),
         };
-
-        let mut filename = full_path;
-        let mut metadata = metadata;
         let mut implicit_index = false;
         if metadata.is_dir() && !self.index_names.is_empty() {
             for index in &self.index_names {
@@ -858,13 +860,19 @@ impl Handler for FileServerHandler {
                         "403 Forbidden",
                     )));
                 }
-                if let Ok(index_metadata) = fs::metadata(&candidate).await {
-                    if index_metadata.is_file() {
+                match open_regular(&candidate, &root).await {
+                    Ok(Opened::Regular(_, index_metadata)) if index_metadata.is_file() => {
                         filename = candidate;
                         metadata = index_metadata;
                         implicit_index = true;
                         break;
                     }
+                    Ok(Opened::Symlink) => return Ok(forbidden()),
+                    Ok(Opened::Regular(_, _))
+                    | Ok(Opened::NotRegular)
+                    | Ok(Opened::Directory(_)) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(Error::Io(error)),
                 }
             }
         }
@@ -880,11 +888,19 @@ impl Handler for FileServerHandler {
             }
             if let Some(browse) = &self.browse {
                 let matcher = self.hide_matcher(&request);
-                let body =
-                    browse_html(&filename, request.uri.clone(), relative, browse, &|entry| {
-                        matcher.is_hidden(entry)
-                    })
-                    .await?;
+                let body = match browse_html(
+                    &filename,
+                    &root,
+                    request.uri.clone(),
+                    relative,
+                    browse,
+                    &|entry| matcher.is_hidden(entry),
+                )
+                .await?
+                {
+                    Some(body) => body,
+                    None => return Ok(forbidden()),
+                };
                 return Ok(Outcome::Respond(Response::bytes(
                     StatusCode::OK,
                     "text/html; charset=utf-8",
@@ -1197,6 +1213,9 @@ fn calculate_etag(metadata: &std::fs::Metadata) -> String {
 async fn path_contains_symlink(path: &Path, root: &Path) -> Result<bool> {
     let mut current = path;
     loop {
+        if current == root {
+            return Ok(false);
+        }
         match fs::symlink_metadata(current).await {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -1222,14 +1241,18 @@ async fn path_contains_symlink(path: &Path, root: &Path) -> Result<bool> {
 const MAX_ETAG_SIDECAR: u64 = 1024;
 
 /// Read an ETag from a sidecar file (`etag_file_extensions`), removing newlines like Caddy.
-async fn read_etag_sidecar(filename: &Path, suffixes: &[String]) -> Result<Option<String>> {
+async fn read_etag_sidecar(
+    filename: &Path,
+    root: &Path,
+    suffixes: &[String],
+) -> Result<Option<String>> {
     use tokio::io::AsyncReadExt;
     for suffix in suffixes {
         let candidate = PathBuf::from(format!("{}{suffix}", filename.display()));
         // Opened like the served file: a symlinked or special sidecar is ignored (never followed),
         // and at most `MAX_ETAG_SIDECAR + 1` bytes are read; a longer one is ignored too.
         let read = async {
-            let Opened::Regular(file, _) = open_regular(&candidate).await? else {
+            let Opened::Regular(file, _) = open_regular(&candidate, root).await? else {
                 return Ok(None);
             };
             let mut bytes = Vec::new();
@@ -1962,39 +1985,162 @@ fn forbidden() -> Outcome {
 enum Opened {
     /// A regular file, opened, with its own `fstat` metadata.
     Regular(fs::File, std::fs::Metadata),
+    /// A directory, opened and fstat'd.
+    Directory(std::fs::Metadata),
     /// The path is not a regular file (directory, FIFO, device, socket): never opened.
     NotRegular,
     /// The final component is a symlink: the crate's policy is to refuse (403).
     Symlink,
 }
 
-/// Open `path` for reading. The path's own `lstat` type is checked first, so a special file
-/// (device, FIFO, socket) or symlink is never opened at all. On unix the open then uses
-/// `O_NOFOLLOW` (a symlink swapped in after [`path_contains_symlink`] fails instead of being
-/// followed) and `O_NONBLOCK` (a FIFO swapped in cannot hang the open); the handle's `fstat` is
-/// re-checked to be a regular file.
-///
-/// Residual: `O_NOFOLLOW` covers only the last component; an intermediate directory swapped for a
-/// symlink inside the same window is not caught by the open. Closing that needs
-/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` or a per-component `openat` walk (for example
-/// via `rustix`, present in the lock file only as a transitive dependency); this crate does not
-/// add a direct dependency for it. Exploiting it needs write access inside the web root.
-async fn open_regular(path: &Path) -> std::io::Result<Opened> {
-    if let Ok(link) = fs::symlink_metadata(path).await {
-        let kind = link.file_type();
-        if kind.is_symlink() {
-            return Ok(Opened::Symlink);
-        }
-        if !kind.is_file() {
-            return Ok(Opened::NotRegular);
+/// Open `path` for reading. On Linux it is resolved relative to `root` with openat2
+/// (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) or, when openat2 is unavailable, a
+/// descriptor-relative component walk. Mount points beneath the root are not rejected because
+/// `RESOLVE_NO_XDEV` is intentionally not set. Other Unix platforms retain the existing lstat plus
+/// final-component `O_NOFOLLOW` behavior; non-Unix uses path-based opens.
+async fn open_regular(path: &Path, root: &Path) -> std::io::Result<Opened> {
+    if path != root {
+        if let Ok(link) = fs::symlink_metadata(path).await {
+            let kind = link.file_type();
+            if kind.is_symlink() {
+                return Ok(Opened::Symlink);
+            }
+            if !kind.is_file() && !kind.is_dir() {
+                return Ok(Opened::NotRegular);
+            }
         }
     }
+    #[cfg(unix)]
+    {
+        return open_regular_unix(path, root).await;
+    }
+    #[cfg(not(unix))]
+    {
+        open_regular_path(path).await
+    }
+}
+
+#[cfg(unix)]
+async fn open_regular_unix(path: &Path, root: &Path) -> std::io::Result<Opened> {
+    let path = path.to_owned();
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || open_regular_unix_sync(&path, &root))
+        .await
+        .map_err(join_error_to_io)?
+}
+
+#[cfg(unix)]
+fn join_error_to_io(error: tokio::task::JoinError) -> std::io::Error {
+    std::io::Error::other(format!("blocked file-server open task failed: {error}"))
+}
+
+#[cfg(unix)]
+fn open_regular_unix_sync(path: &Path, root: &Path) -> std::io::Result<Opened> {
+    #[cfg(test)]
+    run_before_open_hook(path);
+
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::Mode;
+
+    let relative = path.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path escapes file-server root",
+        )
+    })?;
+    let root_fd = nix::fcntl::open(
+        root,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    if relative.as_os_str().is_empty() {
+        return finish_opened(std::fs::File::from(root_fd));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use nix::fcntl::{openat2, OpenHow, ResolveFlag};
+        if !force_open_fallback() {
+            let how = OpenHow::new()
+                .flags(OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
+            for _ in 0..16 {
+                match openat2(&root_fd, relative, how) {
+                    Ok(fd) => return finish_opened(std::fs::File::from(fd)),
+                    Err(nix::errno::Errno::ENOSYS) | Err(nix::errno::Errno::EPERM) => break,
+                    Err(nix::errno::Errno::EAGAIN) | Err(nix::errno::Errno::EINTR) => continue,
+                    Err(error)
+                        if error == nix::errno::Errno::ELOOP
+                            || error == nix::errno::Errno::ENOTDIR
+                            || error == nix::errno::Errno::EXDEV =>
+                    {
+                        return Ok(Opened::Symlink);
+                    }
+                    Err(error) => return Err(std::io::Error::from(error)),
+                }
+            }
+        }
+    }
+
+    open_regular_component_walk(root_fd, relative)
+}
+
+#[cfg(unix)]
+fn open_regular_component_walk(
+    root_fd: std::os::fd::OwnedFd,
+    relative: &Path,
+) -> std::io::Result<Opened> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::Mode;
+    use std::os::fd::OwnedFd;
+
+    let mut current: OwnedFd = root_fd;
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "path contains an unsafe component",
+            ));
+        };
+        let final_component = components.peek().is_none();
+        let flags = if final_component {
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC
+        } else {
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+        };
+        match openat(&current, name, flags, Mode::empty()) {
+            Ok(fd) => current = fd,
+            Err(error)
+                if error == nix::errno::Errno::ELOOP || error == nix::errno::Errno::ENOTDIR =>
+            {
+                return Ok(Opened::Symlink);
+            }
+            Err(error) => return Err(std::io::Error::from(error)),
+        }
+    }
+    finish_opened(std::fs::File::from(current))
+}
+
+#[cfg(unix)]
+fn finish_opened(file: std::fs::File) -> std::io::Result<Opened> {
+    let metadata = file.metadata()?;
+    if metadata.is_dir() {
+        return Ok(Opened::Directory(metadata));
+    }
+    if !metadata.is_file() {
+        return Ok(Opened::NotRegular);
+    }
+    Ok(Opened::Regular(tokio::fs::File::from_std(file), metadata))
+}
+
+#[cfg(not(unix))]
+async fn open_regular_path(path: &Path) -> std::io::Result<Opened> {
     #[cfg(test)]
     run_before_open_hook(path);
     let mut options = fs::OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = match options.open(path).await {
         Ok(file) => file,
         Err(error) if is_symlink_refusal(&error) => return Ok(Opened::Symlink),
@@ -2044,13 +2190,46 @@ static BEFORE_OPEN_HOOKS: std::sync::Mutex<Vec<(PathBuf, OpenHook)>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
+static BEFORE_BROWSE_OPEN_HOOKS: std::sync::Mutex<Vec<(PathBuf, OpenHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, target_os = "linux"))]
+static FORCE_OPEN_FALLBACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(test, target_os = "linux"))]
+fn force_open_fallback() -> bool {
+    FORCE_OPEN_FALLBACK.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+fn force_open_fallback() -> bool {
+    false
+}
+
+#[cfg(test)]
 fn run_before_open_hook(path: &Path) {
-    let hook = BEFORE_OPEN_HOOKS
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(hooked, _)| hooked == path)
-        .map(|(_, hook)| hook.clone());
+    let hook = {
+        let mut hooks = BEFORE_OPEN_HOOKS.lock().unwrap();
+        hooks
+            .iter()
+            .position(|(hooked, _)| hooked == path)
+            .map(|index| hooks.remove(index).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn run_before_browse_open_hook(path: &Path) {
+    let hook = {
+        let mut hooks = BEFORE_BROWSE_OPEN_HOOKS.lock().unwrap();
+        hooks
+            .iter()
+            .position(|(hooked, _)| hooked == path)
+            .map(|index| hooks.remove(index).1)
+    };
     if let Some(hook) = hook {
         hook();
     }
@@ -2128,49 +2307,61 @@ fn stream_file(streamed: StreamedFile) -> crate::body::Body {
 
 async fn browse_html(
     root: &Path,
+    site_root: &Path,
     uri: Uri,
     relative: &str,
     options: &BrowseOptions,
     is_hidden: &(dyn Fn(&str) -> bool + Sync),
-) -> Result<Vec<u8>> {
-    let mut entries = fs::read_dir(root).await?;
-    let mut names = Vec::new();
-    while let Some(entry) = entries.next_entry().await? {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let path = entry.path();
-        // SEC-MEDIUM-HTTP B3: an entry the `hide` setting makes unfetchable (404) must not be
-        // listed either; names and mtimes of `.env`/`.git` would otherwise leak. Caddy's
-        // `directoryListing` skips `fileHidden` entries the same way.
-        if is_hidden(&path.to_string_lossy()) {
-            continue;
+) -> Result<Option<Vec<u8>>> {
+    let mut names: Vec<(String, bool, Option<String>, Option<SystemTime>)>;
+    #[cfg(unix)]
+    {
+        let Some(entries) = open_browse_directory(
+            root,
+            site_root,
+            options.reveal_symlinks,
+            options.plain_time_format.is_some(),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        names = entries
+            .into_iter()
+            .filter(|(name, _, _, _)| !is_hidden(&root.join(name).to_string_lossy()))
+            .collect();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut entries = fs::read_dir(root).await?;
+        names = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if is_hidden(&path.to_string_lossy()) {
+                continue;
+            }
+            let file_type = entry.file_type().await.ok();
+            let is_dir = file_type.is_some_and(|kind| kind.is_dir());
+            let is_symlink = file_type.is_some_and(|kind| kind.is_symlink());
+            let symlink_target = if is_symlink && options.reveal_symlinks {
+                fs::read_link(&path)
+                    .await
+                    .ok()
+                    .map(|target| target.to_string_lossy().to_string())
+            } else {
+                None
+            };
+            let modified = if options.plain_time_format.is_some() {
+                fs::metadata(&path)
+                    .await
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok())
+            } else {
+                None
+            };
+            names.push((name, is_dir, symlink_target, modified));
         }
-        let file_type = entry.file_type().await.ok();
-        let is_dir = file_type
-            .map(|file_type| file_type.is_dir())
-            .unwrap_or(false);
-        let is_symlink = file_type
-            .map(|file_type| file_type.is_symlink())
-            .unwrap_or(false);
-        // `reveal_symlinks` shows where a symlink points. The link is only read when the option
-        // asks for it: without it the target is not part of the listing at all.
-        let symlink_target = if is_symlink && options.reveal_symlinks {
-            fs::read_link(&path)
-                .await
-                .ok()
-                .map(|target| target.to_string_lossy().to_string())
-        } else {
-            None
-        };
-        // `plain_time_format` is a literal suffix appended to the entry's modification time.
-        let modified = if options.plain_time_format.is_some() {
-            fs::metadata(&path)
-                .await
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-        } else {
-            None
-        };
-        names.push((name, is_dir, symlink_target, modified));
     }
     names.sort_by(|a, b| a.0.cmp(&b.0));
     let mut html = String::new();
@@ -2209,7 +2400,173 @@ async fn browse_html(
         html.push_str("</li>");
     }
     html.push_str("</ul></body></html>");
-    Ok(html.into_bytes())
+    Ok(Some(html.into_bytes()))
+}
+
+#[cfg(unix)]
+async fn open_browse_directory(
+    root: &Path,
+    site_root: &Path,
+    reveal_symlinks: bool,
+    plain_time_format: bool,
+) -> Result<Option<Vec<(String, bool, Option<String>, Option<SystemTime>)>>> {
+    let root = root.to_owned();
+    let site_root = site_root.to_owned();
+    let opened = tokio::task::spawn_blocking(move || {
+        open_browse_directory_sync(&root, &site_root, reveal_symlinks, plain_time_format)
+    })
+    .await
+    .map_err(join_error_to_io)?;
+    Ok(opened.map_err(Error::Io)?)
+}
+
+#[cfg(unix)]
+fn open_browse_directory_sync(
+    root: &Path,
+    site_root: &Path,
+    reveal_symlinks: bool,
+    plain_time_format: bool,
+) -> std::io::Result<Option<Vec<(String, bool, Option<String>, Option<SystemTime>)>>> {
+    #[cfg(test)]
+    run_before_browse_open_hook(root);
+
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::Mode;
+
+    let relative = root.strip_prefix(site_root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "browse path escapes file-server root",
+        )
+    })?;
+    let root_fd = nix::fcntl::open(
+        site_root,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    if relative.as_os_str().is_empty() {
+        let mut entries = nix::dir::Dir::from_fd(root_fd).map_err(std::io::Error::from)?;
+        return collect_browse_entries(&mut entries, root, reveal_symlinks, plain_time_format);
+    }
+
+    #[cfg(target_os = "linux")]
+    if !force_open_fallback() {
+        use nix::fcntl::{openat2, OpenHow, ResolveFlag};
+        let how = OpenHow::new()
+            .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
+            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
+        for _ in 0..16 {
+            match openat2(&root_fd, relative, how) {
+                Ok(fd) => {
+                    let mut entries = nix::dir::Dir::from_fd(fd).map_err(std::io::Error::from)?;
+                    return collect_browse_entries(
+                        &mut entries,
+                        root,
+                        reveal_symlinks,
+                        plain_time_format,
+                    );
+                }
+                Err(nix::errno::Errno::EAGAIN) | Err(nix::errno::Errno::EINTR) => continue,
+                Err(nix::errno::Errno::ENOSYS) | Err(nix::errno::Errno::EPERM) => break,
+                Err(nix::errno::Errno::ELOOP)
+                | Err(nix::errno::Errno::ENOTDIR)
+                | Err(nix::errno::Errno::EXDEV) => return Ok(None),
+                Err(error) => return Err(std::io::Error::from(error)),
+            }
+        }
+    }
+
+    match open_browse_component_walk(root_fd, relative)? {
+        Some(mut entries) => {
+            collect_browse_entries(&mut entries, root, reveal_symlinks, plain_time_format)
+        }
+        None => Ok(None),
+    }
+}
+
+#[cfg(unix)]
+fn collect_browse_entries(
+    entries: &mut nix::dir::Dir,
+    _root: &Path,
+    reveal_symlinks: bool,
+    plain_time_format: bool,
+) -> std::io::Result<Option<Vec<(String, bool, Option<String>, Option<SystemTime>)>>> {
+    use nix::dir::Type;
+    use nix::fcntl::AtFlags;
+
+    let mut names = Vec::new();
+    let mut directory_entries = Vec::new();
+    for entry in entries.iter() {
+        let entry = entry.map_err(std::io::Error::from)?;
+        directory_entries.push((entry.file_name().to_owned(), entry.file_type()));
+    }
+    for (entry_name, entry_type) in directory_entries {
+        let name = entry_name.to_string_lossy().to_string();
+        let is_dir = entry_type == Some(Type::Directory);
+        let is_symlink = entry_type == Some(Type::Symlink);
+        let symlink_target = if is_symlink && reveal_symlinks {
+            nix::fcntl::readlinkat(&mut *entries, entry_name.as_c_str())
+                .ok()
+                .map(|target| target.to_string_lossy().to_string())
+        } else {
+            None
+        };
+        let modified = if plain_time_format {
+            nix::sys::stat::fstatat(
+                &mut *entries,
+                entry_name.as_c_str(),
+                AtFlags::AT_SYMLINK_NOFOLLOW,
+            )
+            .ok()
+            .and_then(|stat| {
+                SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(
+                    stat.st_mtime as u64,
+                    stat.st_mtime_nsec as u32,
+                ))
+            })
+        } else {
+            None
+        };
+        names.push((name, is_dir, symlink_target, modified));
+    }
+    Ok(Some(names))
+}
+
+#[cfg(unix)]
+fn open_browse_component_walk(
+    root_fd: std::os::fd::OwnedFd,
+    relative: &Path,
+) -> std::io::Result<Option<nix::dir::Dir>> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::Mode;
+    use std::os::fd::OwnedFd;
+
+    let mut current: OwnedFd = root_fd;
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "unsafe browse path",
+            ));
+        };
+        let fd = match openat(
+            &current,
+            name,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(nix::errno::Errno::ELOOP)
+            | Err(nix::errno::Errno::ENOTDIR)
+            | Err(nix::errno::Errno::EXDEV) => return Ok(None),
+            Err(error) => return Err(std::io::Error::from(error)),
+        };
+        current = fd;
+    }
+    nix::dir::Dir::from_fd(current)
+        .map(Some)
+        .map_err(std::io::Error::from)
 }
 
 fn html_escape(input: &str) -> String {
@@ -2565,6 +2922,76 @@ mod tests {
             .push((path, std::sync::Arc::new(hook)));
     }
 
+    fn install_browse_open_hook(path: PathBuf, hook: impl Fn() + Send + Sync + 'static) {
+        BEFORE_BROWSE_OPEN_HOOKS
+            .lock()
+            .unwrap()
+            .push((path, std::sync::Arc::new(hook)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browse_swapped_intermediate_directory_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"TOP SECRET").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("public.txt"), b"public").unwrap();
+        let target = nested.clone();
+        install_browse_open_hook(nested.clone(), move || {
+            std::fs::rename(&target, target.with_file_name("nested-old")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &target).unwrap();
+        });
+
+        let handler = configured_handler(dir.path(), serde_json::json!({"browse": true}));
+        let response = respond(&handler, make_request(Method::GET, "/nested/")).await;
+        let body = String::from_utf8_lossy(&response.body);
+        assert!(
+            !body.contains("TOP SECRET"),
+            "browse listed outside content"
+        );
+        assert!(
+            !body.contains("secret.txt"),
+            "browse listed outside entries"
+        );
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn forced_fallback_walk_refuses_swapped_intermediate_symlink() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("file.txt"), b"TOP SECRET").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let served = nested.join("file.txt");
+        std::fs::write(&served, b"public").unwrap();
+        let target = nested.clone();
+        install_open_hook(served.clone(), move || {
+            std::fs::rename(&target, target.with_file_name("nested-old")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &target).unwrap();
+        });
+
+        let handler = handler(dir.path()).await;
+        FORCE_OPEN_FALLBACK.store(true, std::sync::atomic::Ordering::SeqCst);
+        let outcome = handler
+            .handle(make_request(Method::GET, "/nested/file.txt"))
+            .await;
+        FORCE_OPEN_FALLBACK.store(false, std::sync::atomic::Ordering::SeqCst);
+        let leaked = matches!(
+            &outcome,
+            Ok(Outcome::Respond(response))
+                if String::from_utf8_lossy(&response.body).contains("TOP SECRET")
+        );
+        assert!(!leaked, "fallback walk read the secret outside the root");
+        let Ok(Outcome::Respond(response)) = outcome else {
+            panic!("expected a response");
+        };
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
+    }
+
     /// SEC-MEDIUM-HTTP B2 review: the symlink policy is checked on the path, so a regular file
     /// swapped for a symlink between that check and the `open` must still be refused (the open
     /// itself must not follow a final symlink), not served from outside the root.
@@ -2593,6 +3020,122 @@ mod tests {
             panic!("expected a response");
         };
         assert_eq!(response.status, StatusCode::FORBIDDEN);
+    }
+
+    /// Replacing an intermediate directory after validation must not let the open follow the
+    /// replacement symlink outside the site root.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn intermediate_directory_swapped_to_outside_symlink_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("file.txt"), b"TOP SECRET").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let served = nested.join("file.txt");
+        std::fs::write(&served, b"public").unwrap();
+        let target = nested.clone();
+        install_open_hook(served.clone(), move || {
+            std::fs::rename(&target, target.with_file_name("nested-old")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &target).unwrap();
+        });
+
+        let handler = handler(dir.path()).await;
+        let outcome = handler
+            .handle(make_request(Method::GET, "/nested/file.txt"))
+            .await;
+        let leaked = matches!(
+            &outcome,
+            Ok(Outcome::Respond(response)) if response.body.starts_with(b"TOP")
+        );
+        assert!(!leaked, "secret outside the root was read");
+        let Ok(Outcome::Respond(response)) = outcome else {
+            panic!("expected a response");
+        };
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn index_candidate_intermediate_directory_swap_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("index.html"), b"OUTSIDE INDEX SECRET").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let candidate = nested.join("index.html");
+        let target = nested.clone();
+        install_open_hook(candidate.clone(), move || {
+            std::fs::rename(&target, target.with_file_name("nested-old")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &target).unwrap();
+        });
+        let handler = FileServerHandler::from_json(
+            &serde_json::json!({
+                "handler": "file_server",
+                "root": dir.path(),
+                "index_names": ["index.html"]
+            }),
+            "handler",
+        )
+        .unwrap();
+        let response = respond(&handler, make_request(Method::GET, "/nested/")).await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
+        assert!(!String::from_utf8_lossy(&response.body).contains("OUTSIDE INDEX SECRET"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn precompressed_sidecar_intermediate_directory_swap_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("side.txt.gz"), b"OUTSIDE GZIP SECRET").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("side.txt"), b"public").unwrap();
+        let candidate = nested.join("side.txt.gz");
+        let target = nested.clone();
+        install_open_hook(candidate.clone(), move || {
+            std::fs::rename(&target, target.with_file_name("nested-old")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &target).unwrap();
+        });
+        let handler = precompressed_handler(dir.path(), &["gzip"]).await;
+        let mut request = make_request(Method::GET, "/nested/side.txt");
+        request
+            .headers
+            .insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        let response = respond(&handler, request).await;
+        assert_ne!(
+            String::from_utf8_lossy(&response.body).contains("OUTSIDE GZIP SECRET"),
+            true
+        );
+        assert_ne!(header(&response, header::CONTENT_ENCODING), "gzip");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn etag_sidecar_intermediate_directory_swap_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("x.txt.etag"),
+            b"\"OUTSIDE-ETAG-SECRET\"",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("x.txt"), b"public").unwrap();
+        let candidate = nested.join("x.txt.etag");
+        let target = nested.clone();
+        install_open_hook(candidate.clone(), move || {
+            std::fs::rename(&target, target.with_file_name("nested-old")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &target).unwrap();
+        });
+        let response = respond(
+            &etag_handler(dir.path()),
+            make_request(Method::GET, "/nested/x.txt"),
+        )
+        .await;
+        assert_ne!(header(&response, header::ETAG), "\"OUTSIDE-ETAG-SECRET\"");
     }
 
     /// The validators (ETag, Content-Length) must describe the file that is actually served, taken
@@ -3980,6 +4523,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("file.txt"), b"hello").unwrap();
         let handler = handler(dir.path()).await;
+        let response = respond(&handler, make_request(Method::GET, "/file.txt")).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.body, Bytes::from_static(b"hello"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_root_symlink_is_a_trusted_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("file.txt"), b"hello").unwrap();
+        let anchor = dir.path().join("anchor");
+        std::os::unix::fs::symlink(&real, &anchor).unwrap();
+
+        let handler = handler(&anchor).await;
         let response = respond(&handler, make_request(Method::GET, "/file.txt")).await;
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(response.body, Bytes::from_static(b"hello"));
