@@ -35,6 +35,26 @@ async fn request(address: SocketAddr, path: &str) -> (u16, Bytes) {
     (status, body)
 }
 
+async fn request_with_alias(address: SocketAddr, path: &str) -> (u16, Bytes) {
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+    let request = hyper::Request::builder()
+        .method("GET")
+        .uri(format!("http://{address}{path}"))
+        .header("Remote_user", "admin")
+        .header("Good-Header", "kept")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = client.request(request).await.expect("request succeeds");
+    let status = response.status().as_u16();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (status, body)
+}
+
 async fn start(config: Config) -> (ServerRuntime, SocketAddr) {
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store.load(config).expect("configuration validates");
@@ -82,6 +102,32 @@ async fn handle_errors_runs_for_error_handlers_over_a_real_listener() {
     assert_eq!(status, 200);
     assert_eq!(body, Bytes::from_static(b"ok"));
 
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn error_route_placeholder_and_matcher_never_see_alias_header() {
+    let config = Config::from_value(serde_json::json!({
+        "admin": {"disabled": true},
+        "apps": {"http": {"servers": {"srv0": {
+            "listen": ["127.0.0.1:0"],
+            "routes": [{
+                "match": [{"header": {"Remote_user": ["*"]}}],
+                "handle": [{"handler": "static_response", "status_code": 418, "body": "alias-matched"}]
+            }, {
+                "handle": [{"handler": "error", "status_code": 403, "error": "denied"}]
+            }],
+            "errors": {"routes": [{
+                "handle": [{"handler": "static_response", "status_code": 403,
+                    "body": "alias={http.request.header.Remote_User};good={http.request.header.Good-Header}"}]
+            }]}
+        }}}}
+    }))
+    .expect("config decodes");
+    let (runtime, address) = start(config).await;
+    let (status, body) = request_with_alias(address, "/").await;
+    assert_eq!(status, 403);
+    assert_eq!(body, Bytes::from_static(b"alias=;good=kept"));
     runtime.shutdown().await;
 }
 

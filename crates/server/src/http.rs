@@ -223,6 +223,9 @@ pub(crate) async fn serve_internal_h3(
     sni: Option<String>,
     access_log: Option<Arc<AccessLogContext>>,
 ) -> ServedResponse {
+    let mut parts = parts;
+    // HTTP/3 alias filtering happens before body-limit decisions and routing.
+    limits.filter_headers(&mut parts.headers);
     let limit = limits.max_request_body_size;
     let path = parts.uri.path().to_string();
     let declared_length = declared_content_length(&parts.headers);
@@ -361,7 +364,7 @@ pub(crate) async fn serve_internal_h3(
 pub(crate) async fn serve_request_with_automatic_upgradable(
     limits: &ServerLimits,
     router: Arc<Router>,
-    request: hyper::Request<Incoming>,
+    mut request: hyper::Request<Incoming>,
     remote_addr: Option<SocketAddr>,
     local_addr: Option<SocketAddr>,
     tls: bool,
@@ -375,6 +378,10 @@ pub(crate) async fn serve_request_with_automatic_upgradable(
     proxy_vars: &[(String, String)],
     access_log: Option<Arc<AccessLogContext>>,
 ) -> ServedResponse {
+    // Header-alias sanitisation is the first request-header operation: it protects
+    // automatic-HTTPS responses, routing, matchers/placeholders, body-limit 413s and
+    // error routes alike for HTTP/1.1 and HTTP/2.
+    limits.filter_headers(request.headers_mut());
     if !tls {
         if let Some(automatic) = &automatic {
             if let Some(response) = automatic.pre_router_response(&request) {
@@ -890,6 +897,75 @@ pub type ServiceResult = Result<hyper::Response<Body>, Infallible>;
 mod tests {
     use super::*;
     use http::HeaderValue;
+    use http_body_util::BodyExt;
+
+    #[cfg(feature = "http3")]
+    fn h3_alias_parts(headers: &[(&str, &str)]) -> http::request::Parts {
+        let mut builder = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://example.com/");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(()).unwrap().into_parts().0
+    }
+
+    #[cfg(feature = "http3")]
+    async fn serve_h3_alias_case(buffered: bool) -> Bytes {
+        let routes = serde_json::json!([{
+            "handle": [{
+                "handler": "static_response",
+                "body": "alias={http.request.header.Remote_User};normal={http.request.header.Good-Header}"
+            }]
+        }]);
+        let router = caddy_rs_http::RouterBuilder::new()
+            .build(routes.as_array().unwrap())
+            .unwrap();
+        let limits = ServerLimits {
+            expected_underscore_headers: Some(vec![("other_header".to_string(), false)]),
+            ..ServerLimits::default()
+        };
+        let parts = h3_alias_parts(&[("Remote_User", "spoof"), ("Good-Header", "kept")]);
+        let body = if buffered {
+            H3RequestBody::Buffered(Bytes::new())
+        } else {
+            H3RequestBody::Streaming(
+                StreamingBody::from_bytes(Bytes::new()),
+                Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            )
+        };
+        let served = serve_internal_h3(
+            &limits,
+            Arc::new(router),
+            parts,
+            body,
+            None,
+            None,
+            true,
+            Some("h3"),
+            Arc::new(ServerTrustedProxies::default()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        match served {
+            ServedResponse::Response(response) => {
+                response.into_body().collect().await.unwrap().to_bytes()
+            }
+            ServedResponse::Upgraded { .. } => panic!("H3 upgrade is unsupported"),
+        }
+    }
+
+    #[cfg(feature = "http3")]
+    #[tokio::test]
+    async fn h3_buffered_and_streaming_alias_headers_are_filtered() {
+        let buffered = serve_h3_alias_case(true).await;
+        assert_eq!(buffered, Bytes::from_static(b"alias=;normal=kept"));
+        let streaming = serve_h3_alias_case(false).await;
+        assert_eq!(streaming, Bytes::from_static(b"alias=;normal=kept"));
+    }
 
     #[test]
     fn declared_content_length_parses_valid_headers_only() {

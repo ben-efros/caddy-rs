@@ -227,6 +227,34 @@ impl BufferedBodyReservation {
 }
 
 impl ServerLimits {
+    /// Remove client-supplied header-alias fields before request routing.
+    ///
+    /// This is the runtime enforcement point for Caddy's `expected_underscore_headers` and
+    /// `expected_dot_headers` options. Repeated values for an alias are dropped as a unit,
+    /// including repeated fields whose names differ only by case (HeaderMap normalizes names).
+    pub(crate) fn filter_headers(&self, headers: &mut http::HeaderMap) {
+        let names: Vec<http::HeaderName> = headers.keys().cloned().collect();
+        for name in names {
+            let keep = if name.as_str().contains('_') && name.as_str().contains('.') {
+                false
+            } else if name.as_str().contains('_') {
+                should_keep_header(name.as_str(), &self.expected_underscore_headers, '_')
+            } else if name.as_str().contains('.') {
+                should_keep_header(name.as_str(), &self.expected_dot_headers, '.')
+            } else {
+                should_keep_header(name.as_str(), &self.expected_underscore_headers, '_')
+                    && should_keep_header(name.as_str(), &self.expected_dot_headers, '.')
+            };
+            if !keep {
+                headers.remove(&name);
+            } else if (name.as_str().contains('_') || name.as_str().contains('.'))
+                && headers.get_all(&name).iter().count() != 1
+            {
+                headers.remove(&name);
+            }
+        }
+    }
+
     /// Body-size limit applied while buffering a request body: the configured
     /// `max_request_body_size`, or [`DEFAULT_BUFFERED_BODY_LIMIT`] when none is set.
     #[must_use]
@@ -655,6 +683,39 @@ fn should_keep_header(
     allowlist: &Option<Vec<(String, bool)>>,
     separator: char,
 ) -> bool {
+<<<<<<< HEAD
+=======
+    // Cross-list names and mixed separator names are never matched by this
+    // allowlist. The two lists remain independent.
+    let normalized = name.to_ascii_lowercase();
+    if separator == '_' {
+        if normalized.contains('.') {
+            return false;
+        }
+    } else if normalized.contains('_') {
+        return false;
+    }
+
+    // Hyphenated names without an alias separator are ordinary headers unless
+    // they are an exact or prefix-glob hyphenated variant of this allowlist.
+    if !name.contains(separator) {
+        let Some(entries) = allowlist else {
+            return true;
+        };
+        let normalized = name.to_ascii_lowercase();
+        for (entry_name, is_prefix_glob) in entries {
+            if *is_prefix_glob {
+                let hyphen_prefix = entry_name.replace(separator, "-");
+                if normalized.starts_with(&hyphen_prefix) {
+                    return false;
+                }
+            } else if normalized == entry_name.replace(separator, "-") {
+                return false;
+            }
+        }
+        return true;
+    }
+>>>>>>> origin/agent/T-HTTP-173
     let Some(entries) = allowlist else {
         // R1: default secure - delete all headers containing separator
         return !name.contains(separator);
@@ -1054,6 +1115,51 @@ mod tests {
             &allowlist_dot_glob,
             '.'
         )); // underscore not in dot list
+<<<<<<< HEAD
+=======
+    }
+
+    #[test]
+    fn should_drop_hyphen_variant_of_allowlist_glob() {
+        let underscore = Some(vec![("webhook_".to_string(), true)]);
+        assert!(!should_keep_header("Webhook-User", &underscore, '_'));
+        assert!(should_keep_header("Good-Header", &underscore, '_'));
+
+        let dot = Some(vec![("webhook.".to_string(), true)]);
+        assert!(!should_keep_header("Webhook-Foo", &dot, '.'));
+        assert!(should_keep_header("Good-Header", &dot, '.'));
+    }
+
+    #[test]
+    fn server_limits_filters_alias_headers_for_internal_requests() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("Remote_user", http::HeaderValue::from_static("admin"));
+        headers.insert("X.Foo", http::HeaderValue::from_static("dot"));
+        headers.insert("Good-Header", http::HeaderValue::from_static("kept"));
+        headers.append("REMOTE_USER", http::HeaderValue::from_static("spoof"));
+
+        ServerLimits::default().filter_headers(&mut headers);
+
+        assert!(!headers.contains_key("remote_user"));
+        assert!(!headers.contains_key("x.foo"));
+        assert_eq!(headers["good-header"], "kept");
+
+        let allowlist = ServerLimits {
+            expected_underscore_headers: Some(vec![("remote_user".to_string(), false)]),
+            expected_dot_headers: Some(vec![("x.foo".to_string(), false)]),
+            ..ServerLimits::default()
+        };
+        let mut allowed = http::HeaderMap::new();
+        allowed.insert("Remote_User", http::HeaderValue::from_static("admin"));
+        allowed.append("Remote_User", http::HeaderValue::from_static("duplicate"));
+        allowed.insert("X.Foo", http::HeaderValue::from_static("dot"));
+        allowlist.filter_headers(&mut allowed);
+        assert!(
+            !allowed.contains_key("remote_user"),
+            "repeated alias fields must be dropped"
+        );
+        assert_eq!(allowed["x.foo"], "dot");
+>>>>>>> origin/agent/T-HTTP-173
     }
 }
 

@@ -261,6 +261,23 @@ async fn plain_get(address: SocketAddr) -> (String, String) {
     read_http_response(&mut stream).await
 }
 
+async fn plain_get_with_alias_headers(address: SocketAddr) -> (String, String) {
+    let mut stream = TcpStream::connect(address).await.expect("TCP connect");
+    stream
+        .write_all(
+            b"GET /health HTTP/1.1\r\n\
+              Host: example.com\r\n\
+              Remote_user: admin\r\n\
+              REMOTE_USER: spoof\r\n\
+              X.Foo: dot\r\n\
+              Good-Header: kept\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .await
+        .expect("write request");
+    read_http_response(&mut stream).await
+}
+
 async fn read_http_response<S>(stream: &mut S) -> (String, String)
 where
     S: tokio::io::AsyncRead + Unpin,
@@ -424,6 +441,26 @@ async fn fastcgi_over_long_ascii_header_truncates_param_at_raised_header_cap() {
         "ASCII value truncates to the record budget"
     );
     assert!(sent.bytes().all(|byte| byte == b'a'));
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn fastcgi_alias_headers_are_dropped_before_recording_params() {
+    let (fastcgi, captured_params) = spawn_fastcgi_upstream();
+    let (runtime, address) = start(config(&fastcgi, false)).await;
+    let (status, body) = plain_get_with_alias_headers(address).await;
+    assert_eq!(status, "HTTP/1.1 200 OK", "{status}");
+    assert!(body.contains("ok"), "response body: {body:?}");
+
+    let params = captured(&captured_params);
+    assert_eq!(params.get("HTTP_REMOTE_USER"), None, "{params:?}");
+    assert_eq!(params.get("HTTP_X_FOO"), None, "{params:?}");
+    assert_eq!(
+        params.get("HTTP_GOOD_HEADER").map(String::as_str),
+        Some("kept"),
+        "{params:?}"
+    );
 
     runtime.shutdown().await;
 }
