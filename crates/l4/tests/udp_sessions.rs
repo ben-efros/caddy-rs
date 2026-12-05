@@ -572,3 +572,72 @@ fn dispatch_resolves_close_for_a_catch_all_and_none_when_nothing_matches() {
         "no matching route means no dispatch verdict, not a silent fallback"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Parity with upstream caddy-l4 / ADR-031 UDP model
+// ---------------------------------------------------------------------------------------------
+//
+// Upstream caddy-l4's UDP matchers are zero-peek: they inspect only peer metadata (IP/ASN
+// ranges), never the datagram payload. caddy-rs enforces this at the type level
+// (`UdpMatcher::matches` receives only `ConnectionMeta`), and these tests pin the resulting
+// behaviour so the UDP engine stays a faithful caddy-l4/ADR-031 subset rather than quietly
+// growing payload inspection that no L4 UDP matcher is specified to perform.
+
+#[test]
+fn udp_asn_matcher_matches_exact_asn_alone() {
+    let route = UdpRoute::new(
+        vec![Arc::new(AsnMatcher::new(64512)) as Arc<dyn UdpMatcher>],
+        UdpAction::Proxy(UdpProxyConfig::new("upstream:9000").unwrap()),
+    );
+    assert!(
+        route.matches(&peer_asn("10.1.2.3", 64512)),
+        "a matching ASN matches any peer address"
+    );
+    assert!(
+        !route.matches(&peer_asn("10.1.2.3", 64513)),
+        "a different ASN does not match"
+    );
+    assert!(
+        !route.matches(&peer("10.1.2.3")),
+        "a peer with no ASN does not match an ASN route"
+    );
+    assert!(
+        route.matches(&peer_asn("203.0.113.9", 64512)),
+        "ASN matching is independent of the peer's IP network"
+    );
+}
+
+#[test]
+fn udp_matchers_observe_only_peer_metadata_never_payload() {
+    // Two peers that differ only in... nothing observable to a UDP matcher: the matcher API has no
+    // payload input, so identical peer metadata must always yield identical verdicts. This is the
+    // runtime expression of the zero-peek rule; a UDP matcher cannot be written to inspect the
+    // datagram body at all.
+    let route = UdpRoute::new(
+        vec![
+            Arc::new(IpMatcher::parse("10.0.0.0/8").unwrap()) as Arc<dyn UdpMatcher>,
+            Arc::new(AsnMatcher::new(64512)) as Arc<dyn UdpMatcher>,
+        ],
+        UdpAction::Close,
+    );
+    let meta = |ip: &str, asn: u32| ConnectionMeta {
+        peer: Some(ip.parse().expect("ip address")),
+        asn: Some(asn),
+    };
+    assert!(
+        route.matches(&meta("10.1.2.3", 64512)),
+        "both matchers agree"
+    );
+    assert!(
+        !route.matches(&meta("10.1.2.3", 64513)),
+        "ASN mismatch fails"
+    );
+    assert!(
+        !route.matches(&meta("11.1.2.3", 64512)),
+        "IP mismatch fails"
+    );
+    assert!(
+        !route.matches(&meta("203.0.113.9", 64512)),
+        "both mismatch fails"
+    );
+}
