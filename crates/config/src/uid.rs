@@ -14,6 +14,9 @@
 ///
 /// `geteuid` (not `getuid`) is the identity the kernel uses for permission checks, so it is the
 /// one that decides whether an ownership-anchored import is trusted.
+///
+/// Only available on Unix targets; Windows has no `geteuid` equivalent.
+#[cfg(unix)]
 #[must_use]
 pub fn effective_uid() -> u32 {
     // SAFETY: `geteuid` takes no arguments, cannot fail, and touches no memory.
