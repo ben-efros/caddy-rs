@@ -427,6 +427,58 @@ fn malformed_ip_matchers_and_upstreams_are_refused_with_a_located_error() {
     ));
 }
 
+#[test]
+fn udp_dispatch_routes_by_peer_asn_first_match_wins_and_catch_all_drops_the_rest() {
+    let game = UdpRoute::new(
+        vec![Arc::new(AsnMatcher::new(64512)) as Arc<dyn UdpMatcher>],
+        UdpAction::Proxy(UdpProxyConfig::new("10.0.0.9:9000").unwrap()),
+    );
+    let catch_all = UdpRoute::new(Vec::new(), UdpAction::Close);
+    let table = UdpRouteTable::from_routes(vec![game.clone(), catch_all.clone()]);
+
+    // Peer in the listed ASN: proxied to the upstream via the first route.
+    let proxied = table
+        .dispatch(&peer_asn("10.0.0.1", 64512))
+        .expect("a route matches");
+    assert_eq!(proxied.kind(), "proxy");
+    assert_eq!(proxied.upstream(), Some("10.0.0.9:9000"));
+    assert_eq!(proxied.route_index(), 0);
+
+    // Peer in another ASN: falls through to the catch-all close route.
+    let dropped = table
+        .dispatch(&peer_asn("10.0.0.1", 64513))
+        .expect("catch-all matches");
+    assert_eq!(dropped.kind(), "close");
+    assert_eq!(dropped.upstream(), None);
+    assert_eq!(dropped.route_index(), 1);
+
+    // No catch-all route: a peer outside every matcher returns None.
+    let no_catch_all = UdpRouteTable::from_routes(vec![game]);
+    assert!(no_catch_all
+        .dispatch(&peer_asn("10.0.0.1", 64513))
+        .is_none());
+}
+
+#[test]
+fn udp_proxy_config_rejects_empty_host_and_non_numeric_port() {
+    assert!(matches!(
+        UdpProxyConfig::new(":9000"),
+        Err(UdpRouteError::InvalidUpstream(message)) if message.contains("empty host")
+    ));
+    assert!(matches!(
+        UdpProxyConfig::new("10.0.0.9:notaport"),
+        Err(UdpRouteError::InvalidUpstream(message)) if message.contains("non-numeric port")
+    ));
+    assert!(matches!(
+        UdpProxyConfig::new(""),
+        Err(UdpRouteError::InvalidUpstream(_))
+    ));
+    assert_eq!(
+        UdpProxyConfig::new("10.0.0.9:9000").unwrap().upstream(),
+        "10.0.0.9:9000"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Per-route counters under ADR-029 allowlist semantics
 // ---------------------------------------------------------------------------------------------
