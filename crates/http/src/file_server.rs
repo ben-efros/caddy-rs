@@ -1209,17 +1209,54 @@ fn calculate_etag(metadata: &std::fs::Metadata) -> String {
 }
 
 /// Returns `true` if `path` or any directory component between `path` and `root`
-/// is a symbolic link.
+/// is a symbolic link whose resolved target escapes `root`. Symlinks whose resolved
+/// targets stay within `root` are allowed.
 async fn path_contains_symlink(path: &Path, root: &Path) -> Result<bool> {
-    let mut current = path;
+    let mut current = path.to_path_buf();
+    let root = root.to_path_buf();
+    let mut depth = 0;
+    const MAX_DEPTH: usize = 64;
+
     loop {
+        depth += 1;
+        if depth > MAX_DEPTH {
+            // Too many symlink hops — treat as a potential escape.
+            return Ok(true);
+        }
+
         if current == root {
             return Ok(false);
         }
-        match fs::symlink_metadata(current).await {
+
+        match fs::symlink_metadata(&current).await {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Ok(true);
+                    // Resolve the symlink target and check it stays within root.
+                    match fs::read_link(&current).await {
+                        Ok(target) => {
+                            let resolved = if target.is_absolute() {
+                                target
+                            } else {
+                                match current.parent() {
+                                    Some(parent) => parent.join(&target),
+                                    None => return Ok(true),
+                                }
+                            };
+                            // Canonicalize to resolve any remaining symlinks and normalize `..`.
+                            match spawn_blocking_canonicalize(&resolved).await {
+                                Ok(canonical) => {
+                                    if canonical.starts_with(&root) {
+                                        current = canonical;
+                                        continue;
+                                    } else {
+                                        return Ok(true); // escapes root
+                                    }
+                                }
+                                Err(_) => return Ok(true), // cannot resolve, treat as escape
+                            }
+                        }
+                        Err(_) => return Ok(true), // cannot read link, treat as escape
+                    }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1227,14 +1264,29 @@ async fn path_contains_symlink(path: &Path, root: &Path) -> Result<bool> {
             }
             Err(error) => return Err(Error::Io(error)),
         }
-        if current == root || current.parent().is_none() {
+
+        if current.parent().is_none() {
             return Ok(false);
         }
         let Some(parent) = current.parent() else {
             return Ok(false);
         };
-        current = parent;
+        current = parent.to_path_buf();
     }
+}
+
+/// Canonicalize a path on a blocking thread pool (tokio::fs has no canonicalize).
+#[cfg(unix)]
+async fn spawn_blocking_canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::canonicalize(path))
+        .await
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+}
+
+#[cfg(not(unix))]
+async fn spawn_blocking_canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
 }
 
 /// Largest ETag sidecar read; real ETags are a few dozen bytes.
@@ -1249,8 +1301,13 @@ async fn read_etag_sidecar(
     use tokio::io::AsyncReadExt;
     for suffix in suffixes {
         let candidate = PathBuf::from(format!("{}{suffix}", filename.display()));
-        // Opened like the served file: a symlinked or special sidecar is ignored (never followed),
-        // and at most `MAX_ETAG_SIDECAR + 1` bytes are read; a longer one is ignored too.
+        // A symlinked sidecar whose target escapes the root must be ignored (never followed).
+        // Symlinks staying within the root may be followed.
+        if path_contains_symlink(&candidate, root).await? {
+            continue;
+        }
+        // Opened like the served file: a special sidecar is ignored, and at most
+        // `MAX_ETAG_SIDECAR + 1` bytes are read; a longer one is ignored too.
         let read = async {
             let Opened::Regular(file, _) = open_regular(&candidate, root).await? else {
                 return Ok(None);
@@ -1989,23 +2046,22 @@ enum Opened {
     Directory(std::fs::Metadata),
     /// The path is not a regular file (directory, FIFO, device, socket): never opened.
     NotRegular,
-    /// The final component is a symlink: the crate's policy is to refuse (403).
+    /// The final component is a symlink that cannot be safely opened (loop, or escapes root):
+    /// refuse with 403. Symlinks whose resolved targets stay within `root` are opened normally.
     Symlink,
 }
 
-/// Open `path` for reading. On Linux it is resolved relative to `root` with openat2
-/// (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) or, when openat2 is unavailable, a
-/// descriptor-relative component walk. Mount points beneath the root are not rejected because
-/// `RESOLVE_NO_XDEV` is intentionally not set. Other Unix platforms retain the existing lstat plus
-/// final-component `O_NOFOLLOW` behavior; non-Unix uses path-based opens.
+/// Open `path` for reading. On Linux it is resolved relative to `root` with openat2 which
+/// permits symlinks whose targets stay beneath `root` while rejecting escapes and loops. When
+/// openat2 is unavailable, a descriptor-relative component walk is used. Mount points beneath
+/// the root are not rejected because `RESOLVE_NO_XDEV` is intentionally not set. Other Unix
+/// platforms retain the existing lstat plus final-component `O_NOFOLLOW` behavior; non-Unix
+/// uses path-based opens.
 async fn open_regular(path: &Path, root: &Path) -> std::io::Result<Opened> {
     if path != root {
         if let Ok(link) = fs::symlink_metadata(path).await {
             let kind = link.file_type();
-            if kind.is_symlink() {
-                return Ok(Opened::Symlink);
-            }
-            if !kind.is_file() && !kind.is_dir() {
+            if !kind.is_file() && !kind.is_dir() && !kind.is_symlink() {
                 return Ok(Opened::NotRegular);
             }
         }
@@ -2063,8 +2119,8 @@ fn open_regular_unix_sync(path: &Path, root: &Path) -> std::io::Result<Opened> {
         use nix::fcntl::{openat2, OpenHow, ResolveFlag};
         if !force_open_fallback() {
             let how = OpenHow::new()
-                .flags(OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)
-                .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
+                .flags(OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_BENEATH);
             for _ in 0..16 {
                 match openat2(&root_fd, relative, how) {
                     Ok(fd) => return finish_opened(std::fs::File::from(fd)),
@@ -2072,11 +2128,11 @@ fn open_regular_unix_sync(path: &Path, root: &Path) -> std::io::Result<Opened> {
                     Err(nix::errno::Errno::EAGAIN) | Err(nix::errno::Errno::EINTR) => continue,
                     Err(error)
                         if error == nix::errno::Errno::ELOOP
-                            || error == nix::errno::Errno::ENOTDIR
-                            || error == nix::errno::Errno::EXDEV =>
+                            || error == nix::errno::Errno::ENOTDIR =>
                     {
                         return Ok(Opened::Symlink);
                     }
+                    Err(nix::errno::Errno::EXDEV) => break,
                     Err(error) => return Err(std::io::Error::from(error)),
                 }
             }
@@ -2106,7 +2162,7 @@ fn open_regular_component_walk(
         };
         let final_component = components.peek().is_none();
         let flags = if final_component {
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC
+            OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC
         } else {
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
         };
@@ -2453,8 +2509,7 @@ fn open_browse_directory_sync(
     if !force_open_fallback() {
         use nix::fcntl::{openat2, OpenHow, ResolveFlag};
         let how = OpenHow::new()
-            .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC)
-            .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
+            .flags(OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC);
         for _ in 0..16 {
             match openat2(&root_fd, relative, how) {
                 Ok(fd) => {
@@ -4467,7 +4522,8 @@ mod tests {
     #[cfg(unix)]
     async fn symlink_to_outside_root_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let outside = dir.path().join("outside.txt");
+        let outside_root = tempfile::tempdir().unwrap();
+        let outside = outside_root.path().join("outside.txt");
         std::fs::write(&outside, b"secret").unwrap();
         let link = dir.path().join("link.txt");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
@@ -4485,7 +4541,8 @@ mod tests {
     #[cfg(unix)]
     async fn symlink_to_hidden_file_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let hidden = dir.path().join(".htpasswd");
+        let outside_root = tempfile::tempdir().unwrap();
+        let hidden = outside_root.path().join(".htpasswd");
         std::fs::write(&hidden, b"secret").unwrap();
         let link = dir.path().join("safe.txt");
         std::os::unix::fs::symlink(&hidden, &link).unwrap();
@@ -4495,7 +4552,7 @@ mod tests {
         assert_eq!(
             response.status,
             StatusCode::FORBIDDEN,
-            "symlink pointing to a hidden file must be rejected"
+            "symlink pointing to a hidden file outside the root must be rejected"
         );
     }
 
@@ -4503,7 +4560,8 @@ mod tests {
     #[cfg(unix)]
     async fn symlink_directory_to_outside_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let outside_dir = dir.path().join("outside");
+        let outside_root = tempfile::tempdir().unwrap();
+        let outside_dir = outside_root.path().join("outside");
         std::fs::create_dir(&outside_dir).unwrap();
         std::fs::write(outside_dir.join("secret.txt"), b"secret").unwrap();
         let link_dir = dir.path().join("linkdir");
@@ -4515,6 +4573,71 @@ mod tests {
             response.status,
             StatusCode::FORBIDDEN,
             "symlink directory pointing outside the root must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn symlink_to_inside_root_is_allowed() {
+        // A symlink whose resolved target stays within the webroot must be served normally.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, b"hello from target").unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let handler = handler(dir.path()).await;
+        let response = respond(&handler, make_request(Method::GET, "/link.txt")).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "symlink pointing inside the root must be served"
+        );
+        assert_eq!(response.body, Bytes::from_static(b"hello from target"));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn symlink_chain_inside_root_is_allowed() {
+        // A chain of symlinks that all resolve within the root must be served normally.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("final.txt");
+        std::fs::write(&target, b"deep link").unwrap();
+        let link1 = dir.path().join("link1.txt");
+        let link2 = dir.path().join("link2.txt");
+        std::os::unix::fs::symlink(&target, &link1).unwrap();
+        std::os::unix::fs::symlink(&link1, &link2).unwrap();
+
+        let handler = handler(dir.path()).await;
+        let response = respond(&handler, make_request(Method::GET, "/link2.txt")).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "a chain of symlinks within the root must be served"
+        );
+        assert_eq!(response.body, Bytes::from_static(b"deep link"));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn symlink_to_outside_root_via_intermediate_symlink_is_rejected() {
+        // A symlink inside root that points to another symlink inside root that then
+        // escapes must be rejected.
+        let dir = tempfile::tempdir().unwrap();
+        let outside_root = tempfile::tempdir().unwrap();
+        let outside = outside_root.path().join("outside.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+        let escape_link = dir.path().join("escape.txt");
+        std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+        let inner_link = dir.path().join("inner.txt");
+        std::os::unix::fs::symlink(&escape_link, &inner_link).unwrap();
+
+        let handler = handler(dir.path()).await;
+        let response = respond(&handler, make_request(Method::GET, "/inner.txt")).await;
+        assert_eq!(
+            response.status,
+            StatusCode::FORBIDDEN,
+            "symlink chain escaping the root must be rejected"
         );
     }
 
