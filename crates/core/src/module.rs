@@ -707,6 +707,106 @@ pub const BUILTIN_MODULES: &[Module] = &[
         ModuleKind::Other,
         "FastCGI transport for reverse proxy upstreams",
     ),
+    // Reverse proxy selection policies. All twelve Caddy
+    // `http.reverse_proxy.selection_policies.*` policies are implemented natively
+    // (crates/proxy/src/balancer.rs); the JSON form is the inline-key object
+    // `load_balancing.selection_policy.policy`, and the registered module id is also accepted
+    // as a locator via the object's `id` field or the namespaced inline value (T-PROXY-061).
+    Module::new(
+        "http.reverse_proxy.selection_policies.client_ip_hash",
+        "client_ip_hash",
+        ModuleKind::Other,
+        "Selection policy: hash the resolved client IP onto upstreams",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.cookie",
+        "cookie",
+        ModuleKind::Other,
+        "Selection policy: hash a cookie value onto upstreams (optional secret, max_age, fallback)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.first",
+        "first",
+        ModuleKind::Other,
+        "Selection policy: first healthy upstream",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.header",
+        "header",
+        ModuleKind::Other,
+        "Selection policy: hash a request header value onto upstreams (optional fallback)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.ip_hash",
+        "ip_hash",
+        ModuleKind::Other,
+        "Selection policy: hash the peer IP onto upstreams",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.least_conn",
+        "least_conn",
+        ModuleKind::Other,
+        "Selection policy: upstream with the fewest active connections",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.query",
+        "query",
+        ModuleKind::Other,
+        "Selection policy: hash a query parameter value onto upstreams (optional fallback)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.random",
+        "random",
+        ModuleKind::Other,
+        "Selection policy: random healthy upstream (Caddy default)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.random_choose",
+        "random_choose",
+        ModuleKind::Other,
+        "Selection policy: random choice of `choose` upstreams, first healthy wins",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.round_robin",
+        "round_robin",
+        ModuleKind::Other,
+        "Selection policy: rotate through healthy upstreams",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.uri_hash",
+        "uri_hash",
+        ModuleKind::Other,
+        "Selection policy: hash the request URI onto upstreams",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.weighted_round_robin",
+        "weighted_round_robin",
+        ModuleKind::Other,
+        "Selection policy: round robin weighted by per-upstream weights",
+    ),
+    // Reverse proxy dynamic upstream sources. The three Caddy
+    // `http.reverse_proxy.upstreams.*` sources are implemented natively
+    // (crates/proxy/src/dynamic_upstreams.rs); the JSON form is
+    // `dynamic_upstreams.source`, and the registered module id is also accepted as a locator
+    // via the object's `id` field or the namespaced inline value (T-PROXY-061).
+    Module::new(
+        "http.reverse_proxy.upstreams.a",
+        "a",
+        ModuleKind::Other,
+        "Dynamic upstream source: DNS A/AAAA records (optional IPv4/IPv6 selection)",
+    ),
+    Module::new(
+        "http.reverse_proxy.upstreams.multi",
+        "multi",
+        ModuleKind::Other,
+        "Dynamic upstream source: ordered merge of multiple `sources`",
+    ),
+    Module::new(
+        "http.reverse_proxy.upstreams.srv",
+        "srv",
+        ModuleKind::Other,
+        "Dynamic upstream source: DNS SRV records (service, refresh, grace period)",
+    ),
     // HTTP matchers
     Module::new(
         "http.matchers.host",
@@ -1008,6 +1108,60 @@ mod tests {
             assert_eq!(module.kind, ModuleKind::Other);
             assert!(registry.is_builtin_module(id));
         }
+    }
+
+    /// T-PROXY-061: every upstream `http.reverse_proxy.selection_policies.*` and
+    /// `http.reverse_proxy.upstreams.*` id is registered, so a hand-written JSON config that
+    /// names one of these modules resolves instead of failing as an unknown module.
+    #[test]
+    fn builtin_registry_registers_reverse_proxy_policy_and_upstream_ids() {
+        let registry = ModuleRegistry::builtin();
+        let mut count = 0;
+        for (id, json_key) in [
+            (
+                "http.reverse_proxy.selection_policies.client_ip_hash",
+                "client_ip_hash",
+            ),
+            ("http.reverse_proxy.selection_policies.cookie", "cookie"),
+            ("http.reverse_proxy.selection_policies.first", "first"),
+            ("http.reverse_proxy.selection_policies.header", "header"),
+            ("http.reverse_proxy.selection_policies.ip_hash", "ip_hash"),
+            (
+                "http.reverse_proxy.selection_policies.least_conn",
+                "least_conn",
+            ),
+            ("http.reverse_proxy.selection_policies.query", "query"),
+            ("http.reverse_proxy.selection_policies.random", "random"),
+            (
+                "http.reverse_proxy.selection_policies.random_choose",
+                "random_choose",
+            ),
+            (
+                "http.reverse_proxy.selection_policies.round_robin",
+                "round_robin",
+            ),
+            ("http.reverse_proxy.selection_policies.uri_hash", "uri_hash"),
+            (
+                "http.reverse_proxy.selection_policies.weighted_round_robin",
+                "weighted_round_robin",
+            ),
+            ("http.reverse_proxy.upstreams.a", "a"),
+            ("http.reverse_proxy.upstreams.multi", "multi"),
+            ("http.reverse_proxy.upstreams.srv", "srv"),
+        ] {
+            let module = registry
+                .get(id)
+                .unwrap_or_else(|| panic!("missing built-in reverse_proxy module `{id}`"));
+            assert_eq!(module.json_key, json_key, "json_key of `{id}`");
+            assert_eq!(module.kind, ModuleKind::Other, "kind of `{id}`");
+            assert!(registry.is_builtin_module(id), "`{id}` is built-in");
+            assert!(
+                registry.get_by_key(ModuleKind::Other, json_key).is_some(),
+                "`{id}` resolves by kind+key"
+            );
+            count += 1;
+        }
+        assert_eq!(count, 15);
     }
 
     #[test]

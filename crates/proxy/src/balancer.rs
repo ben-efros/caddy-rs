@@ -839,11 +839,30 @@ fn from_selection_policy_inner(
     let object = selection_policy.as_object().ok_or_else(|| {
         BalancerError::Invalid(format!("{path}: `selection_policy` must be an object"))
     })?;
+    // T-PROXY-061: the policy is named by Caddy's inline key `policy`, or — caddy-rs extension —
+    // by the registered module id `http.reverse_proxy.selection_policies.<policy>`, given either
+    // as the namespaced inline value or in the object's `id` field. The `id` locator is how a
+    // hand-written JSON config naming a registered selection-policy module resolves.
+    const POLICY_ID_PREFIX: &str = "http.reverse_proxy.selection_policies.";
     let policy = object
         .get("policy")
         .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.strip_prefix(POLICY_ID_PREFIX).unwrap_or(value))
+        .or_else(|| {
+            object
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| value.starts_with(POLICY_ID_PREFIX))
+                .map(|value| &value[POLICY_ID_PREFIX.len()..])
+        })
         .ok_or_else(|| {
-            BalancerError::Invalid(format!("{path}.selection_policy: missing `policy`"))
+            BalancerError::Invalid(format!(
+                "{path}.selection_policy: missing `policy` (or an `id` naming a \
+                 `{POLICY_ID_PREFIX}<policy>` module)"
+            ))
         })?;
     let random_fallback = || -> Box<dyn Balancer> { Box::new(Random::new()) };
     let parse_fallback = |field: &str| -> Result<Box<dyn Balancer>, BalancerError> {
@@ -1094,6 +1113,63 @@ mod tests {
 
     fn get(path: &str) -> Request {
         Request::new(Method::GET, path.parse().unwrap())
+    }
+
+    /// T-PROXY-061: every registered `http.reverse_proxy.selection_policies.*` module id
+    /// resolves to its native policy — Caddy's inline-key `policy` form, the registered id in
+    /// the object's `id` field, and the registered id as a namespaced inline value all agree.
+    /// Before the registration these ids were unknown modules (`module.unknown`); the
+    /// hand-written JSON forms must keep resolving after any registration change.
+    #[test]
+    fn selection_policy_module_ids_resolve() {
+        let cases: Vec<(&str, serde_json::Value)> = vec![
+            ("client_ip_hash", serde_json::json!({})),
+            ("cookie", serde_json::json!({})),
+            ("first", serde_json::json!({})),
+            ("header", serde_json::json!({"field": "X-Session"})),
+            ("ip_hash", serde_json::json!({})),
+            ("least_conn", serde_json::json!({})),
+            ("query", serde_json::json!({"key": "user"})),
+            ("random", serde_json::json!({})),
+            ("random_choose", serde_json::json!({})),
+            ("round_robin", serde_json::json!({})),
+            ("uri_hash", serde_json::json!({})),
+            (
+                "weighted_round_robin",
+                serde_json::json!({"weights": [1, 2]}),
+            ),
+        ];
+        for (policy, mut extra) in cases {
+            // Caddy's inline-key form (what the Caddyfile adapter emits).
+            let mut inline = extra.clone();
+            inline["policy"] = serde_json::json!(policy);
+            assert_eq!(
+                from_selection_policy(Some(&inline), "test")
+                    .expect("inline-key form resolves")
+                    .name(),
+                policy
+            );
+            // The registered module id via the object's `id` field.
+            let mut by_id = extra.clone();
+            by_id["id"] =
+                serde_json::json!(format!("http.reverse_proxy.selection_policies.{policy}"));
+            assert_eq!(
+                from_selection_policy(Some(&by_id), "test")
+                    .expect("`id` locator form resolves")
+                    .name(),
+                policy
+            );
+            // The registered module id as a namespaced inline value.
+            let mut namespaced = extra;
+            namespaced["policy"] =
+                serde_json::json!(format!("http.reverse_proxy.selection_policies.{policy}"));
+            assert_eq!(
+                from_selection_policy(Some(&namespaced), "test")
+                    .expect("namespaced inline-value form resolves")
+                    .name(),
+                policy
+            );
+        }
     }
 
     #[test]

@@ -92,13 +92,29 @@ impl DynamicUpstreams {
         let object = value
             .as_object()
             .ok_or_else(|| invalid(path, "`dynamic_upstreams` must be an object"))?;
+        // T-PROXY-061: the source is named by Caddy's inline key `source`, or — caddy-rs
+        // extension — by the registered module id `http.reverse_proxy.upstreams.<source>`,
+        // given either as the namespaced inline value or in the object's `id` field.
+        const SOURCE_ID_PREFIX: &str = "http.reverse_proxy.upstreams.";
         let source = object
             .get("source")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.strip_prefix(SOURCE_ID_PREFIX).unwrap_or(value))
+            .or_else(|| {
+                object
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| value.starts_with(SOURCE_ID_PREFIX))
+                    .map(|value| &value[SOURCE_ID_PREFIX.len()..])
+            })
             .ok_or_else(|| {
                 invalid(
                     path,
-                    "`dynamic_upstreams` requires a `source` string (`srv`, `a` or `multi`)",
+                    "`dynamic_upstreams` requires a `source` string (`srv`, `a` or `multi`), \
+                     or an `id` naming an `http.reverse_proxy.upstreams.<source>` module",
                 )
             })?;
         match source {
@@ -256,6 +272,7 @@ impl SrvUpstreams {
             path,
             &[
                 "source",
+                "id",
                 "service",
                 "proto",
                 "name",
@@ -393,6 +410,7 @@ impl AUpstreams {
             path,
             &[
                 "source",
+                "id",
                 "name",
                 "port",
                 "refresh",
@@ -486,7 +504,7 @@ impl MultiUpstreams {
         let object = value
             .as_object()
             .ok_or_else(|| invalid(path, "`multi` dynamic upstream must be an object"))?;
-        reject_unknown(object, path, &["source", "sources"])?;
+        reject_unknown(object, path, &["source", "id", "sources"])?;
         let sources = match object.get("sources") {
             None | Some(Value::Null) => Vec::new(),
             Some(value) => {
@@ -1030,6 +1048,61 @@ mod tests {
             upstreams(&multi).await,
             vec!["192.0.2.10:80".to_string(), "192.0.2.10:80".to_string()],
             "Caddy's multi appends both sources without deduplication"
+        );
+    }
+
+    /// T-PROXY-061: a hand-written JSON config naming a registered
+    /// `http.reverse_proxy.upstreams.*` module id — via the object's `id` field or via a
+    /// namespaced `source` value, at the top level and inside `multi` `sources` — resolves to
+    /// the same native source as Caddy's inline-key form. Before the registration these ids
+    /// were unknown modules (`module.unknown`).
+    #[tokio::test]
+    async fn dynamic_upstream_module_ids_resolve() {
+        let resolver = FakeResolver::new();
+        let by_id = source(
+            serde_json::json!({
+                "id": "http.reverse_proxy.upstreams.srv",
+                "name": "caddy.example"
+            }),
+            Arc::clone(&resolver),
+        );
+        assert!(
+            matches!(by_id, DynamicUpstreams::Srv(_)),
+            "the `id` locator selects the srv source"
+        );
+
+        let resolver = FakeResolver::new();
+        let namespaced = source(
+            serde_json::json!({
+                "source": "http.reverse_proxy.upstreams.a",
+                "name": "namespaced.example"
+            }),
+            Arc::clone(&resolver),
+        );
+        assert!(
+            matches!(namespaced, DynamicUpstreams::A(_)),
+            "a namespaced `source` value selects the a source"
+        );
+
+        let resolver = FakeResolver::new();
+        resolver.push_ip(Ok(vec!["192.0.2.41".parse().unwrap()]));
+        let multi = source(
+            serde_json::json!({
+                "id": "http.reverse_proxy.upstreams.multi",
+                "sources": [
+                    {"id": "http.reverse_proxy.upstreams.a", "name": "nested.example"}
+                ]
+            }),
+            Arc::clone(&resolver),
+        );
+        assert!(
+            matches!(multi, DynamicUpstreams::Multi(_)),
+            "the `id` locator selects the multi source"
+        );
+        assert_eq!(
+            upstreams(&multi).await,
+            vec!["192.0.2.41:80"],
+            "id-located nested sources resolve and are queried"
         );
     }
 
