@@ -13,18 +13,13 @@
 
 [advisories]
 # Verified against the vendored database at .cargo/advisory-db/SNAPSHOT commit 074ea9a7
-# (2026-11-19) by removing every ignore and running the gate: exactly ONE advisory is live on the
-# current lockfiles -- RUSTSEC-2023-0071 (rsa). The 24 legacy entries from the Wasmtime 34.0.2 pin
-# (T-PLUG-030) and earlier were confirmed dead against that database and have been pruned (T-CI-002);
-# re-adding an ignore requires the same evidence. Re-derive with:
+# (2026-11-19) by removing every ignore and running the gate: no advisories are live on the
+# current lockfiles after upgrading rsa from 0.9.10 to 0.10.0 (RUSTSEC-2023-0071, "Marvin"
+# timing side channel, patched in rsa >= 0.10.0). The 24 legacy entries from the Wasmtime 34.0.2
+# pin (T-PLUG-030) and earlier were confirmed dead against that database and have been pruned
+# (T-CI-002); re-adding an ignore requires the same evidence. Re-derive with:
 #   cargo audit --file Cargo.lock --deny warnings --db .cargo/advisory-db --no-fetch
 ignore = [
-  # --- rsa: no fixed version exists (RUSTSEC-2023-0071, "Marvin" timing side channel).
-  # Our RSA use is PKCS#1 v1.5 *signing* and verification only (ACME account keys, JWS RS256,
-  # CSR generation). The advisory concerns RSA *decryption* padding oracles, and no code path
-  # here performs RSA decryption with an attacker-influenced ciphertext.
-  "RUSTSEC-2023-0071",
-
   # (An ignore for the unmaintained `chrono` advisory used to sit here. It was justified by
   # pm-api's dev-dependency on `axum-test` being the only route into the graph. T-SEC-141 replaced
   # that harness with the in-process one in pm/crates/pm-api/src/test_harness.rs, which removes the

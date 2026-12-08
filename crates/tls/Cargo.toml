@@ -43,11 +43,16 @@ aws-lc-rs = "1.19.0"
 # RSA account keys and certificate keys (certmagic supports rsa2048/rsa4096). All transitive
 # dependencies are present in the offline registry cache; feature set avoids network/build-script
 # dependencies.
-rsa = { version = "0.9.10", default-features = false, features = ["std", "pem", "u64_digit"] }
-sha2 = { version = "0.10.9", features = ["oid"] }
+# Upgraded from 0.9.10 to 0.10 to fix the Marvin attack timing side-channel vulnerability
+# (RUSTSEC-2023-0071 / CVE-2023-49092, patched in rsa >= 0.10.0). Feature `pem` renamed to
+# `encoding`; `u64_digit` removed in 0.10. Feature `pkcs1v15` needed for RSA PKCS#1 v1.5
+# signing (certmagic compatibility).
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
+sha2 = { version = "0.11", features = ["oid"] }
 sha1 = "0.10.7"
 getrandom = { workspace = true }
 rand = { workspace = true }
+rand_core = "0.10"
 
 # PKCS#11 token-held TLS keys (T-TLS-097). Dynamic loading is built in: no features,
 # no build-script/network dependency. cryptoki 0.12.1 pulls cryptoki-sys, libloading and
@@ -75,7 +80,7 @@ hyper-rustls = { version = "0.27.10", default-features = false, features = ["htt
 # CONNECT tunnel with rustls before handing it to hyper (T-TLS-070).
 tower-service = "0.3"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
-hmac = "0.12.1"
+hmac = "0.13"
 hex = "0.4.3"
 percent-encoding = "2.3.2"
 quick-xml = "0.41.0"

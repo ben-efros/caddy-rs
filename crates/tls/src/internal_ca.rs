@@ -76,6 +76,34 @@ use crate::storage::{
 };
 use crate::{Error, Result};
 
+/// `OsRng` backed by `getrandom`, implementing `rand_core` 0.10's `TryCryptoRng`
+/// which `rsa` 0.10 requires for `RsaPrivateKey::new`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OsRng;
+
+impl rand_core::TryRng for OsRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+        let mut buf = [0u8; 4];
+        getrandom::getrandom(&mut buf).expect("getrandom failed");
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+        let mut buf = [0u8; 8];
+        getrandom::getrandom(&mut buf).expect("getrandom failed");
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), Self::Error> {
+        getrandom::getrandom(dest).expect("getrandom failed");
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for OsRng {}
+
 /// Default CA identifier (Caddy's `caddypki.DefaultCAID`).
 pub const DEFAULT_CA_ID: &str = "local";
 
@@ -1142,7 +1170,7 @@ fn generate_leaf_key(key_type: crate::acme::csr::CertificateKeyType) -> Result<G
             } else {
                 4096
             };
-            let mut rng = rsa::rand_core::OsRng;
+            let mut rng = OsRng;
             let private_key = RsaPrivateKey::new(&mut rng, bits).map_err(|error| {
                 Error::Issuer(format!(
                     "internal CA RSA-{bits} key generation failed: {error}"

@@ -24,10 +24,10 @@
 
 use std::net::IpAddr;
 
+use super::OsRng;
 use aws_lc_rs::rand::SystemRandom;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use rand::rngs::OsRng;
 // T-DEPS-015 phase 2: the pinned algorithm constants are transcribed one-for-one from the ring set
 // this module used before (`ECDSA_P256_SHA256_ASN1{,_SIGNING}`, `ECDSA_P384_SHA384_ASN1{,_SIGNING}`,
 // `RSA_PKCS1_2048_8192_SHA256/384`, `ED25519`). aws-lc-rs exports the same names with the same
@@ -359,8 +359,8 @@ impl CertificateRequest {
         use rsa::traits::PublicKeyParts;
         let public_key = private_key.to_public_key();
         let rsa_public_der = der_sequence(&[
-            der_integer_from_bytes(&public_key.n().to_bytes_be()),
-            der_integer_from_bytes(&public_key.e().to_bytes_be()),
+            der_integer_from_bytes(&public_key.n().as_ref().to_be_bytes()),
+            der_integer_from_bytes(&public_key.e().to_be_bytes()),
         ]);
         let spki = der_sequence(&[
             der_sequence(&[der_oid(OID_RSA_ENCRYPTION), der_null()]),
@@ -1564,8 +1564,8 @@ EVdZ8IcAQzAPk1jBxj0YDC0rR5d09Q==
         let private_key = rsa::RsaPrivateKey::new(&mut OsRng, 2048).expect("RSA-2048 key");
         let public_key = private_key.to_public_key();
         let rsa_public_der = der_sequence(&[
-            der_integer_from_bytes(&public_key.n().to_bytes_be()),
-            der_integer_from_bytes(&public_key.e().to_bytes_be()),
+            der_integer_from_bytes(&public_key.n().as_ref().to_be_bytes()),
+            der_integer_from_bytes(&public_key.e().to_be_bytes()),
         ]);
         let spki = der_sequence(&[
             der_sequence(&[der_oid(OID_RSA_ENCRYPTION), der_null()]),
