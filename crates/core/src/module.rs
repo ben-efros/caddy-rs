@@ -800,6 +800,17 @@ pub const BUILTIN_MODULES: &[Module] = &[
         ModuleKind::Storage,
         "Local filesystem certificate storage",
     ),
+    // Filesystem registry. Upstream `caddy.filesystems` (modules/caddyfs/filesystem.go) is the
+    // registry of named filesystem providers loaded from the Caddyfile `filesystem` global
+    // option. caddy-rs has no separate filesystem layer — file_server roots and certificate
+    // storage use the OS filesystem directly — so the id is registered as a config-only marker
+    // and the native form is accepted without it (T-CORE-034).
+    Module::new(
+        "caddy.filesystems",
+        "filesystems",
+        ModuleKind::Other,
+        "Named filesystem provider registry (upstream Caddyfile filesystem global option); caddy-rs accesses the OS filesystem directly for file_server roots and certificate storage (config only)",
+    ),
     // TLS issuers
     Module::new(
         "tls.issuance.acme",
