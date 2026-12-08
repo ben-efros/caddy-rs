@@ -152,7 +152,8 @@ http://127.0.0.1:0 {
 
     // Metrics are recorded for both requests, including the skipped one. Caddy skips only the
     // access entry, so the skip must not affect observability counters.
-    let (status, _headers, metrics) = request(admin, "GET", "/metrics").await;
+    let (status, _headers, metrics) =
+        request_with_host(admin, "GET", "/metrics", "127.0.0.1").await;
     assert_eq!(status, 200);
     let metrics = String::from_utf8_lossy(&metrics).into_owned();
     let counter = request_counter(&metrics);
