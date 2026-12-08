@@ -29,7 +29,7 @@ pub mod csr;
 pub mod order;
 pub mod transport;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -39,6 +39,36 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+
+use getrandom as _;
+
+/// `OsR3` backed by `getrandom`, implementing `rand_core` 0.10's `TryCryptoRng`
+/// which `rsa` 0.10 requires for `RsaPrivateKey::new`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OsRng;
+
+impl rand_core::TryRng for OsRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+        let mut buf = [0u8; 4];
+        getrandom::getrandom(&mut buf).expect("getrandom failed");
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+        let mut buf = [0u8; 8];
+        getrandom::getrandom(&mut buf).expect("getrandom failed");
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), Self::Error> {
+        getrandom::getrandom(dest).expect("getrandom failed");
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for OsRng {}
 use base64::Engine as _;
 use rustls::pki_types::CertificateDer;
 use serde::de::DeserializeOwned;
@@ -797,8 +827,8 @@ impl Jwk {
             crv: None,
             x: None,
             y: None,
-            n: Some(URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be())),
-            e: Some(URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be())),
+            n: Some(URL_SAFE_NO_PAD.encode(public_key.n().as_ref().to_be_bytes())),
+            e: Some(URL_SAFE_NO_PAD.encode(public_key.e().to_be_bytes())),
         })
     }
 
@@ -1245,10 +1275,9 @@ impl AccountKey {
             }
             AccountKeyType::Rsa2048 | AccountKeyType::Rsa4096 => {
                 let bits = key_type.rsa_bits().unwrap_or(2048);
-                let private_key =
-                    rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, bits).map_err(|error| {
-                        AcmeError::AccountKey(format!("generating RSA-{bits} key: {error}"))
-                    })?;
+                let private_key = rsa::RsaPrivateKey::new(&mut OsRng, bits).map_err(|error| {
+                    AcmeError::AccountKey(format!("generating RSA-{bits} key: {error}"))
+                })?;
                 Self::from_rsa(private_key)
             }
         }
@@ -1312,9 +1341,13 @@ impl AccountKey {
             .to_public_key()
             .to_pkcs1_der()
             .map_err(|error| AcmeError::AccountKey(format!("encoding RSA public key: {error}")))?;
-        let pem = private_key
-            .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
-            .map_err(|error| AcmeError::AccountKey(format!("encoding RSA key PEM: {error}")))?;
+        let pem = pem_encode(
+            "RSA PRIVATE KEY",
+            private_key
+                .to_pkcs1_der()
+                .map_err(|error| AcmeError::AccountKey(format!("encoding RSA key PEM: {error}")))?
+                .as_bytes(),
+        );
         Ok(Self {
             key_type,
             pem: pem.to_string(),
@@ -2825,10 +2858,14 @@ mod tests {
     #[test]
     fn account_key_rejects_rsa_sizes_outside_the_allowlist() {
         use rsa::pkcs1::EncodeRsaPrivateKey;
-        let private_key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 1024).unwrap();
-        let pem = private_key
-            .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
-            .unwrap();
+        let private_key = rsa::RsaPrivateKey::new(&mut OsRng, 1024).unwrap();
+        let pem = pem_encode(
+            "RSA PRIVATE KEY",
+            private_key
+                .to_pkcs1_der()
+                .expect("RSA-1024 key encoding")
+                .as_bytes(),
+        );
         let error = AccountKey::from_pem(&pem).unwrap_err();
         assert!(
             error

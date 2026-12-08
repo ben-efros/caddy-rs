@@ -25,7 +25,8 @@
 //!   Must-Staple but disables stapling (or cannot obtain a response) fails loudly instead of
 //!   serving an unstapled chain.
 
-use sha1::{Digest, Sha1};
+use sha1::{Digest as _, Sha1};
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1657,7 +1658,9 @@ fn cert_id_hash(algorithm_oid: &[u8], data: &[u8]) -> Result<Vec<u8>, OcspError>
     if algorithm_oid == OID_HASH_SHA1 {
         Ok(Sha1::digest(data).to_vec())
     } else if algorithm_oid == OID_HASH_SHA256 {
-        Ok(sha2::Sha256::digest(data).to_vec())
+        let mut hasher = sha2::Sha256::default();
+        hasher.update(data);
+        Ok(hasher.finalize().to_vec())
     } else {
         Err(OcspError::Malformed(
             "unsupported CertID hash algorithm (only SHA-1 and SHA-256)".to_string(),
