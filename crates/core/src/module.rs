@@ -50,6 +50,10 @@ pub enum ModuleKind {
     HttpHandler,
     /// HTTP request matcher (`http.matchers.*`).
     HttpMatcher,
+    /// HTTP content encoder (`http.encoders.*`).
+    HttpEncoder,
+    /// Precompressed file variant (`http.precompressed.*`).
+    Precompressed,
     /// TLS certificate issuer (`tls.issuance.*`).
     TlsIssuer,
     /// ACME DNS challenge provider (`dns.providers.*`).
@@ -82,6 +86,8 @@ impl ModuleKind {
         match self {
             ModuleKind::HttpHandler => "HTTP handler",
             ModuleKind::HttpMatcher => "HTTP matcher",
+            ModuleKind::HttpEncoder => "HTTP encoder",
+            ModuleKind::Precompressed => "precompressed encoder",
             ModuleKind::TlsIssuer => "TLS issuer",
             ModuleKind::DnsProvider => "DNS provider",
             ModuleKind::Storage => "storage",
@@ -102,6 +108,8 @@ impl ModuleKind {
         match self {
             ModuleKind::HttpHandler => "http.handlers.",
             ModuleKind::HttpMatcher => "http.matchers.",
+            ModuleKind::HttpEncoder => "http.encoders.",
+            ModuleKind::Precompressed => "http.precompressed.",
             ModuleKind::TlsIssuer => "tls.issuance.",
             ModuleKind::DnsProvider => "dns.providers.",
             ModuleKind::Storage => "caddy.storage.",
@@ -694,6 +702,67 @@ pub const BUILTIN_MODULES: &[Module] = &[
         ModuleKind::HttpHandler,
         "Abort with a recommended status and message handled by the server's error routes",
     ),
+    // T-HTTP-167: upstream handler ids whose behaviour exists natively on an existing path.
+    // `copy_response`/`copy_response_headers` execute inside `reverse_proxy.handle_response`
+    // routes (the proxy `HandleResponse` action), which is also where upstream confines them.
+    Module::new(
+        "http.handlers.copy_response",
+        "copy_response",
+        ModuleKind::HttpHandler,
+        "Copy the upstream response body (optional `status_code`) inside a reverse_proxy `handle_response` route; executes on the proxy handle_response path, where upstream also confines it",
+    ),
+    Module::new(
+        "http.handlers.copy_response_headers",
+        "copy_response_headers",
+        ModuleKind::HttpHandler,
+        "Copy upstream response headers (include/exclude lists) inside a reverse_proxy `handle_response` route; executes on the proxy handle_response path, where upstream also confines it",
+    ),
+    // T-HTTP-167: upstream handler ids registered as advertised surfaces. The behaviour is not
+    // implemented by this build, so the router build fails with the located
+    // "handler `<name>` is not implemented by this build" error; each summary names the native
+    // substitute and the divergence (DIV-0169).
+    Module::new(
+        "http.handlers.timeouts",
+        "timeouts",
+        ModuleKind::HttpHandler,
+        "Per-route read/write/idle/response-header connection timeouts; registered but not implemented by this build — the apps.http server timeout fields and reverse_proxy `transport.response_header_timeout` are the native substitute (DIV-0169)",
+    ),
+    Module::new(
+        "http.handlers.invoke",
+        "invoke",
+        ModuleKind::HttpHandler,
+        "Execute a named route by name; registered but not implemented by this build — inline `subroute` and `group` routes are the native substitute (DIV-0169)",
+    ),
+    Module::new(
+        "http.handlers.log_append",
+        "log_append",
+        ModuleKind::HttpHandler,
+        "Append a field to the request's access-log entry; registered but not implemented by this build — the logging.logs[] field mapping and request `vars` are the native substitute (DIV-0169)",
+    ),
+    Module::new(
+        "http.handlers.metrics",
+        "metrics",
+        ModuleKind::HttpHandler,
+        "Serve Prometheus metrics at a route; registered but not implemented by this build — the admin API `/metrics` endpoint is the native substitute (DIV-0169)",
+    ),
+    Module::new(
+        "http.handlers.push",
+        "push",
+        ModuleKind::HttpHandler,
+        "HTTP/2 server push of associated resources; registered but not implemented by this build — clients fetch the resources eagerly and dispatch fails with a located error (DIV-0169)",
+    ),
+    Module::new(
+        "http.handlers.tracing",
+        "tracing",
+        ModuleKind::HttpHandler,
+        "OpenTelemetry trace-context injection and propagation; registered but not implemented by this build — access logs and traceparent header passthrough are the native substitute (DIV-0169)",
+    ),
+    Module::new(
+        "http.handlers.intercept",
+        "intercept",
+        ModuleKind::HttpHandler,
+        "Intercept the generated response and replace or modify it (X-Sendfile style); registered but not implemented by this build — reverse_proxy `handle_response` routes are the native substitute (DIV-0169)",
+    ),
     // Reverse proxy transports
     Module::new(
         "http.reverse_proxy.transport.http",
@@ -792,6 +861,98 @@ pub const BUILTIN_MODULES: &[Module] = &[
         "radar",
         ModuleKind::HttpMatcher,
         "Radar threat-intelligence matcher: predicates over the cached Radar snapshot (attacking/hijacking/leaking/anomalous ASNs and countries), resolved through the configured GeoIP provider",
+    ),
+    // T-HTTP-167: upstream matcher ids. `not` dispatches natively through the matcher-set
+    // builder (`match.not` takes an array of matcher sets); `header_regexp`, `vars` and
+    // `vars_regexp` are implemented in `crates/http/src/matchers.rs`; `url_pattern` is a
+    // registered advertised surface whose native substitute is the `path`/`path_regexp`/
+    // `expression` matchers (DIV-0170).
+    Module::new(
+        "http.matchers.not",
+        "not",
+        ModuleKind::HttpMatcher,
+        "Negate the wrapped matcher sets; dispatched by the matcher-set builder (`match.not` takes an array of matcher sets)",
+    ),
+    Module::new(
+        "http.matchers.header_regexp",
+        "header_regexp",
+        ModuleKind::HttpMatcher,
+        "Match request header field values against a per-field regular expression, publishing `{http.regexp.*}` captures",
+    ),
+    Module::new(
+        "http.matchers.vars",
+        "vars",
+        ModuleKind::HttpMatcher,
+        "Match request variables or placeholders against values (placeholder-expanded keys and values; any pair matches)",
+    ),
+    Module::new(
+        "http.matchers.vars_regexp",
+        "vars_regexp",
+        ModuleKind::HttpMatcher,
+        "Match request variables or placeholders against a regular expression, publishing `{http.regexp.*}` captures",
+    ),
+    Module::new(
+        "http.matchers.url_pattern",
+        "url_pattern",
+        ModuleKind::HttpMatcher,
+        "Match the request against a URLPattern with named groups and wildcards; registered but not implemented by this build — the `path`, `path_regexp` and `expression` matchers are the native substitute (DIV-0170)",
+    ),
+    // T-HTTP-167: content-encoder and precompressed-variant module ids. The `encode` handler
+    // executes the gzip/zstd encoder configuration (`encodings` map) and `file_server` selects
+    // the precompressed sidecars (`precompressed` map); the ids register the upstream surfaces.
+    Module::new(
+        "http.encoders.gzip",
+        "gzip",
+        ModuleKind::HttpEncoder,
+        "gzip content encoder executed by the encode handler (`encodings.gzip`)",
+    ),
+    Module::new(
+        "http.encoders.zstd",
+        "zstd",
+        ModuleKind::HttpEncoder,
+        "zstd content encoder executed by the encode handler (`encodings.zstd`)",
+    ),
+    Module::new(
+        "http.authentication.hashes.bcrypt",
+        "bcrypt",
+        ModuleKind::Other,
+        "bcrypt password-hash verification for the authentication handler (native, constant-time)",
+    ),
+    Module::new(
+        "http.authentication.hashes.argon2id",
+        "argon2id",
+        ModuleKind::Other,
+        "argon2id password-hash verification for the authentication handler (native, constant-time)",
+    ),
+    Module::new(
+        "http.authentication.providers.http_basic",
+        "http_basic",
+        ModuleKind::Other,
+        "HTTP Basic authentication provider (accounts, realm) for the authentication handler",
+    ),
+    Module::new(
+        "http.ip_sources.static",
+        "static",
+        ModuleKind::Other,
+        "Static CIDR IP source for the server `trusted_proxies` client-IP resolution",
+    ),
+    Module::new(
+        "http.precompressed.gzip",
+        "gzip",
+        ModuleKind::Precompressed,
+        "Precompressed .gz sidecar variant selected by file_server (`precompressed` map)",
+    ),
+    Module::new(
+        "http.precompressed.br",
+        "br",
+        ModuleKind::Precompressed,
+        "Precompressed .br sidecar variant selected by file_server (`precompressed` map)",
+    ),
+    Module::new(
+        "http.precompressed.zstd",
+        "zstd",
+        ModuleKind::Precompressed,
+        "Precompressed .zst sidecar variant selected by file_server (`precompressed` map)",
     ),
     // Storage
     Module::new(
@@ -1347,5 +1508,92 @@ mod tests {
         assert_eq!(keys.len(), 8);
         // The shared base never changed.
         assert_eq!(base.len(), base_count);
+    }
+
+    // ---- T-HTTP-167: upstream module id inventory -----------------------------------------
+
+    /// Every upstream module id classified by T-HTTP-167 is registered under the upstream id,
+    /// with the kind and JSON key that the configuration path resolves.
+    #[test]
+    fn t_http_167_module_ids_are_registered() {
+        let registry = ModuleRegistry::builtin();
+        let expected: &[(&str, ModuleKind, &str)] = &[
+            (
+                "http.handlers.copy_response",
+                ModuleKind::HttpHandler,
+                "copy_response",
+            ),
+            (
+                "http.handlers.copy_response_headers",
+                ModuleKind::HttpHandler,
+                "copy_response_headers",
+            ),
+            (
+                "http.handlers.timeouts",
+                ModuleKind::HttpHandler,
+                "timeouts",
+            ),
+            ("http.handlers.invoke", ModuleKind::HttpHandler, "invoke"),
+            (
+                "http.handlers.log_append",
+                ModuleKind::HttpHandler,
+                "log_append",
+            ),
+            ("http.handlers.metrics", ModuleKind::HttpHandler, "metrics"),
+            ("http.handlers.push", ModuleKind::HttpHandler, "push"),
+            ("http.handlers.tracing", ModuleKind::HttpHandler, "tracing"),
+            (
+                "http.handlers.intercept",
+                ModuleKind::HttpHandler,
+                "intercept",
+            ),
+            ("http.matchers.not", ModuleKind::HttpMatcher, "not"),
+            (
+                "http.matchers.header_regexp",
+                ModuleKind::HttpMatcher,
+                "header_regexp",
+            ),
+            ("http.matchers.vars", ModuleKind::HttpMatcher, "vars"),
+            (
+                "http.matchers.vars_regexp",
+                ModuleKind::HttpMatcher,
+                "vars_regexp",
+            ),
+            (
+                "http.matchers.url_pattern",
+                ModuleKind::HttpMatcher,
+                "url_pattern",
+            ),
+            ("http.encoders.gzip", ModuleKind::HttpEncoder, "gzip"),
+            ("http.encoders.zstd", ModuleKind::HttpEncoder, "zstd"),
+            (
+                "http.authentication.hashes.bcrypt",
+                ModuleKind::Other,
+                "bcrypt",
+            ),
+            (
+                "http.authentication.hashes.argon2id",
+                ModuleKind::Other,
+                "argon2id",
+            ),
+            (
+                "http.authentication.providers.http_basic",
+                ModuleKind::Other,
+                "http_basic",
+            ),
+            ("http.ip_sources.static", ModuleKind::Other, "static"),
+            ("http.precompressed.gzip", ModuleKind::Precompressed, "gzip"),
+            ("http.precompressed.br", ModuleKind::Precompressed, "br"),
+            ("http.precompressed.zstd", ModuleKind::Precompressed, "zstd"),
+        ];
+        for (id, kind, json_key) in expected {
+            let resolved = match kind {
+                ModuleKind::HttpHandler => registry.resolve_handler(json_key),
+                ModuleKind::HttpMatcher => registry.resolve_matcher(json_key),
+                _ => registry.get_by_key(*kind, json_key),
+            }
+            .unwrap_or_else(|| panic!("module `{id}` (JSON key `{json_key}`) is not registered"));
+            assert_eq!(resolved.id, *id);
+        }
     }
 }

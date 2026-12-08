@@ -159,6 +159,49 @@ fn build_single_matcher(name: &str, value: &Value, deps: &MatcherDeps) -> Result
         "protocol" => Ok(Arc::new(ProtocolMatcher::from_json(value, &path)?)),
         "tls" => Ok(Arc::new(TlsMatcher::from_json(value, &path)?)),
         "expression" => Ok(Arc::new(ExpressionMatcher::from_json(value, &path)?)),
+        // T-HTTP-167: upstream matcher ids `http.matchers.header_regexp`, `http.matchers.vars`
+        // and `http.matchers.vars_regexp` (Caddy `MatchHeaderRE`, `VarsMatcher`, `MatchVarsRE`).
+        "header_regexp" => {
+            let object = value.as_object().ok_or_else(|| Error::InvalidConfig {
+                path: path.clone(),
+                message: "header_regexp matcher must be an object of field -> {pattern[, name]}"
+                    .to_string(),
+            })?;
+            let mut fields = Vec::new();
+            for (field, entry) in object {
+                fields.push((
+                    field.clone(),
+                    MatchRegexpSpec::from_json(entry, &format!("{path}.{field}"), "header_regexp")?,
+                ));
+            }
+            Ok(Arc::new(HeaderRegexpMatcher { fields }))
+        }
+        "vars" => {
+            let object = value.as_object().ok_or_else(|| Error::InvalidConfig {
+                path: path.clone(),
+                message: "vars matcher must be an object of variable -> values".to_string(),
+            })?;
+            let mut entries = Vec::new();
+            for (key, values) in object {
+                entries.push((key.clone(), strings(values, &format!("{path}.{key}"))?));
+            }
+            Ok(Arc::new(VarsMatcher { entries }))
+        }
+        "vars_regexp" => {
+            let object = value.as_object().ok_or_else(|| Error::InvalidConfig {
+                path: path.clone(),
+                message: "vars_regexp matcher must be an object of variable -> {pattern[, name]}"
+                    .to_string(),
+            })?;
+            let mut entries = Vec::new();
+            for (key, entry) in object {
+                entries.push((
+                    key.clone(),
+                    MatchRegexpSpec::from_json(entry, &format!("{path}.{key}"), "vars_regexp")?,
+                ));
+            }
+            Ok(Arc::new(VarsRegexpMatcher { entries }))
+        }
         // `radar` is the one matcher that cannot be built from configuration alone: it needs the
         // snapshot state the server publishes and the configured GeoIP provider. Both arrive
         // through `MatcherDeps`; without them the matcher would silently never match, so this
@@ -210,6 +253,238 @@ impl Matcher for NotMatcher {
 
     fn describe(&self) -> String {
         "not".to_string()
+    }
+}
+
+// ---- T-HTTP-167: `header_regexp`, `vars` and `vars_regexp` (upstream `MatchHeaderRE`,
+// `VarsMatcher`, `MatchVarsRE`) -------------------------------------------------------------
+
+/// Resolve a matcher key the way Caddy's `VarsMatcher`/`MatchVarsRE` do: a key wrapped in a
+/// single `{...}` pair is a placeholder and is expanded against the request; any other key
+/// names a request variable (missing variables resolve to the empty string).
+fn resolve_vars_key(request: &Request, key: &str) -> String {
+    let placeholder = key.starts_with('{') && key.ends_with('}') && key.matches('{').count() == 1;
+    if placeholder {
+        request.replace_all(key)
+    } else {
+        request.vars.get(key).cloned().unwrap_or_default()
+    }
+}
+
+/// A compiled `caddyhttp.MatchRegexp` entry: a pattern plus an optional capture-scope name,
+/// shared by the `header_regexp` and `vars_regexp` matchers.
+struct MatchRegexpSpec {
+    /// Optional capture namespace (Caddy `name`; word characters only when set).
+    name: Option<String>,
+    /// The configured pattern (kept for diagnostics).
+    pattern: String,
+    regex: Regex,
+}
+
+impl MatchRegexpSpec {
+    fn from_json(value: &Value, path: &str, matcher: &str) -> Result<Self> {
+        let object = value.as_object().ok_or_else(|| Error::InvalidConfig {
+            path: path.to_string(),
+            message: format!(
+                "`{matcher}` entry must be an object with `pattern` and optional `name`"
+            ),
+        })?;
+        let pattern = object
+            .get("pattern")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidConfig {
+                path: format!("{path}.pattern"),
+                message: format!("`{matcher}` entry requires a string `pattern`"),
+            })?;
+        let name = match object.get("name") {
+            None => None,
+            Some(Value::String(name)) => {
+                if name.is_empty()
+                    || !name
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric() || character == '_')
+                {
+                    return Err(Error::InvalidConfig {
+                        path: format!("{path}.name"),
+                        message: format!(
+                            "invalid regexp name (must contain only word characters): {name}"
+                        ),
+                    });
+                }
+                Some(name.clone())
+            }
+            Some(_) => {
+                return Err(Error::InvalidConfig {
+                    path: format!("{path}.name"),
+                    message: format!("`{matcher}` entry `name` must be a string"),
+                })
+            }
+        };
+        let regex = Regex::new(pattern).map_err(|error| Error::InvalidConfig {
+            path: format!("{path}.pattern"),
+            message: format!("{matcher} `{pattern}`: {error}"),
+        })?;
+        Ok(Self {
+            name,
+            pattern: pattern.to_string(),
+            regex,
+        })
+    }
+
+    /// Publish capture groups into request variables exactly like `path_regexp`:
+    /// `http.regexp.<scope>.<index>` and `http.regexp.<index>` for every group, then the named
+    /// groups in both forms.
+    fn record_captures(&self, request: &mut Request, input: &str) {
+        let Some(captures) = self.regex.captures(input) else {
+            return;
+        };
+        for index in 0..=captures.group_count() {
+            let value = captures
+                .group(index)
+                .and_then(|(start, end)| input.get(start..end))
+                .unwrap_or("")
+                .to_string();
+            if let Some(name) = &self.name {
+                request
+                    .vars
+                    .insert(format!("http.regexp.{name}.{index}"), value.clone());
+            }
+            request.vars.insert(format!("http.regexp.{index}"), value);
+        }
+        for (index, name) in self.regex.capture_names().enumerate() {
+            let Some(name) = name else { continue };
+            if index == 0 {
+                continue;
+            }
+            let value = captures
+                .group(index)
+                .and_then(|(start, end)| input.get(start..end))
+                .unwrap_or("")
+                .to_string();
+            if let Some(scope) = &self.name {
+                request
+                    .vars
+                    .insert(format!("http.regexp.{scope}.{name}"), value.clone());
+            }
+            request.vars.insert(format!("http.regexp.{name}"), value);
+        }
+    }
+}
+
+/// `header_regexp` matcher (`http.matchers.header_regexp`, Caddy `MatchHeaderRE`): one regular
+/// expression per header field. The request matches when every configured field has at least one
+/// value matched by that field's pattern; captures are published as `{http.regexp.*}`.
+pub struct HeaderRegexpMatcher {
+    fields: Vec<(String, MatchRegexpSpec)>,
+}
+
+impl Matcher for HeaderRegexpMatcher {
+    fn matches(&self, request: &Request) -> bool {
+        self.fields.iter().all(|(field, spec)| {
+            let values: Vec<String> = header_field_values(request, field);
+            values.iter().any(|value| spec.regex.is_match(value))
+        })
+    }
+
+    fn matches_mut(&self, request: &mut Request) -> bool {
+        for (field, spec) in &self.fields {
+            let values: Vec<String> = header_field_values(request, field);
+            let mut matched = false;
+            for value in &values {
+                if spec.regex.is_match(value) {
+                    spec.record_captures(request, value);
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn describe(&self) -> String {
+        let fields: Vec<(&str, &str)> = self
+            .fields
+            .iter()
+            .map(|(field, spec)| (field.as_str(), spec.pattern.as_str()))
+            .collect();
+        format!("header_regexp {fields:?}")
+    }
+}
+
+/// Header values for a field, with the same lowercase header-name normalisation as
+/// [`HeaderMatcher`]; an unparseable field name simply has no values.
+fn header_field_values(request: &Request, field: &str) -> Vec<String> {
+    let Ok(name) = field
+        .to_ascii_lowercase()
+        .parse::<http::header::HeaderName>()
+    else {
+        return Vec::new();
+    };
+    request
+        .headers
+        .get_all(&name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `vars` matcher (`http.matchers.vars`, Caddy `VarsMatcher`): a map of variable names or
+/// `{placeholder}` keys to accepted values. The request matches when any (key, value) pair
+/// equals the resolved value (Caddy returns on the first equal pair); an empty map matches.
+pub struct VarsMatcher {
+    entries: Vec<(String, Vec<String>)>,
+}
+
+impl Matcher for VarsMatcher {
+    fn matches(&self, request: &Request) -> bool {
+        if self.entries.is_empty() {
+            return true;
+        }
+        self.entries.iter().any(|(key, values)| {
+            let actual = resolve_vars_key(request, key);
+            values
+                .iter()
+                .any(|value| actual == request.replace_all(value))
+        })
+    }
+
+    fn describe(&self) -> String {
+        "vars".to_string()
+    }
+}
+
+/// `vars_regexp` matcher (`http.matchers.vars_regexp`, Caddy `MatchVarsRE`): a map of variable
+/// names or `{placeholder}` keys to a `{pattern[, name]}` entry. The request matches when any
+/// pair's resolved value matches the pattern; captures are published as `{http.regexp.*}`.
+pub struct VarsRegexpMatcher {
+    entries: Vec<(String, MatchRegexpSpec)>,
+}
+
+impl Matcher for VarsRegexpMatcher {
+    fn matches(&self, request: &Request) -> bool {
+        self.entries.iter().any(|(key, spec)| {
+            let actual = resolve_vars_key(request, key);
+            spec.regex.is_match(&actual)
+        })
+    }
+
+    fn matches_mut(&self, request: &mut Request) -> bool {
+        for (key, spec) in &self.entries {
+            let actual = resolve_vars_key(request, key);
+            if spec.regex.is_match(&actual) {
+                spec.record_captures(request, &actual);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn describe(&self) -> String {
+        "vars_regexp".to_string()
     }
 }
 
@@ -3633,5 +3908,175 @@ mod matcher_network_tls_tests {
         let mut outside = make_request("/");
         outside.remote_addr = Some("203.0.113.1:1".parse().unwrap());
         assert!(not.matches(&outside));
+    }
+
+    // ---- T-HTTP-167: upstream matcher ids dispatched through the JSON config path ----------
+
+    /// Build one matcher set from JSON and match it the way the router does (all matchers, via
+    /// `matches_mut` so capture publishing is exercised).
+    fn matches_set(set: &serde_json::Value, request: &mut Request) -> bool {
+        let matchers = build_matcher_set(set).expect("matcher set builds from JSON");
+        assert!(!matchers.is_empty());
+        matchers.iter().all(|matcher| matcher.matches_mut(request))
+    }
+
+    #[test]
+    fn header_regexp_matcher_dispatches_and_publishes_captures() {
+        let set = serde_json::json!({
+            "header_regexp": {
+                "User-Agent": {"pattern": "^Mozilla/5\\.0 \\((?P<os>[^)]+)\\)", "name": "ua"}
+            }
+        });
+        let mut request = make_request("/");
+        request.headers.insert(
+            http::header::USER_AGENT,
+            "Mozilla/5.0 (X11; Linux)".parse().unwrap(),
+        );
+        assert!(matches_set(&set, &mut request));
+        // Group 0 is the whole match, group 1 the first capture (as `path_regexp` publishes).
+        assert_eq!(
+            request.vars.get("http.regexp.ua.0").map(String::as_str),
+            Some("Mozilla/5.0 (X11; Linux)")
+        );
+        assert_eq!(
+            request.vars.get("http.regexp.ua.1").map(String::as_str),
+            Some("X11; Linux")
+        );
+        assert_eq!(
+            request.vars.get("http.regexp.ua.os").map(String::as_str),
+            Some("X11; Linux")
+        );
+        assert_eq!(
+            request.vars.get("http.regexp.os").map(String::as_str),
+            Some("X11; Linux")
+        );
+
+        let mut other = make_request("/");
+        other
+            .headers
+            .insert(http::header::USER_AGENT, "curl/8.0".parse().unwrap());
+        assert!(!matches_set(&set, &mut other));
+        assert!(other.vars.is_empty());
+    }
+
+    #[test]
+    fn header_regexp_matcher_requires_every_field() {
+        let set = serde_json::json!({
+            "header_regexp": {
+                "User-Agent": {"pattern": "^curl"},
+                "Accept": {"pattern": "text/html"}
+            }
+        });
+        let mut request = make_request("/");
+        request
+            .headers
+            .insert(http::header::USER_AGENT, "curl/8".parse().unwrap());
+        request
+            .headers
+            .insert(http::header::ACCEPT, "text/html".parse().unwrap());
+        assert!(matches_set(&set, &mut request));
+        request.headers.remove(http::header::ACCEPT);
+        assert!(!matches_set(&set, &mut request));
+    }
+
+    #[test]
+    fn header_regexp_matcher_reports_located_errors() {
+        let error = build_matcher_set(&serde_json::json!({
+            "header_regexp": {"User-Agent": {"name": "ua"}}
+        }))
+        .err()
+        .expect("missing pattern");
+        match error {
+            crate::types::Error::InvalidConfig { path, message } => {
+                assert_eq!(path, "match.header_regexp.User-Agent.pattern");
+                assert!(message.contains("pattern"), "{message}");
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vars_matcher_matches_variables_and_placeholders() {
+        let set = serde_json::json!({
+            "vars": {"my_var": ["hello", "hallo"], "{http.request.method}": ["GET"]}
+        });
+        let mut request = make_request("/");
+        request
+            .vars
+            .insert("my_var".to_string(), "hello".to_string());
+        assert!(matches_set(&set, &mut request));
+        // Any-pair semantics (Caddy returns on the first equal pair): the method placeholder
+        // still matches even though `my_var` no longer does.
+        request.vars.insert("my_var".to_string(), "bye".to_string());
+        assert!(matches_set(&set, &mut request));
+
+        let mut missing = make_request("/");
+        missing
+            .vars
+            .insert("my_var".to_string(), "hello".to_string());
+        // A placeholder-only set: GET matches, and a request with no method placeholder
+        // expansion still matches through `my_var`.
+        let set2 = serde_json::json!({"vars": {"my_var": ["hello"]}});
+        assert!(matches_set(&set2, &mut missing));
+        missing.vars.insert("my_var".to_string(), "bye".to_string());
+        assert!(!matches_set(&set2, &mut missing));
+    }
+
+    #[test]
+    fn vars_regexp_matcher_dispatches_and_publishes_captures() {
+        let set = serde_json::json!({
+            "vars_regexp": {"my_var": {"pattern": "^user-(?P<id>\\d+)$", "name": "u"}}
+        });
+        let mut request = make_request("/");
+        request
+            .vars
+            .insert("my_var".to_string(), "user-42".to_string());
+        assert!(matches_set(&set, &mut request));
+        assert_eq!(
+            request.vars.get("http.regexp.u.id").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            request.vars.get("http.regexp.u.1").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            request.vars.get("http.regexp.u.0").map(String::as_str),
+            Some("user-42")
+        );
+        request
+            .vars
+            .insert("my_var".to_string(), "nope".to_string());
+        assert!(!matches_set(&set, &mut request));
+    }
+
+    #[test]
+    fn not_matcher_dispatches_through_the_json_config_path() {
+        let set = serde_json::json!({
+            "not": [{"header": {"X-Quiet": ["1"]}}]
+        });
+        let mut request = make_request("/");
+        assert!(matches_set(&set, &mut request));
+        request.headers.insert("x-quiet", "1".parse().unwrap());
+        assert!(!matches_set(&set, &mut request));
+    }
+
+    /// T-HTTP-167 registers `http.matchers.url_pattern` under its upstream id but does not
+    /// execute it: the matcher-set builder reports the located error instead of a silent
+    /// never-matching matcher (DIV-0170; `path`/`path_regexp`/`expression` are the substitutes).
+    #[test]
+    fn url_pattern_matcher_is_registered_but_fails_loudly() {
+        let error = build_matcher_set(&serde_json::json!({
+            "url_pattern": {"path": "/users/{id}"}
+        }))
+        .err()
+        .expect("url_pattern has no matcher-set arm");
+        match error {
+            crate::types::Error::InvalidConfig { path, message } => {
+                assert_eq!(path, "match.url_pattern");
+                assert!(message.contains("url_pattern"), "{message}");
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
     }
 }
