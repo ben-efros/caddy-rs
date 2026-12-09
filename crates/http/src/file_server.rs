@@ -4732,6 +4732,108 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_symlink_escape_is_rejected() {
+        // A link whose target string climbs out of the root with .. must be refused just
+        // like an absolute escape: the target is resolved against the link's own directory
+        // and canonicalized before the containment comparison, so the lexical form cannot
+        // smuggle an escape past the gate.
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("real.txt"), b"public").unwrap();
+        let outside = base.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"TOP SECRET").unwrap();
+        std::os::unix::fs::symlink("../../outside/secret.txt", &sub.join("esc.txt")).unwrap();
+
+        let handler = handler(&root).await;
+        let response = respond(&handler, make_request(Method::GET, "/sub/esc.txt")).await;
+        assert_eq!(
+            response.status,
+            StatusCode::FORBIDDEN,
+            "relative symlink escape must be rejected"
+        );
+        assert!(
+            !String::from_utf8_lossy(&response.body).contains("TOP SECRET"),
+            "escaped body must not leak"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_symlink_directory_escape_is_rejected() {
+        // A relative directory link that points outside the root must refuse every file
+        // reached through it, exactly like its absolute counterpart.
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("real.txt"), b"public").unwrap();
+        let outside = base.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"TOP SECRET").unwrap();
+        std::os::unix::fs::symlink("../../outside", &root.join("linkdir")).unwrap();
+
+        let handler = handler(&root).await;
+        let response = respond(&handler, make_request(Method::GET, "/linkdir/secret.txt")).await;
+        assert_eq!(
+            response.status,
+            StatusCode::FORBIDDEN,
+            "relative directory symlink escape must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_symlink_climbing_back_inside_is_served() {
+        // The other direction of the same resolution: a relative link that lexically climbs
+        // out of a subdirectory but canonicalizes back inside the root must be served, not
+        // refused as an escape.
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(dir.path().join("target.txt"), b"climb back").unwrap();
+        std::os::unix::fs::symlink("../target.txt", &sub.join("up.txt")).unwrap();
+
+        let handler = handler(dir.path()).await;
+        let response = respond(&handler, make_request(Method::GET, "/sub/up.txt")).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "relative symlink that canonicalizes back inside the root must be served"
+        );
+        assert_eq!(response.body, Bytes::from_static(b"climb back"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_symlink_escape_is_rejected_when_the_root_path_is_a_symlink() {
+        // Relative escape under a symlinked root: the anchor canonicalization and the
+        // target resolution compose — a relative climb out of the real directory is still
+        // refused when the configured root reaches it through a symlink.
+        let base = tempfile::tempdir().unwrap();
+        let real = base.path().join("real");
+        let sub = real.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("real.txt"), b"public").unwrap();
+        let outside = base.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"TOP SECRET").unwrap();
+        std::os::unix::fs::symlink("../../outside/secret.txt", &sub.join("esc.txt")).unwrap();
+        let anchor = base.path().join("anchor");
+        std::os::unix::fs::symlink(&real, &anchor).unwrap();
+
+        let handler = handler(&anchor).await;
+        let response = respond(&handler, make_request(Method::GET, "/sub/esc.txt")).await;
+        assert_eq!(
+            response.status,
+            StatusCode::FORBIDDEN,
+            "relative symlink escape under a symlinked root must be rejected"
+        );
+    }
+
     #[tokio::test]
     async fn legitimate_file_still_served() {
         let dir = tempfile::tempdir().unwrap();
