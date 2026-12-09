@@ -4834,6 +4834,45 @@ mod tests {
         );
     }
 
+    /// TOCTOU mirror of `symlink_swapped_in_after_the_path_check_is_refused` with a RELATIVE
+    /// target: the file is regular when the path check runs and becomes a relative symlink
+    /// escaping the root at open time. The final-component family is gate-load-bearing — a
+    /// gate-off mutation flips this test and its absolute twin to a leak (the component walk
+    /// follows the final component by design) — so the swap must still be refused: 403, and
+    /// the secret must not leak.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_symlink_swapped_in_at_open_is_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let served = root.join("file.txt");
+        std::fs::write(&served, b"public").unwrap();
+        let outside = base.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"TOP SECRET").unwrap();
+        let target = served.clone();
+        install_open_hook(served.clone(), move || {
+            std::fs::remove_file(&target).unwrap();
+            std::os::unix::fs::symlink("../outside/secret.txt", &target).unwrap();
+        });
+
+        let handler = handler(&root).await;
+        let outcome = handler.handle(make_request(Method::GET, "/file.txt")).await;
+        let leaked = matches!(
+            &outcome,
+            Ok(Outcome::Respond(response)) if String::from_utf8_lossy(&response.body).contains("TOP SECRET")
+        );
+        assert!(
+            !leaked,
+            "a relative symlink swapped in after the check was followed"
+        );
+        let Ok(Outcome::Respond(response)) = outcome else {
+            panic!("expected a response");
+        };
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
+    }
+
     #[tokio::test]
     async fn legitimate_file_still_served() {
         let dir = tempfile::tempdir().unwrap();
