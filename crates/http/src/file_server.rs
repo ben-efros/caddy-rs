@@ -1213,7 +1213,17 @@ fn calculate_etag(metadata: &std::fs::Metadata) -> String {
 /// targets stay within `root` are allowed.
 async fn path_contains_symlink(path: &Path, root: &Path) -> Result<bool> {
     let mut current = path.to_path_buf();
-    let root = root.to_path_buf();
+    let root_configured = root.to_path_buf();
+    // The configured root may itself traverse symlink components (a symlinked webroot, or a
+    // symlinked ancestor of it); the operator pointing `root` there is the trusted anchor, as
+    // `configured_root_symlink_is_a_trusted_anchor` pins. Targets are canonicalized below, so
+    // containment is only comparable when `root` is canonical too: canonicalize it once here.
+    // An unresolvable root falls back to the configured form. The walk terminates on either
+    // form: the raw walk from `path` reaches `root_configured`, and a jump to a canonical
+    // target walks up to the canonical root.
+    let root = spawn_blocking_canonicalize(&root_configured)
+        .await
+        .unwrap_or_else(|_| root_configured.clone());
     let mut depth = 0;
     const MAX_DEPTH: usize = 64;
 
@@ -1224,7 +1234,7 @@ async fn path_contains_symlink(path: &Path, root: &Path) -> Result<bool> {
             return Ok(true);
         }
 
-        if current == root {
+        if current == root_configured || current == root {
             return Ok(false);
         }
 
@@ -1251,6 +1261,15 @@ async fn path_contains_symlink(path: &Path, root: &Path) -> Result<bool> {
                                     } else {
                                         return Ok(true); // escapes root
                                     }
+                                }
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                    // Dangling link: the target does not exist, so containment
+                                    // is moot. Caddy follows the link, fails to open the missing
+                                    // target and answers 404; the open below does the same
+                                    // through its NotFound arm. As for any other allowed link,
+                                    // what is actually read is decided by the open itself
+                                    // (RESOLVE_BENEATH on the openat2 path), not by this gate.
+                                    return Ok(false);
                                 }
                                 Err(_) => return Ok(true), // cannot resolve, treat as escape
                             }
@@ -4638,6 +4657,78 @@ mod tests {
             response.status,
             StatusCode::FORBIDDEN,
             "symlink chain escaping the root must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_inside_root_is_served_when_the_root_path_is_a_symlink() {
+        // A symlinked configured root is the trusted anchor. Containment is decided in
+        // canonical form, so a same-webroot symlink under the anchor is served like any
+        // other. Regression: the canonical target was compared against the un-canonicalized
+        // root, so every symlink under a symlinked webroot looked like an escape (403).
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("target.txt"), b"hello from target").unwrap();
+        let link = real.join("link.txt");
+        std::os::unix::fs::symlink("target.txt", &link).unwrap();
+        let anchor = dir.path().join("anchor");
+        std::os::unix::fs::symlink(&real, &anchor).unwrap();
+
+        let handler = handler(&anchor).await;
+        let response = respond(&handler, make_request(Method::GET, "/link.txt")).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "same-webroot symlink under a symlinked root must be served"
+        );
+        assert_eq!(response.body, Bytes::from_static(b"hello from target"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_escaping_root_is_rejected_when_the_root_path_is_a_symlink() {
+        // Canonicalizing the root must not turn the trusted anchor into a hole: a link whose
+        // target escapes the real directory is still refused under a symlinked root.
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("file.txt"), b"hello").unwrap();
+        let outside_root = tempfile::tempdir().unwrap();
+        let outside = outside_root.path().join("outside.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+        let escape = real.join("escape.txt");
+        std::os::unix::fs::symlink(&outside, &escape).unwrap();
+        let anchor = dir.path().join("anchor");
+        std::os::unix::fs::symlink(&real, &anchor).unwrap();
+
+        let handler = handler(&anchor).await;
+        let response = respond(&handler, make_request(Method::GET, "/escape.txt")).await;
+        assert_eq!(
+            response.status,
+            StatusCode::FORBIDDEN,
+            "escaping symlink under a symlinked root must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_symlink_inside_root_is_not_found() {
+        // Caddy follows the link, fails to open the missing target and answers 404. The
+        // containment gate must not pre-refuse a dangling link with 403; the open's NotFound
+        // arm produces the 404.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file.txt"), b"hello").unwrap();
+        let dangling = dir.path().join("dangling.txt");
+        std::os::unix::fs::symlink(&dir.path().join("nowhere.txt"), &dangling).unwrap();
+
+        let handler = handler(dir.path()).await;
+        let response = respond(&handler, make_request(Method::GET, "/dangling.txt")).await;
+        assert_eq!(
+            response.status,
+            StatusCode::NOT_FOUND,
+            "a dangling symlink must 404 like Caddy, not 403 at the containment gate"
         );
     }
 
