@@ -20,5 +20,5 @@
 #[must_use]
 pub fn effective_uid() -> u32 {
     // SAFETY: `geteuid` takes no arguments, cannot fail, and touches no memory.
-    unsafe { libc::geteuid() }
+    #[cfg(unix)] unsafe { libc::geteuid() }
 }
