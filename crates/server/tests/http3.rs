@@ -1891,3 +1891,147 @@ async fn http3_malformed_content_length_is_a_400() {
     assert_eq!(ok.status, 200);
     runtime.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// SEC-MIN-RATE: on write min-rate expiry the h3 QUIC stream is cancelled but the connection
+// survives, so a second request on the same connection completes (SEC-MIN-RATE test 13).
+// ---------------------------------------------------------------------------------------------
+
+/// Upstream used by `min_rate_h3_stream_reset`. For `/first` it sends response headers with a
+/// large `Content-Length` and then stalls forever (no body, connection kept open), so the
+/// server's write min-rate expires while streaming the response to the client. For any other
+/// path it answers with a small body.
+async fn spawn_stalling_upstream() -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let address = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut headers = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) => break, // EOF
+                        Ok(n) => {
+                            headers.extend_from_slice(&buf[..n]);
+                            if headers.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let request = String::from_utf8_lossy(&headers);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/first" {
+                    let response =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: keep-alive\r\n\r\n";
+                    let _ = stream.write_all(response).await;
+                    // Wait past the write_idle_timeout (1s) so the min-rate deadline passes while
+                    // the body stream is pending, then send one byte to wake the poll and trigger
+                    // min-rate expiry.
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let _ = stream.write_all(&[b'x']).await;
+                    // Stall forever: keep the connection open, send no more body.
+                    let _ = std::future::pending::<()>().await;
+                } else {
+                    let body = b"second";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        String::from_utf8_lossy(body)
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            });
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn min_rate_h3_stream_reset() {
+    let upstream = spawn_stalling_upstream().await;
+    let tcp = free_port();
+    let udp = free_port();
+    let routes = proxy_routes(upstream, serde_json::json!({}));
+    let (runtime, status) = start(config_with_options(
+        tcp,
+        Some(udp),
+        Some(&["h1", "h2", "h3"]),
+        routes,
+        serde_json::json!({"write_min_rate": 100, "write_idle_timeout": "1s"}),
+    ))
+    .await;
+    let address = udp_address(&status, udp);
+
+    let endpoint = quic_endpoint(client_config(vec![b"h3".to_vec()]));
+    let connection = connect(&endpoint, address).await.expect("QUIC connect");
+    let (driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(connection.clone()))
+        .await
+        .expect("HTTP/3 client");
+
+    // First request: the upstream stalls the response body, so write min-rate expires after the
+    // write_idle_timeout window and the server resets the QUIC stream instead of closing the
+    // connection.
+    let builder = http::Request::builder()
+        .method("GET")
+        .uri("https://example.com/first");
+    let mut stream = send_request
+        .send_request(builder.body(()).unwrap())
+        .await
+        .expect("send first request");
+    let response = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
+        .await
+        .expect("first response headers arrive")
+        .expect("first response");
+    assert_eq!(response.status(), 200, "first response headers must arrive");
+    // Reading the body must surface the stream reset (min-rate expiry), not data.
+    let body_result = tokio::time::timeout(Duration::from_secs(10), stream.recv_data())
+        .await
+        .expect("stream reset before timeout");
+    assert!(
+        body_result.is_err(),
+        "expected a stream-reset error by min-rate expiry, but the body stream yielded data"
+    );
+
+    // The connection survives: a second request on the same QUIC connection completes.
+    let builder2 = http::Request::builder()
+        .method("GET")
+        .uri("https://example.com/second");
+    let mut stream2 = send_request
+        .send_request(builder2.body(()).unwrap())
+        .await
+        .expect("send second request");
+    let response2 = tokio::time::timeout(Duration::from_secs(10), stream2.recv_response())
+        .await
+        .expect("second response headers arrive")
+        .expect("second response");
+    assert_eq!(
+        response2.status(),
+        200,
+        "second request must complete on the same connection"
+    );
+    let mut collected = BytesMut::new();
+    while let Some(chunk) = stream2.recv_data().await.expect("second body data") {
+        collected.extend_from_slice(chunk.chunk());
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&collected),
+        "second",
+        "the second request's body must be delivered on the surviving connection"
+    );
+
+    drop(driver);
+    runtime.shutdown().await;
+}
