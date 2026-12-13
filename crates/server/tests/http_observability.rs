@@ -137,7 +137,8 @@ async fn metrics_endpoint_reflects_live_requests() {
         assert_eq!(body, Bytes::from_static(b"hello"));
     }
 
-    let (status, _headers, metrics) = request_with_host(admin, "GET", "/metrics", "127.0.0.1").await;
+    let (status, _headers, metrics) =
+        request_with_host(admin, "GET", "/metrics", "127.0.0.1").await;
     assert_eq!(status, 200);
     let metrics = String::from_utf8_lossy(&metrics).into_owned();
 
@@ -198,7 +199,8 @@ async fn metrics_use_caddy_handler_label_request_size_and_time_to_first_byte() {
     assert_eq!(status, 200);
     assert_eq!(body, Bytes::from_static(b"hello"));
 
-    let (status, _headers, metrics) = request_with_host(admin, "GET", "/metrics", "127.0.0.1").await;
+    let (status, _headers, metrics) =
+        request_with_host(admin, "GET", "/metrics", "127.0.0.1").await;
     assert_eq!(status, 200);
     let metrics = String::from_utf8_lossy(&metrics).into_owned();
 
@@ -941,7 +943,8 @@ fn metrics_config(routes: serde_json::Value) -> Config {
 
 async fn rendered_metrics(runtime: &ServerRuntime) -> String {
     let admin = runtime.admin_address().expect("admin bound");
-    let (status, _headers, metrics) = request_with_host(admin, "GET", "/metrics", "127.0.0.1").await;
+    let (status, _headers, metrics) =
+        request_with_host(admin, "GET", "/metrics", "127.0.0.1").await;
     assert_eq!(status, 200);
     String::from_utf8_lossy(&metrics).into_owned()
 }
