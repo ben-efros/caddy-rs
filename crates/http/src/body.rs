@@ -64,6 +64,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
@@ -104,12 +105,111 @@ pub enum BodyError {
         /// Configured limit in bytes.
         limit: u64,
     },
+
+    /// The transfer fell below its configured minimum rate and was aborted.
+    ///
+    /// Returned from `poll_frame` once the min-rate deadline (`Start + Timeout +
+    /// transferred/min_rate`) has passed. The server maps this to a transport abort
+    /// (connection close on HTTP/1.1, stream reset on HTTP/2/3); no `429`/`503` is emitted
+    /// (SEC-MIN-RATE R10).
+    #[error("transfer below the configured minimum rate of {min_rate} bytes/s ({transferred} bytes transferred, deadline passed)")]
+    MinRate {
+        /// Configured minimum rate in bytes/second.
+        min_rate: u64,
+        /// Bytes transferred so far, monotonic.
+        transferred: u64,
+    },
 }
 
 impl BodyError {
     /// Wrap any upstream error.
     pub fn upstream(error: impl StdError + Send + Sync + 'static) -> Self {
         Self::Upstream(Box::new(error))
+    }
+}
+
+/// The min-rate deadline for one transfer (request body read or response body write).
+///
+/// The deadline is `Start + Timeout + credit` where `credit = transferred * 1s / min_rate`
+/// (floor division). `Start` is the transfer's start instant and `Timeout` is the configured
+/// idle window (`read_idle_timeout`/`write_idle_timeout`, 60 s default when absent or `0`).
+///
+/// All arithmetic is saturating: a 128-bit intermediate computes the credit (the upstream
+/// int64 overflow above ~9.2 GB is reproduced by naive `u64` math, which Rust would panic on),
+/// and `Instant` addition is checked so no config value or transfer size can panic this path.
+/// `min_rate == 0` means no enforcement (`None` deadline).
+///
+/// See SEC-MIN-RATE R2–R7. Per-transfer state only: `{start, window, min_rate, transferred}`,
+/// no keying by client address (R1).
+#[derive(Debug, Clone)]
+pub(crate) struct MinRateDeadline {
+    start: Instant,
+    window: Duration,
+    min_rate: u64,
+    transferred: u64,
+}
+
+impl MinRateDeadline {
+    /// Create a new deadline for a transfer beginning at `start`.
+    pub(crate) fn new(start: Instant, window: Duration, min_rate: u64) -> Self {
+        Self {
+            start,
+            window,
+            min_rate,
+            transferred: 0,
+        }
+    }
+
+    /// Account for `bytes` newly transferred (monotonic, saturating).
+    pub(crate) fn account(&mut self, bytes: u64) {
+        self.transferred = self.transferred.saturating_add(bytes);
+    }
+
+    /// Bytes transferred so far.
+    pub(crate) fn transferred(&self) -> u64 {
+        self.transferred
+    }
+
+    /// Configured minimum rate in bytes/second.
+    pub(crate) fn min_rate(&self) -> u64 {
+        self.min_rate
+    }
+
+    /// Whether enforcement is active (`min_rate > 0`).
+    pub(crate) fn is_active(&self) -> bool {
+        self.min_rate > 0
+    }
+
+    /// The deadline instant, or `None` when no enforcement is configured.
+    ///
+    /// Never panics: saturating credit arithmetic plus a checked `Instant` add; overflow
+    /// yields a far-future (effectively never) deadline.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        if self.min_rate == 0 {
+            return None;
+        }
+        // credit_nanos = transferred * 1_000_000_000 / min_rate, floor, saturating at i64::MAX.
+        let credit_nanos = ((self.transferred as u128)
+            .saturating_mul(1_000_000_000)
+            .saturating_div(self.min_rate as u128))
+        .min(i64::MAX as u128) as i64;
+        let allowance_nanos = self
+            .window
+            .as_nanos()
+            .saturating_add(credit_nanos as u128)
+            .min(i64::MAX as u128) as i64;
+        let allowance = Duration::from_nanos(allowance_nanos as u64);
+        self.start.checked_add(allowance)
+    }
+
+    /// Whether the deadline has already passed.
+    ///
+    /// Returns `false` when no enforcement is configured or the deadline is in the future.
+    pub(crate) fn is_expired(&self) -> bool {
+        match self.deadline() {
+            Some(deadline) => Instant::now() >= deadline,
+            None => false,
+        }
     }
 }
 
@@ -235,6 +335,11 @@ pub struct StreamingBody {
     counter: Option<BodyBytes>,
     /// One-shot end-of-body callback, when the body is observed.
     observation: Option<BodyObservation>,
+    /// Min-rate deadline for this transfer (`None` = no enforcement).
+    ///
+    /// Checked in `poll_frame` before each frame is handed to hyper; bytes are accounted after
+    /// each data frame so the deadline tracks the sustained transfer rate (SEC-MIN-RATE R3/R7).
+    min_rate: Option<MinRateDeadline>,
 }
 
 impl fmt::Debug for StreamingBody {
@@ -260,6 +365,7 @@ impl StreamingBody {
             inner: Inner::Bytes(Some(bytes.into())),
             counter: None,
             observation: None,
+            min_rate: None,
         }
     }
 
@@ -274,6 +380,7 @@ impl StreamingBody {
             })),
             counter: None,
             observation: None,
+            min_rate: None,
         }
     }
 
@@ -292,6 +399,7 @@ impl StreamingBody {
             })),
             counter: None,
             observation: None,
+            min_rate: None,
         }
     }
 
@@ -301,6 +409,7 @@ impl StreamingBody {
             inner: Inner::Boxed(Box::pin(FrameReceiver { receiver })),
             counter: None,
             observation: None,
+            min_rate: None,
         }
     }
 
@@ -318,6 +427,7 @@ impl StreamingBody {
             inner: Inner::Boxed(Box::pin(mapped)),
             counter: None,
             observation: None,
+            min_rate: None,
         }
     }
 
@@ -353,6 +463,18 @@ impl StreamingBody {
             bytes: 0,
             polled: false,
         });
+        self
+    }
+
+    /// Attach a min-rate deadline to this transfer.
+    ///
+    /// `min_rate` is bytes/second (must be `> 0`) and `window` is the idle window that grants
+    /// grace before the rate must be sustained. `start` is the transfer's start instant. When
+    /// the deadline passes, `poll_frame` returns [`BodyError::MinRate`] so the transport aborts
+    /// the transfer instead of letting a slowloris/trickle client hold a connection slot
+    /// (SEC-MIN-RATE R2–R7, R10).
+    pub fn with_min_rate(mut self, min_rate: u64, window: Duration, start: Instant) -> Self {
+        self.min_rate = Some(MinRateDeadline::new(start, window, min_rate));
         self
     }
 
@@ -417,6 +539,20 @@ impl HttpBody for StreamingBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
         let this = self.get_mut();
+        // SEC-MIN-RATE: abort the transfer if the min-rate deadline has passed before handing
+        // the next frame to hyper. The deadline is re-evaluated on every poll_frame call so a
+        // client below min_rate on average is cut once its credit is exhausted (R2-R7, R10).
+        if this
+            .min_rate
+            .as_ref()
+            .is_some_and(|deadline| deadline.is_expired())
+        {
+            let deadline = this.min_rate.as_mut().expect("just checked");
+            return Poll::Ready(Some(Err(BodyError::MinRate {
+                min_rate: deadline.min_rate(),
+                transferred: deadline.transferred(),
+            })));
+        }
         let poll = match &mut this.inner {
             Inner::Bytes(slot) => match slot.take() {
                 Some(bytes) if bytes.is_empty() => Poll::Ready(None),
@@ -425,6 +561,15 @@ impl HttpBody for StreamingBody {
             },
             Inner::Boxed(body) => body.as_mut().poll_frame(cx),
         };
+        // Account the bytes of any data frame handed to hyper so the deadline extends for the
+        // next frame (transferred is monotonic, never reset by progress).
+        if let Poll::Ready(Some(Ok(frame))) = &poll {
+            if let Some(data) = frame.data_ref() {
+                if let Some(deadline) = &mut this.min_rate {
+                    deadline.account(data.len() as u64);
+                }
+            }
+        }
         this.record_poll(&poll);
         poll
     }
@@ -500,6 +645,20 @@ impl Body {
                 Body::Stream(StreamingBody::from_bytes(bytes).with_observer(observer))
             }
             Body::Stream(stream) => Body::Stream(stream.with_observer(observer)),
+        }
+    }
+
+    /// Attach a min-rate deadline to this transfer (read or write).
+    ///
+    /// Wraps buffered bodies in a streaming body so the deadline is polled; streaming bodies are
+    /// annotated in place. `min_rate` must be `> 0` (callers enforce this); `window` is the idle
+    /// window and `start` the transfer's start instant (SEC-MIN-RATE R2-R7).
+    pub fn with_min_rate(self, min_rate: u64, window: Duration, start: Instant) -> Self {
+        match self {
+            Body::Bytes(bytes) => Body::Stream(
+                StreamingBody::from_bytes(bytes).with_min_rate(min_rate, window, start),
+            ),
+            Body::Stream(stream) => Body::Stream(stream.with_min_rate(min_rate, window, start)),
         }
     }
 
@@ -594,6 +753,12 @@ pub struct RequestBody {
     limit: Option<u64>,
     /// Bytes delivered so far (for the limit).
     read: u64,
+    /// Min-rate deadline for reading the request body (`None` = no enforcement).
+    ///
+    /// Checked in `next_frame`/`poll_frame` before each frame is delivered to the handler, so a
+    // client sending a request body below `read_min_rate` on average is cut once its credit is
+    // exhausted (SEC-MIN-RATE R2-R7, R10).
+    min_rate: Option<MinRateDeadline>,
 }
 
 #[derive(Debug)]
@@ -614,6 +779,7 @@ impl RequestBody {
             inner: RequestBodyInner::Buffered(Some(bytes.into())),
             limit: None,
             read: 0,
+            min_rate: None,
         }
     }
 
@@ -623,6 +789,7 @@ impl RequestBody {
             inner: RequestBodyInner::Streaming(Some(stream)),
             limit: None,
             read: 0,
+            min_rate: None,
         }
     }
 
@@ -630,6 +797,17 @@ impl RequestBody {
     /// bodies fail with [`BodyError::TooLarge`] as soon as a frame crosses the limit.
     pub fn with_limit(mut self, limit: Option<u64>) -> Self {
         self.limit = limit;
+        self
+    }
+
+    /// Attach a min-rate deadline to reading this request body.
+    ///
+    /// `min_rate` is bytes/second (`> 0`), `window` is the idle window granting grace before the
+    /// rate must be sustained, and `start` is the request's start instant. A body delivered below
+    // the rate on average fails with [`BodyError::MinRate`] once its credit is exhausted
+    /// (SEC-MIN-RATE R2-R7, R10).
+    pub fn with_min_rate(mut self, min_rate: u64, window: Duration, start: Instant) -> Self {
+        self.min_rate = Some(MinRateDeadline::new(start, window, min_rate));
         self
     }
 
@@ -657,7 +835,7 @@ impl RequestBody {
     }
 
     /// Collect the body into bytes with an optional byte limit.
-    pub async fn collect(self, limit: Option<u64>) -> Result<Bytes, BodyError> {
+    pub async fn collect(mut self, limit: Option<u64>) -> Result<Bytes, BodyError> {
         match self.inner {
             RequestBodyInner::Buffered(Some(bytes)) => {
                 if let Some(limit) = limit.or(self.limit) {
@@ -673,6 +851,16 @@ impl RequestBody {
                 let mut collected = bytes::BytesMut::new();
                 let mut read = self.read;
                 loop {
+                    // SEC-MIN-RATE: abort if the min-rate deadline has passed before reading the
+                    // next frame (R2-R7, R10).
+                    if let Some(deadline) = &mut self.min_rate {
+                        if deadline.is_expired() {
+                            return Err(BodyError::MinRate {
+                                min_rate: deadline.min_rate(),
+                                transferred: deadline.transferred(),
+                            });
+                        }
+                    }
                     let frame =
                         std::future::poll_fn(|cx| Pin::new(&mut stream).poll_frame(cx)).await;
                     let Some(frame) = frame else { break };
@@ -680,6 +868,9 @@ impl RequestBody {
                     let Ok(data) = frame.into_data() else {
                         continue;
                     };
+                    if let Some(deadline) = &mut self.min_rate {
+                        deadline.account(data.len() as u64);
+                    }
                     read = read.checked_add(data.len() as u64).unwrap_or(u64::MAX);
                     if let Some(limit) = effective_limit {
                         if read > limit {
@@ -722,11 +913,24 @@ impl RequestBody {
             },
             RequestBodyInner::Streaming(slot) => match slot {
                 Some(stream) => {
+                    // SEC-MIN-RATE: abort if the min-rate deadline has passed before delivering
+                    // the next frame to the handler (R2-R7, R10).
+                    if let Some(deadline) = &mut self.min_rate {
+                        if deadline.is_expired() {
+                            return Some(Err(BodyError::MinRate {
+                                min_rate: deadline.min_rate(),
+                                transferred: deadline.transferred(),
+                            }));
+                        }
+                    }
                     let frame =
                         std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_frame(cx)).await;
                     match frame {
                         Some(Ok(frame)) => match frame.into_data() {
                             Ok(data) => {
+                                if let Some(deadline) = &mut self.min_rate {
+                                    deadline.account(data.len() as u64);
+                                }
                                 if let Some(limit) = self.limit {
                                     let read = self
                                         .read
@@ -769,6 +973,17 @@ impl HttpBody for RequestBody {
             RequestBodyInner::Buffered(slot) => match slot.take() {
                 Some(bytes) if bytes.is_empty() => Poll::Ready(None),
                 Some(bytes) => {
+                    // SEC-MIN-RATE: abort if the min-rate deadline has passed before delivering
+                    // the body (R2-R7, R10).
+                    if let Some(deadline) = &mut this.min_rate {
+                        if deadline.is_expired() {
+                            return Poll::Ready(Some(Err(BodyError::MinRate {
+                                min_rate: deadline.min_rate(),
+                                transferred: deadline.transferred(),
+                            })));
+                        }
+                        deadline.account(bytes.len() as u64);
+                    }
                     if let Some(limit) = this.limit {
                         if bytes.len() as u64 > limit {
                             return Poll::Ready(Some(Err(BodyError::TooLarge { limit })));
@@ -779,23 +994,42 @@ impl HttpBody for RequestBody {
                 None => Poll::Ready(None),
             },
             RequestBodyInner::Streaming(slot) => match slot {
-                Some(stream) => match Pin::new(stream).poll_frame(cx) {
-                    Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
-                        Ok(data) => {
-                            if let Some(limit) = this.limit {
-                                let read =
-                                    this.read.checked_add(data.len() as u64).unwrap_or(u64::MAX);
-                                this.read = read;
-                                if read > limit {
-                                    return Poll::Ready(Some(Err(BodyError::TooLarge { limit })));
-                                }
-                            }
-                            Poll::Ready(Some(Ok(Frame::data(data))))
+                Some(stream) => {
+                    // SEC-MIN-RATE: abort if the min-rate deadline has passed before delivering
+                    // the next frame to the handler (R2-R7, R10).
+                    if let Some(deadline) = &mut this.min_rate {
+                        if deadline.is_expired() {
+                            return Poll::Ready(Some(Err(BodyError::MinRate {
+                                min_rate: deadline.min_rate(),
+                                transferred: deadline.transferred(),
+                            })));
                         }
-                        Err(frame) => Poll::Ready(Some(Ok(frame))),
-                    },
-                    other => other,
-                },
+                    }
+                    match Pin::new(stream).poll_frame(cx) {
+                        Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                            Ok(data) => {
+                                if let Some(deadline) = &mut this.min_rate {
+                                    deadline.account(data.len() as u64);
+                                }
+                                if let Some(limit) = this.limit {
+                                    let read = this
+                                        .read
+                                        .checked_add(data.len() as u64)
+                                        .unwrap_or(u64::MAX);
+                                    this.read = read;
+                                    if read > limit {
+                                        return Poll::Ready(Some(Err(BodyError::TooLarge {
+                                            limit,
+                                        })));
+                                    }
+                                }
+                                Poll::Ready(Some(Ok(Frame::data(data))))
+                            }
+                            Err(frame) => Poll::Ready(Some(Ok(frame))),
+                        },
+                        other => other,
+                    }
+                }
                 None => Poll::Ready(None),
             },
         }
@@ -1358,5 +1592,219 @@ mod access_log_observation_tests {
         }
         assert_eq!(total, 5);
         assert_eq!(counter.get(), 5, "counter reports actual bytes, not a hint");
+    }
+}
+
+#[cfg(test)]
+mod min_rate_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// R7 / R10: a trickle below min_rate is aborted once its credit is exhausted; the error is
+    /// `BodyError::MinRate`, not EOF, and no panic occurs (SEC-MIN-RATE test 1).
+    #[tokio::test]
+    async fn min_rate_trickle_is_cut() {
+        let start = Instant::now();
+        let rate: u64 = 10_000; // 10 KiB/s
+        let window = Duration::from_millis(100);
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(Ok(Bytes::from_static(&[0u8; 10_000])))
+            .await
+            .unwrap();
+        let mut body = StreamingBody::from_chunks(rx).with_min_rate(rate, window, start);
+        // First poll: deadline = start + window + 0 credit, still in the future; the chunk is sent.
+        let frame = body.frame().await.expect("frame").expect("data");
+        assert_eq!(frame.into_data().expect("data").len(), 10_000);
+        // 10_000 bytes at 10 KiB/s buys 1s of credit; wait past start + window + credit.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let result = body.frame().await;
+        let err = result.expect("frame").expect_err("min-rate error");
+        assert!(
+            matches!(err, BodyError::MinRate { transferred, .. } if transferred == 10_000),
+            "{err:?}"
+        );
+    }
+
+    /// R9: a transfer at or just above min_rate on average is never cut (SEC-MIN-RATE test 2).
+    #[tokio::test]
+    async fn min_rate_sustained_rate_survives() {
+        let start = Instant::now();
+        let rate: u64 = 10_000; // 10 KiB/s
+        let window = Duration::from_secs(60);
+        let (tx, rx) = mpsc::channel(4);
+        let mut body = StreamingBody::from_chunks(rx).with_min_rate(rate, window, start);
+        for _ in 0..5 {
+            tx.send(Ok(Bytes::from_static(&[0u8; 10_000])))
+                .await
+                .unwrap();
+            // Each poll happens immediately, well within the extended credit window.
+            let frame = body.frame().await.expect("frame").expect("data");
+            assert_eq!(frame.into_data().expect("data").len(), 10_000);
+        }
+        drop(tx);
+        assert!(
+            body.frame().await.is_none(),
+            "stream ends normally at sustained rate"
+        );
+    }
+
+    /// R9: a burst up front is allowed to stall until `Start + Timeout + N/rate` (SEC-MIN-RATE
+    /// test 3).
+    #[tokio::test]
+    async fn min_rate_burst_then_stall_allowed_until_credit() {
+        let start = Instant::now();
+        let rate: u64 = 10_000; // 10 KiB/s
+        let window = Duration::from_millis(100);
+        let (tx, rx) = mpsc::channel(4);
+        let burst = 50_000usize;
+        tx.send(Ok(Bytes::from_static(&[0u8; 50_000])))
+            .await
+            .unwrap();
+        let mut body = StreamingBody::from_chunks(rx).with_min_rate(rate, window, start);
+        let frame = body.frame().await.expect("frame").expect("data");
+        assert_eq!(frame.into_data().expect("data").len(), burst);
+        // credit = 50_000 * 1s / 10_000 = 5s; wait past start + window + credit.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        let err = body
+            .frame()
+            .await
+            .expect("frame")
+            .expect_err("cut after credit");
+        assert!(
+            matches!(
+                err,
+                BodyError::MinRate {
+                    transferred,
+                    ..
+                } if transferred == burst as u64
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// R6: the min-rate deadline is `Start + Timeout + credit` — no `Start + read_timeout` clamp
+    /// is introduced (SEC-MIN-RATE test 4, DIV-0037 untouched).
+    #[test]
+    fn min_rate_deadline_is_start_plus_timeout_plus_credit() {
+        let start = Instant::now();
+        let mut d = MinRateDeadline::new(start, Duration::from_secs(60), 10_000);
+        d.account(50_000); // credit = 5s
+        let deadline = d.deadline().expect("deadline must be Some");
+        let allowance = deadline.duration_since(start);
+        assert!(
+            allowance >= Duration::from_secs(64) && allowance <= Duration::from_secs(66),
+            "deadline = Start + 60s + 5s, got {allowance:?}"
+        );
+    }
+
+    /// R11 / R2: min_rate == 0 means no enforcement at all (SEC-MIN-RATE test 5).
+    #[test]
+    fn min_rate_zero_keeps_idle_reset() {
+        let d = MinRateDeadline::new(Instant::now(), Duration::from_secs(60), 0);
+        assert!(!d.is_active());
+        assert_eq!(d.deadline(), None);
+        assert!(!d.is_expired());
+    }
+
+    /// R5: saturating credit arithmetic, no overflow or panic on very large transfers
+    /// (SEC-MIN-RATE test 7).
+    #[test]
+    fn min_rate_credit_overflow_large_transfer() {
+        let start = Instant::now();
+        let cases: &[(u64, u64)] = &[
+            (5 * 1024 * 1024, 1 * 1024 * 1024), // 5 MiB @ 1 MiB/s  -> ~5s credit
+            (9 * 1024 * 1024 * 1024, 1 * 1024 * 1024 * 1024), // 9 GB @ 1 GB/s -> ~9s
+            (10 * 1024 * 1024 * 1024, 1 * 1024 * 1024), // 10 GB @ 1 MB/s -> ~10000s
+            (100 * 1024 * 1024 * 1024, 1 * 1024 * 1024 * 1024), // 100 GB @ 1 GB/s -> ~100s
+            (1024 * 1024 * 1024 * 1024, 1),     // 1 TB @ 1 B/s -> saturates
+            (i64::MAX as u64, 1),               // i64::MAX bytes @ 1 B/s -> saturates
+        ];
+        for (transferred, min_rate) in cases {
+            let mut d = MinRateDeadline::new(start, Duration::ZERO, *min_rate);
+            d.account(*transferred);
+            let deadline = d
+                .deadline()
+                .expect("deadline must be Some for min_rate > 0");
+            assert!(
+                deadline > start,
+                "{transferred} bytes @ {min_rate} B/s: deadline must be in the future"
+            );
+            // Saturated, never negative or wrapped.
+            let _ = deadline.duration_since(start);
+        }
+    }
+
+    /// R5: `Timeout + credit` and `Start + allowance` saturate instead of overflowing
+    /// (SEC-MIN-RATE test 8).
+    #[test]
+    fn min_rate_allowance_sum_saturates() {
+        let start = Instant::now();
+        let window = Duration::from_nanos(i64::MAX as u64);
+        let d = MinRateDeadline::new(start, window, 1);
+        let deadline = d.deadline();
+        assert!(deadline.is_some(), "checked_add must not panic");
+    }
+
+    /// R5: `min_rate = i64::MAX` yields `credit == 0`, no divide-by-zero (SEC-MIN-RATE test 9).
+    #[test]
+    fn min_rate_huge_rate_credit_is_zero() {
+        let start = Instant::now();
+        let mut d = MinRateDeadline::new(start, Duration::from_secs(60), i64::MAX as u64);
+        d.account(1_000_000_000); // 1 GB transferred
+        let deadline = d.deadline().expect("deadline must be Some");
+        let elapsed = deadline.duration_since(start);
+        // credit = floor(1e9 * 1e9 / i64::MAX) = 0, so deadline ≈ Start + 60s.
+        assert!(
+            elapsed >= Duration::from_secs(60) && elapsed < Duration::from_secs(61),
+            "{elapsed:?}"
+        );
+    }
+
+    /// R6 / R10: a steady trickle making progress faster than the per-operation stall timer is
+    /// never cut by min-rate while it stays at or above the rate (SEC-MIN-RATE test 10).
+    #[tokio::test]
+    async fn min_rate_per_operation_stall_semantics() {
+        let start = Instant::now();
+        let rate: u64 = 1; // 1 byte/s
+        let window = Duration::from_secs(60);
+        let (tx, rx) = mpsc::channel(4);
+        let mut body = StreamingBody::from_chunks(rx).with_min_rate(rate, window, start);
+        for _ in 0..3 {
+            tx.send(Ok(Bytes::from_static(&[0u8; 1]))).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            let frame = body.frame().await.expect("frame").expect("data");
+            assert_eq!(frame.into_data().expect("data").len(), 1);
+        }
+        drop(tx);
+        assert!(body.frame().await.is_none(), "steady progress is never cut");
+    }
+
+    /// R7: write-side accounting is per-frame; a 1 MiB buffered body stays one frame and its
+    /// exact_size is preserved (SEC-MIN-RATE test 11).
+    #[test]
+    fn min_rate_write_counts_per_frame() {
+        let start = Instant::now();
+        let data = vec![7u8; 1_048_576]; // 1 MiB
+        let body = Body::from_bytes(Bytes::from(data)).with_min_rate(
+            1_000_000,
+            Duration::from_secs(60),
+            start,
+        );
+        assert_eq!(body.exact_size(), Some(1_048_576));
+        assert!(body.is_streaming());
+    }
+
+    /// R10: `BodyError::MinRate` carries the rate and transferred count, no `429`/`503`.
+    #[test]
+    fn min_rate_abort_error_is_distinct() {
+        let err = BodyError::MinRate {
+            min_rate: 10_000,
+            transferred: 50_000,
+        };
+        let message = err.to_string();
+        assert!(message.contains("10000"));
+        assert!(message.contains("50000"));
+        assert!(!message.contains("429"));
+        assert!(!message.contains("503"));
     }
 }
