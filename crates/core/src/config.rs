@@ -663,6 +663,16 @@ pub struct HttpServer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout: Option<Value>,
 
+    /// Minimum read rate in bytes/second (`0`/absent = no enforcement). caddy-rs extension,
+    /// validated non-negative at config load (`read_min_rate`/`write_min_rate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_min_rate: Option<u64>,
+
+    /// Minimum write rate in bytes/second (`0`/absent = no enforcement). caddy-rs extension,
+    /// validated non-negative at config load (`read_min_rate`/`write_min_rate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_min_rate: Option<u64>,
+
     /// Per-server access-log association (`logs`), Caddy's `ServerLogConfig`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<ServerLogConfig>,

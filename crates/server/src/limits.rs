@@ -56,6 +56,15 @@ pub const EXPECTED_UNDERSCORE_HEADERS_FIELD: &str = "expected_underscore_headers
 /// caddy-rs extension: allowed dot-bearing header names (`None` = delete ALL `.` headers).
 pub const EXPECTED_DOT_HEADERS_FIELD: &str = "expected_dot_headers";
 
+/// Caddy server field for the write idle timeout (preserved in the unknown-field map).
+pub const WRITE_IDLE_TIMEOUT_FIELD: &str = "write_idle_timeout";
+
+/// caddy-rs extension: minimum read rate in bytes/second (`0`/absent = no enforcement).
+pub const READ_MIN_RATE_FIELD: &str = "read_min_rate";
+
+/// caddy-rs extension: minimum write rate in bytes/second (`0`/absent = no enforcement).
+pub const WRITE_MIN_RATE_FIELD: &str = "write_min_rate";
+
 /// Fields that look like HTTP/2 tuning knobs but do not exist in Caddy v2.11.7's server JSON.
 ///
 /// Caddy hands `new(http2.Server)` to `http2.ConfigureServer`, so h2 streams/frames/windows use Go
@@ -123,6 +132,24 @@ pub struct ServerLimits {
     /// caddy-rs extension: maximum concurrent connections. `None` means unlimited.
     pub max_connections: Option<usize>,
 
+    /// caddy-rs extension: minimum read rate in bytes/second. `None` means no enforcement.
+    ///
+    /// A request body delivered slower than this rate on average is aborted. The window is
+    /// `read_idle_timeout` (60 s default when absent or `0`; inert when `< 0`).
+    pub read_min_rate: Option<u64>,
+
+    /// caddy-rs extension: minimum write rate in bytes/second. `None` means no enforcement.
+    ///
+    /// A response body written slower than this rate on average is aborted. The window is
+    /// `write_idle_timeout` (60 s default when absent or `0`; inert when `< 0`).
+    pub write_min_rate: Option<u64>,
+
+    /// Caddy's `write_idle_timeout` (preserved in the unknown-field map).
+    ///
+    /// Used as the `write_min_rate` window. `None` means not configured (60 s default for the
+    /// min-rate window) or explicitly negative (inert).
+    pub write_idle_timeout: Option<Duration>,
+
     /// Resolved server identity for the HTTP `Server` header and FastCGI `SERVER_SOFTWARE`
     /// (caddy-rs extension, T-CONF-060; ADR-0010 §3 matrix, `DIV-0132`).
     pub server_identity: caddy_rs_core::ResolvedIdentity,
@@ -150,6 +177,9 @@ impl Default for ServerLimits {
             max_header_bytes: None,
             max_request_body_size: None,
             max_connections: None,
+            read_min_rate: None,
+            write_min_rate: None,
+            write_idle_timeout: None,
             server_identity: caddy_rs_core::ResolvedIdentity::default(),
             expected_underscore_headers: None,
             expected_dot_headers: None,
@@ -263,6 +293,22 @@ impl ServerLimits {
             .unwrap_or(DEFAULT_BUFFERED_BODY_LIMIT)
     }
 
+    /// Resolved min-rate read window: the configured `read_idle_timeout` when it is `Some`
+    /// (already resolved: positive verbatim, absent/`0` as 60 s default), or `None` when the
+    /// configured value was explicitly negative (inert — min-rate is not enforced).
+    #[must_use]
+    pub fn read_min_rate_window(&self) -> Option<Duration> {
+        self.read_idle_timeout
+    }
+
+    /// Resolved min-rate write window: the configured `write_idle_timeout` when it is `Some`,
+    /// or `None` when the configured value was explicitly negative (inert). Absent means the
+    /// caller should apply Caddy's 60 s default before enforcing.
+    #[must_use]
+    pub fn write_min_rate_window(&self) -> Option<Duration> {
+        self.write_idle_timeout
+    }
+
     /// Parse the limits and timeouts of one Caddy HTTP server object.
     ///
     /// Errors are located at the offending JSON path, for example
@@ -321,6 +367,23 @@ impl ServerLimits {
                 }
             }
         };
+        let write_idle_timeout = match server.extra.get(WRITE_IDLE_TIMEOUT_FIELD) {
+            None => Some(DEFAULT_READ_IDLE_TIMEOUT),
+            Some(value) if value.is_null() => Some(DEFAULT_READ_IDLE_TIMEOUT),
+            Some(value) => {
+                let nanos = parse_caddy_duration(value).map_err(|message| {
+                    CoreError::invalid(
+                        format!("{base}.{WRITE_IDLE_TIMEOUT_FIELD}"),
+                        format!("invalid duration: {message}"),
+                    )
+                })?;
+                match nanos {
+                    nanos if nanos < 0 => None,
+                    0 => Some(DEFAULT_READ_IDLE_TIMEOUT),
+                    nanos => Some(Duration::from_nanos(nanos as u64)),
+                }
+            }
+        };
 
         let max_header_bytes = extra_size(
             &server.extra,
@@ -345,6 +408,17 @@ impl ServerLimits {
         )?
         .map(|count| usize::try_from(count).unwrap_or(usize::MAX));
 
+        // caddy-rs extension: minimum read/write rates (bytes/second). Typed config fields,
+        // validated non-negative in crates/core/src/validate.rs; `None`/`0` means no enforcement.
+        let read_min_rate = server
+            .read_min_rate
+            .filter(|rate| *rate > 0)
+            .map(|rate| u64::try_from(rate).unwrap_or(u64::MAX));
+        let write_min_rate = server
+            .write_min_rate
+            .filter(|rate| *rate > 0)
+            .map(|rate| u64::try_from(rate).unwrap_or(u64::MAX));
+
         // ADR-0010 §3 (`DIV-0132`): an explicit `server_identity` wins; absent resolves through
         // the `stock_compat` / reverse-proxy matrix.
         let configured =
@@ -358,9 +432,12 @@ impl ServerLimits {
             idle_timeout,
             read_header_timeout,
             read_idle_timeout,
+            write_idle_timeout,
             max_header_bytes,
             max_request_body_size,
             max_connections,
+            read_min_rate,
+            write_min_rate,
             server_identity,
             expected_underscore_headers,
             expected_dot_headers,
@@ -1275,5 +1352,80 @@ mod read_idle_timeout_tests {
         );
         let error = limits(serde_json::json!({"read_idle_timeout": "soon"})).unwrap_err();
         assert!(error.to_string().contains("read_idle_timeout"), "{error}");
+    }
+
+    /// SEC-MIN-RATE: `read_min_rate`/`write_min_rate` are typed `u64`; `0`/absent means no
+    /// enforcement, and a positive value is preserved verbatim (R11). Non-integer/negative values
+    /// are rejected at serde decode time with a field-named error.
+    #[test]
+    fn min_rate_fields_are_typed_u64() {
+        let l = limits(serde_json::json!({})).unwrap();
+        assert_eq!(l.read_min_rate, None);
+        assert_eq!(l.write_min_rate, None);
+
+        let l = limits(serde_json::json!({
+            "read_min_rate": 10_000,
+            "write_min_rate": 10_000,
+        }))
+        .unwrap();
+        assert_eq!(l.read_min_rate, Some(10_000));
+        assert_eq!(l.write_min_rate, Some(10_000));
+
+        // `0` disables enforcement.
+        let l = limits(serde_json::json!({"read_min_rate": 0})).unwrap();
+        assert_eq!(l.read_min_rate, None);
+    }
+
+    /// R2: the min-rate write window is `write_idle_timeout` verbatim when `> 0`, `60s` when
+    /// absent or explicitly `0`, and `None` (inert) when `< 0` (SEC-MIN-RATE test 14).
+    #[test]
+    fn write_idle_timeout_follows_caddys_semantics() {
+        assert_eq!(
+            limits(serde_json::json!({})).unwrap().write_idle_timeout,
+            Some(Duration::from_secs(60)),
+            "absent write_idle_timeout ⇒ 60s default"
+        );
+        assert_eq!(
+            limits(serde_json::json!({"write_idle_timeout": "300s"}))
+                .unwrap()
+                .write_idle_timeout,
+            Some(Duration::from_secs(300)),
+            "positive value verbatim"
+        );
+        assert_eq!(
+            limits(serde_json::json!({"write_idle_timeout": 0}))
+                .unwrap()
+                .write_idle_timeout,
+            Some(Duration::from_secs(60)),
+            "explicit 0 ⇒ 60s default"
+        );
+        assert_eq!(
+            limits(serde_json::json!({"write_idle_timeout": "-1s"}))
+                .unwrap()
+                .write_idle_timeout,
+            None,
+            "negative ⇒ inert"
+        );
+    }
+
+    /// R2: `read_idle_timeout`/`write_idle_timeout` supply the min-rate window verbatim when
+    /// positive; `read_min_rate_window`/`write_min_rate_window` expose it (SEC-MIN-RATE test 14).
+    #[test]
+    fn min_rate_windows_resolve_from_idle_timeout() {
+        let l = limits(serde_json::json!({
+            "read_idle_timeout": "300s",
+            "write_idle_timeout": "120s",
+        }))
+        .unwrap();
+        assert_eq!(l.read_min_rate_window(), Some(Duration::from_secs(300)));
+        assert_eq!(l.write_min_rate_window(), Some(Duration::from_secs(120)));
+
+        // A negative matching idle timeout makes min-rate inert even when the rate is set.
+        let l = limits(serde_json::json!({
+            "read_min_rate": 10_000,
+            "read_idle_timeout": "-1s",
+        }))
+        .unwrap();
+        assert_eq!(l.read_min_rate_window(), None);
     }
 }

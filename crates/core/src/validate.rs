@@ -820,6 +820,10 @@ fn validate_server_limits(server: &HttpServer, path: &str) -> Result<()> {
             &format!("{path}.server_identity"),
         )?;
     }
+    // `read_min_rate`/`write_min_rate` are typed `u64` in the core model, so serde rejects
+    // non-integer, negative and out-of-range values with a field-named decode error before
+    // validation runs. `0` means "no enforcement" and min_rate <= 0 is silent per D3. Nothing
+    // further to validate here.
     Ok(())
 }
 

@@ -36,6 +36,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -278,8 +279,14 @@ pub(crate) async fn serve_internal_h3(
             if let Some(access_log) = &access_log {
                 stream = stream.with_counter(access_log.request_bytes());
             }
-            internal =
-                internal.with_streaming_body(RequestBody::streaming(stream).with_limit(limit));
+            let mut body = RequestBody::streaming(stream).with_limit(limit);
+            // SEC-MIN-RATE: enforce read_min_rate over the read_idle_timeout window (R2-R7, R10).
+            if let (Some(rate), Some(window)) =
+                (limits.read_min_rate, limits.read_min_rate_window())
+            {
+                body = body.with_min_rate(rate, window, Instant::now());
+            }
+            internal = internal.with_streaming_body(body);
         }
     }
     if let Some(local) = local_addr {
@@ -321,9 +328,19 @@ pub(crate) async fn serve_internal_h3(
         return served_response_with_identity(limits, status_response(status, text));
     }
     match outcome {
-        Ok(ResponseOutcome::Response(response)) => ServedResponse::Response(
-            to_hyper_streaming_with_identity(response, is_head, &limits.server_identity),
-        ),
+        Ok(ResponseOutcome::Response(response)) => {
+            // SEC-MIN-RATE: enforce write_min_rate over the write_idle_timeout window (R2-R7, R10).
+            let write_min_rate = limits
+                .write_min_rate
+                .zip(limits.write_min_rate_window())
+                .map(|(rate, window)| (rate, window, Instant::now()));
+            ServedResponse::Response(to_hyper_streaming_with_identity(
+                response,
+                is_head,
+                &limits.server_identity,
+                write_min_rate,
+            ))
+        }
         Ok(ResponseOutcome::Upgrade(_)) => served_response_with_identity(
             limits,
             status_response(
@@ -615,7 +632,12 @@ pub(crate) async fn serve_request_with_automatic_upgradable(
         if let Some(access_log) = &access_log {
             stream = stream.with_counter(access_log.request_bytes());
         }
-        let body = RequestBody::streaming(stream).with_limit(limit);
+        let mut body = RequestBody::streaming(stream).with_limit(limit);
+        // SEC-MIN-RATE: enforce read_min_rate over the read_idle_timeout window (60 s default when
+        // absent or `0`; inert when the configured window is negative). R2-R7, R10.
+        if let (Some(rate), Some(window)) = (limits.read_min_rate, limits.read_min_rate_window()) {
+            body = body.with_min_rate(rate, window, Instant::now());
+        }
         internal = internal.with_streaming_body(body);
     }
     if let Some(alpn) = tls_alpn {
@@ -629,9 +651,19 @@ pub(crate) async fn serve_request_with_automatic_upgradable(
 
     let is_head = internal.method == http::Method::HEAD;
     match router.handle_upgradable(internal).await {
-        Ok(ResponseOutcome::Response(response)) => ServedResponse::Response(
-            to_hyper_streaming_with_identity(response, is_head, &limits.server_identity),
-        ),
+        Ok(ResponseOutcome::Response(response)) => {
+            // SEC-MIN-RATE: enforce write_min_rate over the write_idle_timeout window (R2-R7, R10).
+            let write_min_rate = limits
+                .write_min_rate
+                .zip(limits.write_min_rate_window())
+                .map(|(rate, window)| (rate, window, Instant::now()));
+            ServedResponse::Response(to_hyper_streaming_with_identity(
+                response,
+                is_head,
+                &limits.server_identity,
+                write_min_rate,
+            ))
+        }
         Ok(ResponseOutcome::Upgrade(upgraded)) => {
             let Some(on_upgrade) = on_upgrade else {
                 eprintln!(
@@ -823,8 +855,9 @@ fn to_hyper_streaming_with_identity(
     response: StreamingResponse,
     head: bool,
     identity: &caddy_rs_core::ResolvedIdentity,
+    write_min_rate: Option<(u64, std::time::Duration, Instant)>,
 ) -> hyper::Response<Body> {
-    let mut response = to_hyper_streaming_for(response, head);
+    let mut response = to_hyper_streaming_for(response, head, write_min_rate);
     apply_server_identity(&mut response, identity);
     response
 }
@@ -832,18 +865,35 @@ fn to_hyper_streaming_with_identity(
 /// Convert an internal (possibly streaming) response to a hyper response, applying the framing
 /// policy documented at the top of this module.
 pub fn to_hyper_streaming(response: StreamingResponse) -> hyper::Response<Body> {
-    to_hyper_streaming_for(response, false)
+    to_hyper_streaming_for(response, false, None)
 }
 
-/// [`to_hyper_streaming`] aware of the request method. A `HEAD` response carries no body by
-/// definition, so its declared `Content-Length` (the length a GET would send, as Go's
-/// `ServeContent` reports it) is kept even though the body is empty.
-pub fn to_hyper_streaming_for(response: StreamingResponse, head: bool) -> hyper::Response<Body> {
+/// Convert an internal (possibly streaming) response to a hyper response, applying the framing
+/// policy documented at the top of this module. A `HEAD` response carries no body by definition,
+/// so its declared `Content-Length` (the length a GET would send, as Go's `ServeContent` reports
+/// it) is kept even though the body is empty.
+///
+/// `write_min_rate`, when `Some((rate, window, start))`, attaches a min-rate deadline to the
+/// response body so a slow client receiving the response is aborted once its credit is exhausted
+/// (SEC-MIN-RATE R2-R7, R10). Wrapping preserves `exact_size`, so Content-Length handling is
+/// unchanged.
+pub fn to_hyper_streaming_for(
+    response: StreamingResponse,
+    head: bool,
+    write_min_rate: Option<(u64, std::time::Duration, Instant)>,
+) -> hyper::Response<Body> {
     let StreamingResponse {
         status,
         mut headers,
-        body,
+        mut body,
     } = response;
+
+    // SEC-MIN-RATE: attach the write min-rate deadline before framing, so every frame handed to
+    // hyper is checked against the deadline (R7). Wrapping preserves `exact_size` so Content-Length
+    // handling is unchanged.
+    if let Some((rate, window, start)) = write_min_rate {
+        body = body.with_min_rate(rate, window, start);
+    }
 
     let exact_size = body.exact_size();
     let declared = headers
@@ -1020,7 +1070,7 @@ mod tests {
         };
         let head = send(http::Method::HEAD, None).await;
         let etag = head.headers.get(http::header::ETAG).unwrap().clone();
-        let converted = to_hyper_streaming_for(head, true);
+        let converted = to_hyper_streaming_for(head, true, None);
         assert_eq!(
             converted.headers().get(http::header::CONTENT_LENGTH),
             Some(&HeaderValue::from_static("700000")),
@@ -1028,7 +1078,7 @@ mod tests {
         );
         let not_modified = send(http::Method::GET, Some(etag)).await;
         assert_eq!(not_modified.status, StatusCode::NOT_MODIFIED);
-        let converted = to_hyper_streaming_for(not_modified, false);
+        let converted = to_hyper_streaming_for(not_modified, false, None);
         assert!(!converted
             .headers()
             .contains_key(http::header::CONTENT_LENGTH));
@@ -1041,7 +1091,7 @@ mod tests {
         mismatched
             .headers
             .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("5"));
-        let converted = to_hyper_streaming_for(mismatched, false);
+        let converted = to_hyper_streaming_for(mismatched, false, None);
         assert!(!converted
             .headers()
             .contains_key(http::header::CONTENT_LENGTH));
