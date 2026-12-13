@@ -86,6 +86,31 @@ async fn request_with_body(
     (status, headers, body)
 }
 
+async fn request_with_host(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    host: &str,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+    let request = hyper::Request::builder()
+        .method(method)
+        .uri(format!("http://{address}{path}"))
+        .header(http::header::HOST, host)
+        .body(Full::new(Bytes::new()))
+        .expect("valid request");
+    let response = client.request(request).await.expect("request completes");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body")
+        .to_bytes();
+    (status, headers, body)
+}
+
 fn read_log_lines(path: &std::path::Path) -> Vec<serde_json::Value> {
     let contents = std::fs::read(path).expect("access log exists");
     String::from_utf8_lossy(&contents)
@@ -112,7 +137,7 @@ async fn metrics_endpoint_reflects_live_requests() {
         assert_eq!(body, Bytes::from_static(b"hello"));
     }
 
-    let (status, _headers, metrics) = request(admin, "GET", "/metrics", &[]).await;
+    let (status, _headers, metrics) = request_with_host(admin, "GET", "/metrics", "127.0.0.1").await;
     assert_eq!(status, 200);
     let metrics = String::from_utf8_lossy(&metrics).into_owned();
 
@@ -173,7 +198,7 @@ async fn metrics_use_caddy_handler_label_request_size_and_time_to_first_byte() {
     assert_eq!(status, 200);
     assert_eq!(body, Bytes::from_static(b"hello"));
 
-    let (status, _headers, metrics) = request(admin, "GET", "/metrics", &[]).await;
+    let (status, _headers, metrics) = request_with_host(admin, "GET", "/metrics", "127.0.0.1").await;
     assert_eq!(status, 200);
     let metrics = String::from_utf8_lossy(&metrics).into_owned();
 
@@ -916,7 +941,7 @@ fn metrics_config(routes: serde_json::Value) -> Config {
 
 async fn rendered_metrics(runtime: &ServerRuntime) -> String {
     let admin = runtime.admin_address().expect("admin bound");
-    let (status, _headers, metrics) = request(admin, "GET", "/metrics", &[]).await;
+    let (status, _headers, metrics) = request_with_host(admin, "GET", "/metrics", "127.0.0.1").await;
     assert_eq!(status, 200);
     String::from_utf8_lossy(&metrics).into_owned()
 }
