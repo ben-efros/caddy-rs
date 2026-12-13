@@ -1522,7 +1522,15 @@ async fn serve_h3_connection(
                                 break;
                             }
                         }
-                        let _ = stream.finish().await;
+                        if failed {
+                            // Abort the response stream (for example on write min-rate expiry) by
+                            // resetting the QUIC stream instead of finishing it. The QUIC connection
+                            // itself stays alive, so later requests on the same connection can still
+                            // be served (SEC-MIN-RATE R10: stream reset, not connection close).
+                            let _ = stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                        } else {
+                            let _ = stream.finish().await;
+                        }
                         let write_error = failed
                             .then(|| format!("response body write failed after {sent} bytes"));
                         observe_request(
