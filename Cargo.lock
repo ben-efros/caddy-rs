@@ -647,6 +647,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
+ "caddy-rs-core",
  "caddy-rs-http",
  "http",
  "http-body-util",

@@ -1558,4 +1558,78 @@ mod tests {
         );
         assert!(balancer.choose() >= 2);
     }
+
+    /// The `policy` names `from_selection_policy` parses must match the json keys of the
+    /// registered `http.reverse_proxy.selection_policies.*` modules exactly, in both directions:
+    /// Caddy registers all 12 selection policies as distinct modules and caddy-rs mirrors that
+    /// registration in the module registry. The hardcoded list is the runtime `match` arms; a
+    /// match arm added without a registry entry (or vice versa) fails here.
+    #[test]
+    fn selection_policy_names_match_registered_modules() {
+        let samples = [
+            ("round_robin", serde_json::json!({"policy": "round_robin"})),
+            ("first", serde_json::json!({"policy": "first"})),
+            ("least_conn", serde_json::json!({"policy": "least_conn"})),
+            ("random", serde_json::json!({"policy": "random"})),
+            (
+                "random_choose",
+                serde_json::json!({"policy": "random_choose"}),
+            ),
+            ("cookie", serde_json::json!({"policy": "cookie"})),
+            (
+                "weighted_round_robin",
+                serde_json::json!({"policy": "weighted_round_robin", "weights": [1]}),
+            ),
+            ("ip_hash", serde_json::json!({"policy": "ip_hash"})),
+            (
+                "client_ip_hash",
+                serde_json::json!({"policy": "client_ip_hash"}),
+            ),
+            ("uri_hash", serde_json::json!({"policy": "uri_hash"})),
+            (
+                "header",
+                serde_json::json!({"policy": "header", "field": "Host"}),
+            ),
+            (
+                "query",
+                serde_json::json!({"policy": "query", "key": "user"}),
+            ),
+        ];
+        let registry = caddy_rs_core::ModuleRegistry::builtin();
+
+        // Registered -> runtime: every registered policy is parsed by the runtime.
+        let mut registered: Vec<&str> = registry
+            .modules()
+            .filter(|module| module.kind == caddy_rs_core::ModuleKind::ReverseProxySelectionPolicy)
+            .map(|module| module.json_key)
+            .collect();
+        registered.sort_unstable();
+        let mut parsed: Vec<&str> = samples.iter().map(|(name, _)| *name).collect();
+        parsed.sort_unstable();
+        assert_eq!(
+            parsed, registered,
+            "parsed policy names and registered module ids disagree"
+        );
+
+        // Runtime -> registered: every parsed name resolves to a module and the runtime accepts
+        // it (guards the fail-loud `other` arm).
+        for (name, value) in samples {
+            let module = registry
+                .resolve_reverse_proxy_selection_policy(name)
+                .unwrap_or_else(|| {
+                    panic!("balancer parses `{name}` but no selection policy module is registered")
+                });
+            assert_eq!(
+                module.id,
+                format!("http.reverse_proxy.selection_policies.{name}")
+            );
+            assert_eq!(
+                module.kind,
+                caddy_rs_core::ModuleKind::ReverseProxySelectionPolicy
+            );
+            from_selection_policy(Some(&value), "handler").unwrap_or_else(|error| {
+                panic!("registered policy `{name}` rejected by runtime: {error}")
+            });
+        }
+    }
 }

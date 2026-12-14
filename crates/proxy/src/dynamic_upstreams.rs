@@ -1170,4 +1170,64 @@ mod tests {
             "{error}"
         );
     }
+
+    /// The `source` names `DynamicUpstreams::from_json` parses must match the json keys of the
+    /// registered `http.reverse_proxy.upstreams.*` modules exactly, in both directions. Caddy
+    /// registers all three dynamic sources as distinct modules; static `upstreams` entries are
+    /// inline objects with no module of their own, so no fourth name ever exists. Note that `a`
+    /// is fully parsed at runtime (`AUpstreams::from_json`), not merely registered: the queue
+    /// task's "config only" note about `.a` assumed otherwise, and the runtime proves it parses.
+    #[test]
+    fn source_names_match_registered_upstream_modules() {
+        let resolver: Arc<dyn DnsResolver> = FakeResolver::new();
+        let samples = [
+            ("srv", serde_json::json!({"source": "srv", "name": "foo"})),
+            (
+                "a",
+                serde_json::json!({"source": "a", "name": "example.com"}),
+            ),
+            (
+                "multi",
+                serde_json::json!({
+                    "source": "multi",
+                    "sources": [{"source": "srv", "name": "foo"}]
+                }),
+            ),
+        ];
+        let registry = caddy_rs_core::ModuleRegistry::builtin();
+
+        // Registered -> runtime: every registered source is parsed by the runtime.
+        let mut registered: Vec<&str> = registry
+            .modules()
+            .filter(|module| module.kind == caddy_rs_core::ModuleKind::ReverseProxyUpstream)
+            .map(|module| module.json_key)
+            .collect();
+        registered.sort_unstable();
+        let mut parsed: Vec<&str> = samples.iter().map(|(name, _)| *name).collect();
+        parsed.sort_unstable();
+        assert_eq!(
+            parsed, registered,
+            "parsed source names and registered module ids disagree"
+        );
+
+        // Runtime -> registered: every parsed name resolves to a module and the runtime accepts
+        // it (guards the fail-loud catch-all arm).
+        for (name, value) in samples {
+            let module = registry
+                .resolve_reverse_proxy_upstream(name)
+                .unwrap_or_else(|| {
+                    panic!("dynamic_upstreams parses `{name}` but no upstream module is registered")
+                });
+            assert_eq!(module.id, format!("http.reverse_proxy.upstreams.{name}"));
+            assert_eq!(module.kind, caddy_rs_core::ModuleKind::ReverseProxyUpstream);
+            DynamicUpstreams::from_json_with_resolver(
+                &value,
+                "dynamic_upstreams",
+                Arc::clone(&resolver),
+            )
+            .unwrap_or_else(|error| {
+                panic!("registered source `{name}` rejected by runtime: {error}")
+            });
+        }
+    }
 }
