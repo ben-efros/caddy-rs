@@ -206,3 +206,111 @@ fn experimental_metrics_config_is_accepted_and_unsupported_options_are_loud() {
         "{error}"
     );
 }
+
+/// Loud rejection for the nine module-parity log encoder filters T-OPS-037 inventoried as
+/// genuine gaps (`caddy.logging.encoders.filter.{cookie,delete,hash,ip_mask,multi_regexp,regexp,
+/// rename,replace,set_cookie}`). They produce a located `Error::Unsupported` naming the module
+/// and the tracking task instead of a generic unknown-module error or a silent approximation.
+/// `query` is excluded: the admin access-log mapping has a native equivalent.
+#[test]
+fn rejects_loud_log_encoder_filters() {
+    let unsupported: &[&str] = &[
+        "cookie",
+        "delete",
+        "hash",
+        "ip_mask",
+        "multi_regexp",
+        "regexp",
+        "rename",
+        "replace",
+        "set_cookie",
+    ];
+
+    for filter in unsupported {
+        let config = Config::from_value(json!({
+            "admin": {"disabled": true},
+            "logging": {"logs": {"default": {
+                "writer": {"output": "stderr"},
+                "encoder": {
+                    "format": "filter",
+                    "wrap": {"format": "json"},
+                    "fields": {"request>uri": {"filter": filter}}
+                }
+            }}}
+        }))
+        .expect("config decodes");
+        let error = validate(&config);
+        let message = error.to_string();
+        assert!(
+            message.contains(filter),
+            "error must name filter module `{filter}`: {message}"
+        );
+        assert!(
+            message.contains("T-OPS-037"),
+            "error must name the tracking task for filter `{filter}`: {message}"
+        );
+        assert_eq!(
+            error.code(),
+            "config.unsupported",
+            "code must be config.unsupported for filter `{filter}`"
+        );
+        assert!(
+            message.contains("logging.logs.default.encoder.fields.request>uri.filter"),
+            "error must carry the located field path for filter `{filter}`: {message}"
+        );
+    }
+}
+
+/// Loud rejection for `caddy.logging.writers.panic_test`: registered upstream (caddytest
+/// integration) but not a caddy-rs module, so config load rejects it by name with a located
+/// error instead of a generic unknown-writer error (T-OPS-037).
+#[test]
+fn rejects_loud_log_writer_panic_test() {
+    let config = Config::from_value(json!({
+        "admin": {"disabled": true},
+        "logging": {"logs": {"default": {
+            "writer": {"output": "panic_test"},
+            "encoder": {"format": "json"}
+        }}}
+    }))
+    .expect("config decodes");
+    let error = validate(&config);
+    let message = error.to_string();
+    assert!(
+        message.contains("panic_test"),
+        "error must name the writer module: {message}"
+    );
+    assert!(
+        message.contains("T-OPS-037"),
+        "error must name the tracking task: {message}"
+    );
+    assert_eq!(error.code(), "config.unsupported");
+    assert!(
+        message.contains("logging.logs.default.writer.output"),
+        "error must carry the located writer path: {message}"
+    );
+}
+
+/// Positive control: a natively-mapped filter (`query`), a non-gap filter name and a registered
+/// writer still validate, so the rejection is specific to the nine gap filters and `panic_test`
+/// rather than a blanket rejection of the logging section.
+#[test]
+fn registered_log_writers_and_non_gap_filters_still_validate() {
+    let config = Config::from_value(json!({
+        "admin": {"disabled": true},
+        "logging": {"logs": {"default": {
+            "writer": {"output": "stderr"},
+            "encoder": {
+                "format": "filter",
+                "wrap": {"format": "json"},
+                "fields": {
+                    "request>uri": {"filter": "query", "actions": [{"type": "redact"}]},
+                    "request>headers>X-Debug": {"filter": "not-a-filter"}
+                }
+            }
+        }}}
+    }))
+    .expect("config decodes");
+    caddy_rs_core::validate_config(&config, &ModuleRegistry::builtin())
+        .expect("query and non-gap filter names must still validate");
+}

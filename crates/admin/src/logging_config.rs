@@ -1474,11 +1474,11 @@ fn apply_field_filter(
             });
             Ok(())
         }
-        other => Err(LoggingConfigError::new(
+        other => Err(LoggingConfigError::unsupported(
             format!("{filter_path}.filter"),
             format!(
                 "unknown log field filter `{other}` (supported: delete, replace, rename, hash, \
-                 ip_mask)"
+                 ip_mask, query, cookie, set_cookie, regexp, multi_regexp)"
             ),
         )),
     }
@@ -2577,6 +2577,10 @@ mod tests {
         }))
         .expect_err("unknown filter");
         assert!(unknown.message().contains("unknown log field filter"));
+        // An unknown filter name is a recognised unsupported-filter outcome: it must carry the
+        // logging tracking id (DIV-0065) and list every filter the mapping accepts.
+        assert_eq!(unknown.tracking_id(), Some(LOGGING_TRACKING_ID));
+        assert!(unknown.message().contains("multi_regexp"));
 
         let fundamental = LoggingConfig::from_json(&json!({
             "logs": {"default": {"encoder": {
