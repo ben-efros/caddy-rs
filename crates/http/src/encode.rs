@@ -186,6 +186,11 @@ struct EncodeConfig {
 }
 
 /// Caddy's `http.handlers.encode` middleware.
+///
+/// Caddy registers the response encoders as their own modules (`http.encoders.gzip`,
+/// `http.encoders.zstd`) and selects them through the `encodings` keys; caddy-rs mirrors that
+/// registration in the module registry (`ModuleKind::HttpEncoder`) and parses the options inline
+/// here. `encoder_names_match_registered_http_encoder_modules` keeps the two in agreement.
 pub struct EncodeHandler {
     config: Arc<EncodeConfig>,
 }
@@ -1492,5 +1497,20 @@ mod tests {
         let accepted =
             accepted_encodings(Some("gzip;aé, br"), &["gzip".to_string(), "br".to_string()]);
         assert_eq!(accepted, vec!["gzip".to_string(), "br".to_string()]);
+    }
+
+    /// The encoder names this module parses must be exactly the json keys of the registered
+    /// `http.encoders.*` modules: Caddy registers gzip and zstd as distinct encoder modules, and
+    /// caddy-rs mirrors that registration in the module registry.
+    #[test]
+    fn encoder_names_match_registered_http_encoder_modules() {
+        let registry = caddy_rs_core::ModuleRegistry::builtin();
+        for name in ["gzip", "zstd"] {
+            let module = registry.resolve_http_encoder(name).unwrap_or_else(|| {
+                panic!("encode parses `{name}` but no http.encoders module is registered")
+            });
+            assert_eq!(module.id, format!("http.encoders.{name}"));
+            assert_eq!(module.kind, caddy_rs_core::ModuleKind::HttpEncoder);
+        }
     }
 }
