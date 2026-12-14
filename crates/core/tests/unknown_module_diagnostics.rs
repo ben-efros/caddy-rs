@@ -314,3 +314,94 @@ fn registered_log_writers_and_non_gap_filters_still_validate() {
     caddy_rs_core::validate_config(&config, &ModuleRegistry::builtin())
         .expect("query and non-gap filter names must still validate");
 }
+
+/// Shared assertion for the admin API loud rejection: a handler key naming an `admin.api.*`
+/// module id produces a located `Error::Unsupported` naming the module, carrying the located
+/// handler path and the T-OPS-037 inventory task (T-REJECT-ADMIN-API).
+fn assert_admin_api_module_rejected(module: &str) {
+    let error = validate(&server_config(module));
+    let message = error.to_string();
+    assert!(
+        message.contains(module),
+        "error must name the admin API module `{module}`: {message}"
+    );
+    assert!(
+        message.contains("routes[0].handle[0].handler"),
+        "error must carry the located handler path for `{module}`: {message}"
+    );
+    assert!(
+        message.contains("T-OPS-037"),
+        "error must name the tracking task for `{module}`: {message}"
+    );
+    assert_eq!(
+        error.code(),
+        "config.unsupported",
+        "code must be config.unsupported for `{module}`"
+    );
+}
+
+/// The six admin API route modules Caddy discovers via `GetModules("admin.api")` and mounts
+/// unconditionally (external/caddy/admin.go). No JSON config ever names them; a handler key
+/// carrying one is rejected loudly with the located error and tracking task instead of a generic
+/// unknown-module error (T-OPS-037, T-REJECT-ADMIN-API). One test per module.
+#[test]
+fn rejects_loud_admin_api_load() {
+    assert_admin_api_module_rejected("admin.api.load");
+}
+
+#[test]
+fn rejects_loud_admin_api_metrics() {
+    assert_admin_api_module_rejected("admin.api.metrics");
+}
+
+#[test]
+fn rejects_loud_admin_api_mock() {
+    assert_admin_api_module_rejected("admin.api.mock");
+}
+
+#[test]
+fn rejects_loud_admin_api_mock_provision() {
+    assert_admin_api_module_rejected("admin.api.mock_provision");
+}
+
+#[test]
+fn rejects_loud_admin_api_pki() {
+    assert_admin_api_module_rejected("admin.api.pki");
+}
+
+#[test]
+fn rejects_loud_admin_api_reverse_proxy() {
+    assert_admin_api_module_rejected("admin.api.reverse_proxy");
+}
+
+/// Positive control: the rejection is specific to the six full `admin.api.*` ids. Implemented
+/// handlers (`file_server`, `reverse_proxy`) still validate, and a short key that only collides
+/// with an admin API module's name (`metrics`) is still an ordinary unknown-module error rather
+/// than an unsupported one.
+#[test]
+fn implemented_handlers_still_validate_and_short_keys_are_not_over_rejected() {
+    let config = Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {"http": {"servers": {"srv0": {
+            "listen": ["127.0.0.1:0"],
+            "routes": [
+                {"handle": [{"handler": "file_server"}]},
+                {"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "127.0.0.1:8080"}]}]}
+            ]
+        }}}}
+    }))
+    .expect("config decodes");
+    caddy_rs_core::validate_config(&config, &ModuleRegistry::builtin())
+        .expect("file_server and reverse_proxy must still validate");
+
+    let error = validate(&server_config("metrics"));
+    assert_eq!(
+        error.code(),
+        "module.unknown",
+        "the short key `metrics` must stay an unknown-module error: {error}"
+    );
+    assert!(
+        !error.to_string().contains("admin API module"),
+        "short key must not trip the admin API rejection: {error}"
+    );
+}

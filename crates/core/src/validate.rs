@@ -1219,6 +1219,30 @@ impl Validator<'_> {
             .ok_or_else(|| {
                 Error::invalid(path, "handler object is missing string field `handler`")
             })?;
+        // Loud rejection for the six admin API route modules (`admin.api.*`): Caddy discovers
+        // them at runtime via `GetModules("admin.api")` and mounts their routes unconditionally
+        // (`external/caddy/admin.go`), so no JSON config ever names them — a handler key
+        // carrying one is a misconfiguration that vanilla Caddy rejects only with a generic
+        // not-found error. caddy-rs serves all six routes natively (crates/admin), so the name
+        // is rejected here with a located error naming the module and the module-inventory task
+        // that recorded the gap (T-OPS-037). The list holds full ids, not short keys: the short
+        // keys are ambiguous (`reverse_proxy` is a real implemented handler) and the full id is
+        // exactly the module id the oracle names.
+        let unsupported_admin_api: &[&str] = &[
+            "admin.api.load",
+            "admin.api.metrics",
+            "admin.api.mock",
+            "admin.api.mock_provision",
+            "admin.api.pki",
+            "admin.api.reverse_proxy",
+        ];
+        if unsupported_admin_api.iter().any(|&m| m == name) {
+            return Err(Error::unsupported(
+                format!("{path}.handler"),
+                format!("admin API module `{name}`"),
+                "T-OPS-037",
+            ));
+        }
         let module = self.registry.resolve_handler(name).ok_or_else(|| {
             self.registry.unknown_module(
                 ModuleKind::HttpHandler,
