@@ -918,6 +918,18 @@ fn validate_base_log(base: &BaseLog, registry: &ModuleRegistry, path: &str) -> R
             "log writer",
             "output",
         )?;
+        // Loud rejection for module-parity log writers not yet implemented in caddy-rs:
+        // `panic_test` is registered upstream (caddytest integration) but has no caddy-rs
+        // module, so it produces a located Error::Unsupported naming the module and the
+        // tracking task instead of a generic unknown-module error (T-OPS-037).
+        let unsupported_writers: &[&str] = &["panic_test"];
+        if unsupported_writers.iter().any(|&w| w == name) {
+            return Err(Error::unsupported(
+                writer_path,
+                format!("log writer module `{name}`"),
+                "T-OPS-037",
+            ));
+        }
         if registry.resolve_log_writer(name).is_none() {
             return Err(registry.unknown_module(
                 ModuleKind::LogWriter,
@@ -940,6 +952,40 @@ fn validate_base_log(base: &BaseLog, registry: &ModuleRegistry, path: &str) -> R
                 name.to_string(),
                 encoder_path,
             ));
+        }
+        // Loud rejection for module-parity log encoder filters not yet implemented in
+        // caddy-rs. The `filter` encoder maps field filters in its `fields` object; Caddy
+        // resolves each field's `filter` name against caddy.logging.encoders.filter.*. Nine
+        // of those filter modules are genuine gaps (T-OPS-037 inventoried them), so config
+        // load rejects them loudly instead of silently approximating. `query` is excluded:
+        // the admin access-log mapping has a native equivalent. Non-object field specs and
+        // non-string `filter` values are shape errors the admin mapping reports.
+        if name == "filter" {
+            let unsupported_filters: &[&str] = &[
+                "cookie",
+                "delete",
+                "hash",
+                "ip_mask",
+                "multi_regexp",
+                "regexp",
+                "rename",
+                "replace",
+                "set_cookie",
+            ];
+            if let Some(Value::Object(fields)) = encoder.extra.get("fields") {
+                for (field_path, spec) in fields {
+                    let Some(filter) = spec.get("filter").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if unsupported_filters.iter().any(|&f| f == filter) {
+                        return Err(Error::unsupported(
+                            format!("{path}.encoder.fields.{field_path}.filter"),
+                            format!("log encoder filter module `{filter}`"),
+                            "T-OPS-037",
+                        ));
+                    }
+                }
+            }
         }
     }
     if let Some(core) = &base.core {
