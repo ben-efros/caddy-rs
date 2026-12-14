@@ -1254,6 +1254,29 @@ impl Validator<'_> {
                     }
                 }
             }
+            "encode" => {
+                // Caddy resolves every `encodings` key as an `http.encoders.*` module when
+                // provisioning the handler, so an unknown encoder name must fail loudly with a
+                // located error. `encodings` itself is optional (as in Caddy); when present it
+                // must be an object, and each key must resolve to a registered HTTP encoder.
+                if let Some(encodings) = object.get("encodings") {
+                    let encodings = encodings.as_object().ok_or_else(|| {
+                        Error::invalid(
+                            format!("{path}.encodings"),
+                            "encode field `encodings` must be a JSON object",
+                        )
+                    })?;
+                    for name in encodings.keys() {
+                        if self.registry.resolve_http_encoder(name).is_none() {
+                            return Err(self.registry.unknown_module(
+                                ModuleKind::HttpEncoder,
+                                name.clone(),
+                                format!("{path}.encodings.{name}"),
+                            ));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1946,6 +1969,48 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("does_not_exist"), "{message}");
         assert!(message.contains("handle[0]"), "{message}");
+    }
+
+    #[test]
+    fn accepts_gzip_and_zstd_encode_encoders() {
+        let config = minimal_http_config(
+            serde_json::json!({
+                "handler": "encode",
+                "encodings": {"gzip": {"level": 5}, "zstd": {}},
+                "prefer": ["zstd", "gzip"],
+            }),
+            None,
+        );
+        let report =
+            validate_config(&config, &registry()).expect("gzip and zstd are registered encoders");
+        assert_eq!(report.handlers, 1);
+    }
+
+    #[test]
+    fn rejects_unknown_encode_encoder_with_located_error() {
+        let config = minimal_http_config(
+            serde_json::json!({"handler": "encode", "encodings": {"brotli": {}}}),
+            None,
+        );
+        let error = validate_config(&config, &registry()).expect_err("unknown encoder");
+        let message = error.to_string();
+        assert!(
+            message.contains("unknown HTTP encoder module `brotli`"),
+            "{message}"
+        );
+        assert!(message.contains("encodings.brotli"), "{message}");
+    }
+
+    #[test]
+    fn rejects_non_object_encode_encodings() {
+        let config = minimal_http_config(
+            serde_json::json!({"handler": "encode", "encodings": ["gzip"]}),
+            None,
+        );
+        let error = validate_config(&config, &registry()).expect_err("encodings must be an object");
+        let message = error.to_string();
+        assert!(message.contains("encodings"), "{message}");
+        assert!(message.contains("must be a JSON object"), "{message}");
     }
 
     #[test]

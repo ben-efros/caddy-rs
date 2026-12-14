@@ -50,6 +50,8 @@ pub enum ModuleKind {
     HttpHandler,
     /// HTTP request matcher (`http.matchers.*`).
     HttpMatcher,
+    /// HTTP response encoder (`http.encoders.*`), selected by `http.handlers.encode`.
+    HttpEncoder,
     /// TLS certificate issuer (`tls.issuance.*`).
     TlsIssuer,
     /// ACME DNS challenge provider (`dns.providers.*`).
@@ -82,6 +84,7 @@ impl ModuleKind {
         match self {
             ModuleKind::HttpHandler => "HTTP handler",
             ModuleKind::HttpMatcher => "HTTP matcher",
+            ModuleKind::HttpEncoder => "HTTP encoder",
             ModuleKind::TlsIssuer => "TLS issuer",
             ModuleKind::DnsProvider => "DNS provider",
             ModuleKind::Storage => "storage",
@@ -102,6 +105,7 @@ impl ModuleKind {
         match self {
             ModuleKind::HttpHandler => "http.handlers.",
             ModuleKind::HttpMatcher => "http.matchers.",
+            ModuleKind::HttpEncoder => "http.encoders.",
             ModuleKind::TlsIssuer => "tls.issuance.",
             ModuleKind::DnsProvider => "dns.providers.",
             ModuleKind::Storage => "caddy.storage.",
@@ -343,6 +347,12 @@ impl ModuleRegistry {
     /// Resolve an HTTP matcher object key.
     pub fn resolve_matcher(&self, json_key: &str) -> Option<&Module> {
         self.get_by_key(ModuleKind::HttpMatcher, json_key)
+    }
+
+    /// Resolve an HTTP response encoder key (`http.encoders.*`): one of the `encodings` keys of
+    /// `http.handlers.encode`.
+    pub fn resolve_http_encoder(&self, json_key: &str) -> Option<&Module> {
+        self.get_by_key(ModuleKind::HttpEncoder, json_key)
     }
 
     /// Resolve a log writer's `output` key (`caddy.logging.writers.*`).
@@ -675,6 +685,24 @@ pub const BUILTIN_MODULES: &[Module] = &[
         "encode",
         ModuleKind::HttpHandler,
         "Response compression middleware: gzip/zstd Accept-Encoding negotiation, prefer order, minimum length, response matcher, Content-Encoding/Vary/ETag handling, streaming compression",
+    ),
+    // Caddy registers the response encoders as their own modules
+    // (`http.encoders.*`), selected by the `encodings` keys of
+    // `http.handlers.encode`. Mirror that registration so `list-modules`, the module
+    // inventory and validation diagnostics see them; this build parses the options inline.
+    #[cfg(feature = "compression")]
+    Module::new(
+        "http.encoders.gzip",
+        "gzip",
+        ModuleKind::HttpEncoder,
+        "Gzip response encoder selected by the encode handler (config only)",
+    ),
+    #[cfg(feature = "compression")]
+    Module::new(
+        "http.encoders.zstd",
+        "zstd",
+        ModuleKind::HttpEncoder,
+        "Zstandard response encoder selected by the encode handler (config only)",
     ),
     Module::new(
         "http.handlers.request_body",
@@ -1045,6 +1073,33 @@ mod tests {
             );
         }
         assert!(registry.resolve_log_encoder("xml").is_none());
+    }
+
+    #[test]
+    fn builtin_registry_registers_http_encoders() {
+        let registry = ModuleRegistry::builtin();
+        for (id, json_key) in [
+            ("http.encoders.gzip", "gzip"),
+            ("http.encoders.zstd", "zstd"),
+        ] {
+            let module = registry
+                .get(id)
+                .unwrap_or_else(|| panic!("missing built-in encoder module `{id}`"));
+            assert_eq!(module.json_key, json_key);
+            assert_eq!(module.kind, ModuleKind::HttpEncoder);
+            assert!(registry.is_builtin_module(id));
+        }
+        assert_eq!(
+            registry.resolve_http_encoder("gzip").map(|m| m.id),
+            Some("http.encoders.gzip")
+        );
+        assert_eq!(
+            registry.resolve_http_encoder("zstd").map(|m| m.id),
+            Some("http.encoders.zstd")
+        );
+        assert!(registry.resolve_http_encoder("br").is_none());
+        assert_eq!(ModuleKind::HttpEncoder.label(), "HTTP encoder");
+        assert_eq!(ModuleKind::HttpEncoder.id_prefix(), "http.encoders.");
     }
 
     #[test]
