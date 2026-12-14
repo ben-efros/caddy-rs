@@ -52,6 +52,13 @@ pub enum ModuleKind {
     HttpMatcher,
     /// HTTP response encoder (`http.encoders.*`), selected by `http.handlers.encode`.
     HttpEncoder,
+    /// Reverse proxy load-balancing selection policy
+    /// (`http.reverse_proxy.selection_policies.*`), selected by the `policy` key of the
+    /// `load_balancing.selection_policy` object of `http.handlers.reverse_proxy`.
+    ReverseProxySelectionPolicy,
+    /// Reverse proxy dynamic upstream source (`http.reverse_proxy.upstreams.*`), selected by the
+    /// `source` key of the `dynamic_upstreams` object of `http.handlers.reverse_proxy`.
+    ReverseProxyUpstream,
     /// TLS certificate issuer (`tls.issuance.*`).
     TlsIssuer,
     /// ACME DNS challenge provider (`dns.providers.*`).
@@ -85,6 +92,8 @@ impl ModuleKind {
             ModuleKind::HttpHandler => "HTTP handler",
             ModuleKind::HttpMatcher => "HTTP matcher",
             ModuleKind::HttpEncoder => "HTTP encoder",
+            ModuleKind::ReverseProxySelectionPolicy => "reverse proxy selection policy",
+            ModuleKind::ReverseProxyUpstream => "reverse proxy upstream",
             ModuleKind::TlsIssuer => "TLS issuer",
             ModuleKind::DnsProvider => "DNS provider",
             ModuleKind::Storage => "storage",
@@ -106,6 +115,8 @@ impl ModuleKind {
             ModuleKind::HttpHandler => "http.handlers.",
             ModuleKind::HttpMatcher => "http.matchers.",
             ModuleKind::HttpEncoder => "http.encoders.",
+            ModuleKind::ReverseProxySelectionPolicy => "http.reverse_proxy.selection_policies.",
+            ModuleKind::ReverseProxyUpstream => "http.reverse_proxy.upstreams.",
             ModuleKind::TlsIssuer => "tls.issuance.",
             ModuleKind::DnsProvider => "dns.providers.",
             ModuleKind::Storage => "caddy.storage.",
@@ -353,6 +364,19 @@ impl ModuleRegistry {
     /// `http.handlers.encode`.
     pub fn resolve_http_encoder(&self, json_key: &str) -> Option<&Module> {
         self.get_by_key(ModuleKind::HttpEncoder, json_key)
+    }
+
+    /// Resolve a reverse proxy selection policy key (`http.reverse_proxy.selection_policies.*`):
+    /// the `policy` value of the `load_balancing.selection_policy` object of
+    /// `http.handlers.reverse_proxy`.
+    pub fn resolve_reverse_proxy_selection_policy(&self, json_key: &str) -> Option<&Module> {
+        self.get_by_key(ModuleKind::ReverseProxySelectionPolicy, json_key)
+    }
+
+    /// Resolve a reverse proxy dynamic upstream key (`http.reverse_proxy.upstreams.*`): the
+    /// `source` value of the `dynamic_upstreams` object of `http.handlers.reverse_proxy`.
+    pub fn resolve_reverse_proxy_upstream(&self, json_key: &str) -> Option<&Module> {
+        self.get_by_key(ModuleKind::ReverseProxyUpstream, json_key)
     }
 
     /// Resolve a log writer's `output` key (`caddy.logging.writers.*`).
@@ -735,6 +759,107 @@ pub const BUILTIN_MODULES: &[Module] = &[
         ModuleKind::Other,
         "FastCGI transport for reverse proxy upstreams",
     ),
+    // Caddy registers the load-balancing selection policies as their own modules
+    // (`http.reverse_proxy.selection_policies.*`), selected by the `policy` key of the
+    // `load_balancing.selection_policy` object. Mirror that registration so `list-modules`, the
+    // module inventory and validation diagnostics see them; this build parses the options inline
+    // (caddy-rs-proxy's balancer).
+    Module::new(
+        "http.reverse_proxy.selection_policies.client_ip_hash",
+        "client_ip_hash",
+        ModuleKind::ReverseProxySelectionPolicy,
+        "Client-IP hash selection policy for reverse proxy load balancing (config only)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.cookie",
+        "cookie",
+        ModuleKind::ReverseProxySelectionPolicy,
+        "Cookie-based selection policy for reverse proxy load balancing (config only)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.first",
+        "first",
+        ModuleKind::ReverseProxySelectionPolicy,
+        "First-upstream selection policy for reverse proxy load balancing (config only)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.header",
+        "header",
+        ModuleKind::ReverseProxySelectionPolicy,
+        "Header-based selection policy for reverse proxy load balancing (config only)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.ip_hash",
+        "ip_hash",
+        ModuleKind::ReverseProxySelectionPolicy,
+        "Peer-IP hash selection policy for reverse proxy load balancing (config only)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.least_conn",
+        "least_conn",
+        ModuleKind::ReverseProxySelectionPolicy,
+        "Least-connections selection policy for reverse proxy load balancing (config only)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.query",
+        "query",
+        ModuleKind::ReverseProxySelectionPolicy,
+        "Query-based selection policy for reverse proxy load balancing (config only)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.random",
+        "random",
+        ModuleKind::ReverseProxySelectionPolicy,
+        "Random selection policy for reverse proxy load balancing, Caddy's default (config only)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.random_choose",
+        "random_choose",
+        ModuleKind::ReverseProxySelectionPolicy,
+        "Random-choice selection policy for reverse proxy load balancing (config only)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.round_robin",
+        "round_robin",
+        ModuleKind::ReverseProxySelectionPolicy,
+        "Round-robin selection policy for reverse proxy load balancing (config only)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.uri_hash",
+        "uri_hash",
+        ModuleKind::ReverseProxySelectionPolicy,
+        "URI hash selection policy for reverse proxy load balancing (config only)",
+    ),
+    Module::new(
+        "http.reverse_proxy.selection_policies.weighted_round_robin",
+        "weighted_round_robin",
+        ModuleKind::ReverseProxySelectionPolicy,
+        "Weighted round-robin selection policy for reverse proxy load balancing (config only)",
+    ),
+    // Caddy registers the dynamic upstream sources as their own modules
+    // (`http.reverse_proxy.upstreams.*`), selected by the `source` key of the `dynamic_upstreams`
+    // object. Static upstreams have no module of their own: the `upstreams` array entries are
+    // inline objects. All three sources are implemented at runtime (caddy-rs-proxy's
+    // dynamic_upstreams), including `a`; the registry entries mirror the registration so the
+    // inventory and validation diagnostics see them.
+    Module::new(
+        "http.reverse_proxy.upstreams.a",
+        "a",
+        ModuleKind::ReverseProxyUpstream,
+        "A/AAAA lookup dynamic upstream source for the reverse proxy (config only)",
+    ),
+    Module::new(
+        "http.reverse_proxy.upstreams.multi",
+        "multi",
+        ModuleKind::ReverseProxyUpstream,
+        "Aggregated multi-source dynamic upstream for the reverse proxy (config only)",
+    ),
+    Module::new(
+        "http.reverse_proxy.upstreams.srv",
+        "srv",
+        ModuleKind::ReverseProxyUpstream,
+        "SRV lookup dynamic upstream source for the reverse proxy (config only)",
+    ),
     // HTTP matchers
     Module::new(
         "http.matchers.host",
@@ -1100,6 +1225,125 @@ mod tests {
         assert!(registry.resolve_http_encoder("br").is_none());
         assert_eq!(ModuleKind::HttpEncoder.label(), "HTTP encoder");
         assert_eq!(ModuleKind::HttpEncoder.id_prefix(), "http.encoders.");
+    }
+
+    #[test]
+    fn builtin_registry_registers_reverse_proxy_policies_and_upstreams() {
+        let registry = ModuleRegistry::builtin();
+        for (id, json_key, kind) in [
+            (
+                "http.reverse_proxy.selection_policies.client_ip_hash",
+                "client_ip_hash",
+                ModuleKind::ReverseProxySelectionPolicy,
+            ),
+            (
+                "http.reverse_proxy.selection_policies.cookie",
+                "cookie",
+                ModuleKind::ReverseProxySelectionPolicy,
+            ),
+            (
+                "http.reverse_proxy.selection_policies.first",
+                "first",
+                ModuleKind::ReverseProxySelectionPolicy,
+            ),
+            (
+                "http.reverse_proxy.selection_policies.header",
+                "header",
+                ModuleKind::ReverseProxySelectionPolicy,
+            ),
+            (
+                "http.reverse_proxy.selection_policies.ip_hash",
+                "ip_hash",
+                ModuleKind::ReverseProxySelectionPolicy,
+            ),
+            (
+                "http.reverse_proxy.selection_policies.least_conn",
+                "least_conn",
+                ModuleKind::ReverseProxySelectionPolicy,
+            ),
+            (
+                "http.reverse_proxy.selection_policies.query",
+                "query",
+                ModuleKind::ReverseProxySelectionPolicy,
+            ),
+            (
+                "http.reverse_proxy.selection_policies.random",
+                "random",
+                ModuleKind::ReverseProxySelectionPolicy,
+            ),
+            (
+                "http.reverse_proxy.selection_policies.random_choose",
+                "random_choose",
+                ModuleKind::ReverseProxySelectionPolicy,
+            ),
+            (
+                "http.reverse_proxy.selection_policies.round_robin",
+                "round_robin",
+                ModuleKind::ReverseProxySelectionPolicy,
+            ),
+            (
+                "http.reverse_proxy.selection_policies.uri_hash",
+                "uri_hash",
+                ModuleKind::ReverseProxySelectionPolicy,
+            ),
+            (
+                "http.reverse_proxy.selection_policies.weighted_round_robin",
+                "weighted_round_robin",
+                ModuleKind::ReverseProxySelectionPolicy,
+            ),
+            (
+                "http.reverse_proxy.upstreams.a",
+                "a",
+                ModuleKind::ReverseProxyUpstream,
+            ),
+            (
+                "http.reverse_proxy.upstreams.multi",
+                "multi",
+                ModuleKind::ReverseProxyUpstream,
+            ),
+            (
+                "http.reverse_proxy.upstreams.srv",
+                "srv",
+                ModuleKind::ReverseProxyUpstream,
+            ),
+        ] {
+            let module = registry
+                .get(id)
+                .unwrap_or_else(|| panic!("missing built-in reverse proxy module `{id}`"));
+            assert_eq!(module.json_key, json_key);
+            assert_eq!(module.kind, kind);
+            assert!(registry.is_builtin_module(id));
+        }
+        assert_eq!(
+            registry
+                .resolve_reverse_proxy_selection_policy("least_conn")
+                .map(|m| m.id),
+            Some("http.reverse_proxy.selection_policies.least_conn")
+        );
+        assert!(registry
+            .resolve_reverse_proxy_selection_policy("least_connections")
+            .is_none());
+        assert_eq!(
+            registry.resolve_reverse_proxy_upstream("srv").map(|m| m.id),
+            Some("http.reverse_proxy.upstreams.srv")
+        );
+        assert!(registry.resolve_reverse_proxy_upstream("http").is_none());
+        assert_eq!(
+            ModuleKind::ReverseProxySelectionPolicy.label(),
+            "reverse proxy selection policy"
+        );
+        assert_eq!(
+            ModuleKind::ReverseProxySelectionPolicy.id_prefix(),
+            "http.reverse_proxy.selection_policies."
+        );
+        assert_eq!(
+            ModuleKind::ReverseProxyUpstream.label(),
+            "reverse proxy upstream"
+        );
+        assert_eq!(
+            ModuleKind::ReverseProxyUpstream.id_prefix(),
+            "http.reverse_proxy.upstreams."
+        );
     }
 
     #[test]

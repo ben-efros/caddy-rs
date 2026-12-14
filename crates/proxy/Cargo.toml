@@ -31,5 +31,8 @@ tower-service = "0.3.3"
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Cross-check test: the source names parsed by `dynamic_upstreams` and the policy names parsed by
+# `balancer` must agree with the `http.reverse_proxy.*` module registry (caddy-rs-core).
+caddy-rs-core = { workspace = true, default-features = false }
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["test-util"] }

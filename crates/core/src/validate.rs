@@ -1299,6 +1299,74 @@ impl Validator<'_> {
                         }
                     }
                 }
+                // Caddy resolves the `policy` value of `load_balancing.selection_policy` as an
+                // `http.reverse_proxy.selection_policies.*` module when provisioning the handler,
+                // so an unknown policy name must fail loudly with a located error. Both fields
+                // are optional (Caddy's default policy is `random`); when present the policy must
+                // resolve to a registered selection policy. The runtime parses the options inline.
+                if let Some(load_balancing) = object.get("load_balancing") {
+                    let load_balancing = load_balancing.as_object().ok_or_else(|| {
+                        Error::invalid(
+                            format!("{path}.load_balancing"),
+                            "reverse_proxy field `load_balancing` must be a JSON object",
+                        )
+                    })?;
+                    if let Some(selection_policy) = load_balancing.get("selection_policy") {
+                        let selection_policy = selection_policy.as_object().ok_or_else(|| {
+                            Error::invalid(
+                                format!("{path}.load_balancing.selection_policy"),
+                                "reverse_proxy `selection_policy` must be a JSON object",
+                            )
+                        })?;
+                        let policy = selection_policy
+                            .get("policy")
+                            .and_then(Value::as_str)
+                            .unwrap_or("random");
+                        if self
+                            .registry
+                            .resolve_reverse_proxy_selection_policy(policy)
+                            .is_none()
+                        {
+                            return Err(self.registry.unknown_module(
+                                ModuleKind::ReverseProxySelectionPolicy,
+                                policy,
+                                format!("{path}.load_balancing.selection_policy.policy"),
+                            ));
+                        }
+                    }
+                }
+                // Caddy likewise resolves each `dynamic_upstreams` `source` as an
+                // `http.reverse_proxy.upstreams.*` module (`srv`, `a` or `multi`); static
+                // `upstreams` entries are inline objects with no module of their own. The runtime
+                // parses the source options inline, but an unknown name must fail loudly here.
+                // `dynamic_upstreams` may be an array (Caddy allows several sources at once).
+                if let Some(dynamic) = object.get("dynamic_upstreams") {
+                    let sources: Vec<(Value, String)> = match dynamic {
+                        Value::Array(entries) => entries
+                            .iter()
+                            .enumerate()
+                            .map(|(index, entry)| {
+                                (entry.clone(), format!("{path}.dynamic_upstreams[{index}]"))
+                            })
+                            .collect(),
+                        single => vec![(single.clone(), format!("{path}.dynamic_upstreams"))],
+                    };
+                    for (entry, source_path) in sources {
+                        let source = entry.as_object().and_then(|object| object.get("source"));
+                        match source {
+                            Some(Value::String(name)) => {
+                                if self.registry.resolve_reverse_proxy_upstream(name).is_none() {
+                                    return Err(self.registry.unknown_module(
+                                        ModuleKind::ReverseProxyUpstream,
+                                        name.as_str(),
+                                        format!("{source_path}.source"),
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
             "encode" => {
                 // Caddy resolves every `encodings` key as an `http.encoders.*` module when
@@ -2369,6 +2437,138 @@ mod tests {
             error.to_string().contains("must be an object or array"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn accepts_registered_reverse_proxy_selection_policies() {
+        // Every policy Caddy registers as `http.reverse_proxy.selection_policies.*` must validate;
+        // the registry is the authority (see `caddy_rs_proxy::balancer`'s cross-check test).
+        for policy in [
+            "client_ip_hash",
+            "cookie",
+            "first",
+            "header",
+            "ip_hash",
+            "least_conn",
+            "query",
+            "random",
+            "random_choose",
+            "round_robin",
+            "uri_hash",
+            "weighted_round_robin",
+        ] {
+            let config = minimal_http_config(
+                serde_json::json!({
+                    "handler": "reverse_proxy",
+                    "upstreams": [{"dial": "localhost:8080"}],
+                    "load_balancing": {"selection_policy": {"policy": policy}},
+                }),
+                None,
+            );
+            validate_config(&config, &registry())
+                .unwrap_or_else(|error| panic!("policy `{policy}` rejected: {error}"));
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_reverse_proxy_selection_policy_with_located_error() {
+        let config = minimal_http_config(
+            serde_json::json!({
+                "handler": "reverse_proxy",
+                "upstreams": [{"dial": "localhost:8080"}],
+                "load_balancing": {"selection_policy": {"policy": "magic"}},
+            }),
+            None,
+        );
+        let error = validate_config(&config, &registry()).expect_err("unknown policy");
+        let message = error.to_string();
+        assert!(
+            message.contains("unknown reverse proxy selection policy module `magic`"),
+            "{message}"
+        );
+        assert!(
+            message.contains("load_balancing.selection_policy.policy"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn rejects_non_object_reverse_proxy_selection_policy() {
+        let config = minimal_http_config(
+            serde_json::json!({
+                "handler": "reverse_proxy",
+                "upstreams": [{"dial": "localhost:8080"}],
+                "load_balancing": {"selection_policy": "round_robin"},
+            }),
+            None,
+        );
+        let error = validate_config(&config, &registry()).expect_err("scalar selection_policy");
+        let message = error.to_string();
+        assert!(message.contains("selection_policy"), "{message}");
+        assert!(message.contains("must be a JSON object"), "{message}");
+    }
+
+    #[test]
+    fn accepts_and_rejects_reverse_proxy_upstream_sources() {
+        // `srv`, `a` and `multi` are the registered `http.reverse_proxy.upstreams.*` sources
+        // (object and array forms); anything else is rejected with a located error.
+        for source in ["srv", "a", "multi"] {
+            let config = minimal_http_config(
+                serde_json::json!({
+                    "handler": "reverse_proxy",
+                    "dynamic_upstreams": {"source": source, "name": "foo"},
+                }),
+                None,
+            );
+            validate_config(&config, &registry())
+                .unwrap_or_else(|error| panic!("source `{source}` rejected: {error}"));
+        }
+        let config = minimal_http_config(
+            serde_json::json!({
+                "handler": "reverse_proxy",
+                "upstreams": [{"dial": "localhost:8080"}],
+                "dynamic_upstreams": [
+                    {"source": "srv", "name": "foo"},
+                    {"source": "a", "name": "bar"}
+                ],
+            }),
+            None,
+        );
+        validate_config(&config, &registry()).expect("array of registered sources is valid");
+
+        let config = minimal_http_config(
+            serde_json::json!({
+                "handler": "reverse_proxy",
+                "dynamic_upstreams": {"source": "http"},
+            }),
+            None,
+        );
+        let error = validate_config(&config, &registry()).expect_err("unknown source");
+        let message = error.to_string();
+        assert!(
+            message.contains("unknown reverse proxy upstream module `http`"),
+            "{message}"
+        );
+        assert!(message.contains("dynamic_upstreams.source"), "{message}");
+
+        // An array entry with an unknown source is located by index.
+        let config = minimal_http_config(
+            serde_json::json!({
+                "handler": "reverse_proxy",
+                "dynamic_upstreams": [
+                    {"source": "srv", "name": "foo"},
+                    {"source": "nope"}
+                ],
+            }),
+            None,
+        );
+        let error = validate_config(&config, &registry()).expect_err("unknown source in array");
+        let message = error.to_string();
+        assert!(
+            message.contains("unknown reverse proxy upstream module `nope`"),
+            "{message}"
+        );
+        assert!(message.contains("dynamic_upstreams[1].source"), "{message}");
     }
 
     #[test]
