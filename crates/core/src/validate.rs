@@ -12,10 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::config::{
-    AdminAccess, AdminIdentity, AdminPermissions, AdminRemote, AutomationPolicy, BaseLog,
-    CertificateAuthority, CertificatesConfig, Config, HttpApp, HttpServer, ListenerWrapperConfig,
-    Logging, ModuleRef, PinSource, Pkcs11CertConfig, PkiApp, PkiKeyPair, ProxyProtocolConfig,
-    Route, ServerLogConfig, StorageConfig, TlsApp, TlsAutomation,
+    AdminAccess, AdminConfig, AdminIdentity, AdminPermissions, AdminRemote, AutomationPolicy,
+    BaseLog, CertificateAuthority, CertificatesConfig, Config, HttpApp, HttpServer,
+    ListenerWrapperConfig, Logging, ModuleRef, PinSource, Pkcs11CertConfig, PkiApp, PkiKeyPair,
+    ProxyProtocolConfig, Route, ServerLogConfig, StorageConfig, TlsApp, TlsAutomation,
 };
 use crate::duration::parse_caddy_duration_json;
 use crate::error::{Error, Result};
@@ -65,6 +65,7 @@ pub fn validate_config(config: &Config, registry: &ModuleRegistry) -> Result<Val
         if let Some(remote) = &admin.remote {
             validate_admin_remote(remote, admin.identity.as_ref())?;
         }
+        validate_admin_load(admin, "admin")?;
     }
 
     if let Some(logging) = &config.logging {
@@ -79,6 +80,18 @@ pub fn validate_config(config: &Config, registry: &ModuleRegistry) -> Result<Val
         None => {}
         Some(apps) => {
             if !apps.extra.is_empty() {
+                // Loud rejection for the filesystems app module (`caddy.filesystems`): a bare app
+                // id injected by the Caddyfile adapter (external/caddy/modules/caddyfs/
+                // filesystem.go:52, httptype.go:305-310) and already caught by the generic error
+                // below, but upgraded to a located `config.unsupported` naming the module and the
+                // audit row that tracks it (T-CORE-034) per DIV-0016.
+                if apps.extra.contains_key("caddy.filesystems") {
+                    return Err(Error::unsupported(
+                        "apps.caddy.filesystems",
+                        "filesystems app module `caddy.filesystems`",
+                        "T-CORE-034",
+                    ));
+                }
                 let apps_unknown: Vec<&str> = apps.extra.keys().map(String::as_str).collect();
                 return Err(Error::invalid(
                     "apps",
@@ -242,6 +255,35 @@ fn validate_admin_identity_pem(
             located,
             format!("`{path}` does not contain {expectation}"),
         ));
+    }
+    Ok(())
+}
+
+/// Loud rejection for the config-loader modules named in the admin `load` position
+/// (`caddy.config_loaders.*`; external/caddy/admin.go:142, `LoadRaw ...
+/// inline_key=module`). `AdminConfig` has no typed `load` field, so the key lands in
+/// `AdminConfig.extra` and nothing validates admin extra today — the position passes silently.
+/// Upstream JSON: `"admin": {"load": {"module": "http", ...}}`; the `module` value names the
+/// loader (short key or fully qualified id). The only registrant is `caddy.config_loaders.http`
+/// and caddy-rs has no config-loader handling at all (T-CORE-034).
+fn validate_admin_load(admin: &AdminConfig, path: &str) -> Result<()> {
+    let Some(load) = admin.extra.get("load") else {
+        return Ok(());
+    };
+    let load_path = format!("{path}.load");
+    // The module name lives either in a string `module` field or, for the object form, as the
+    // `module` key's value; walk both. A non-object `load` fails Caddy's own decode, so it is
+    // left alone (opaque-position precedent, ECH publishers).
+    if let Some(object) = load.as_object() {
+        if let Some(name) = object.get("module").and_then(Value::as_str) {
+            if let Some(id) = unsupported_config_loader_module(name) {
+                return Err(Error::unsupported(
+                    format!("{load_path}.module"),
+                    format!("config loader module `{id}`"),
+                    "T-CORE-034",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -820,6 +862,35 @@ fn validate_server_limits(server: &HttpServer, path: &str) -> Result<()> {
             &format!("{path}.server_identity"),
         )?;
     }
+    // Loud rejection for the ip source module named in `trusted_proxies`
+    // (`http.ip_sources.*`; external/caddy/modules/caddyhttp/server.go:282, `TrustedProxiesRaw
+    // ... inline_key=source`). HttpServer has no typed field, so the key lands in `extra` and no
+    // generic server-extra rejection exists — the position passes silently today. Two shapes are
+    // walked: the upstream inline-module object (`{"source": {"module": "static", ...}}`) and the
+    // caddy-rs Caddyfile adapter's emitted shape (`{"source": "static", ...}`,
+    // crates/config/src/adapter.rs). The only registrant is `http.ip_sources.static` and a
+    // runtime consumer exists (crates/proxy/src/trusted_proxies.rs `from_server_json` accepts
+    // `source = "static"` natively), so only fully qualified ids reject — the short key is an
+    // implemented position (T-HTTP-167).
+    if let Some(value) = server.extra.get("trusted_proxies") {
+        if let Some(source) = value.get("source") {
+            let name = match source {
+                Value::String(name) => name.as_str(),
+                Value::Object(object) => object
+                    .get("module")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                _ => "",
+            };
+            if let Some(id) = unsupported_ip_source_module(name) {
+                return Err(Error::unsupported(
+                    format!("{path}.trusted_proxies.source"),
+                    format!("ip source module `{id}`"),
+                    "T-HTTP-167",
+                ));
+            }
+        }
+    }
     // `read_min_rate`/`write_min_rate` are typed `u64` in the core model, so serde rejects
     // non-integer, negative and out-of-range values with a field-named decode error before
     // validation runs. `0` means "no enforcement" and min_rate <= 0 is silent per D3. Nothing
@@ -1116,7 +1187,10 @@ const UNSUPPORTED_IP_SOURCES: &[&str] = &["http.ip_sources.static"];
 /// short-key judgement call the auth modules got (see [`UNSUPPORTED_AUTH_MODULES`]) — only
 /// fully qualified ids reject (T-HTTP-167).
 fn unsupported_ip_source_module(name: &str) -> Option<&'static str> {
-    UNSUPPORTED_IP_SOURCES.iter().copied().find(|id| *id == name)
+    UNSUPPORTED_IP_SOURCES
+        .iter()
+        .copied()
+        .find(|id| *id == name)
 }
 
 // ---- precompressed (T-HTTP-167 / T-REJECT-REMAINING-MODULES) ----
@@ -1134,7 +1208,10 @@ const UNSUPPORTED_PRECOMPRESSED: &[&str] = &[
 /// runtime handler (crates/http/src/file_server.rs `PRECOMPRESSED_SUFFIXES`), the same
 /// short-key judgement call the auth modules got (see [`UNSUPPORTED_AUTH_MODULES`]).
 fn unsupported_precompressed_module(name: &str) -> Option<&'static str> {
-    UNSUPPORTED_PRECOMPRESSED.iter().copied().find(|id| *id == name)
+    UNSUPPORTED_PRECOMPRESSED
+        .iter()
+        .copied()
+        .find(|id| *id == name)
 }
 
 // ---- dns providers (T-TLS-102 / T-REJECT-REMAINING-MODULES) ----
@@ -1147,9 +1224,10 @@ const UNSUPPORTED_DNS_PROVIDERS: &[&str] = &["dns.providers.mock"];
 /// row still tracks; the registry's only DnsProvider is `dns.providers.cloudflare`, so the short
 /// key `mock` is a gap position too and both forms reject.
 fn unsupported_dns_provider_module(name: &str) -> Option<&'static str> {
-    UNSUPPORTED_DNS_PROVIDERS.iter().copied().find(|id| {
-        id.rsplit_once('.').is_some_and(|(_, short)| short == name) || *id == name
-    })
+    UNSUPPORTED_DNS_PROVIDERS
+        .iter()
+        .copied()
+        .find(|id| id.rsplit_once('.').is_some_and(|(_, short)| short == name) || *id == name)
 }
 
 // ---- storage (T-CORE-034 / T-REJECT-REMAINING-MODULES) ----
@@ -1161,9 +1239,10 @@ const UNSUPPORTED_STORAGES: &[&str] = &["caddy.storage.test_blocking"];
 /// upstream test registration (external/caddy/modules/caddytls/storage_clean_test.go:52-54);
 /// the registry's only Storage module is `file_system`, so the short key is a gap position too.
 fn unsupported_storage_module(name: &str) -> Option<&'static str> {
-    UNSUPPORTED_STORAGES.iter().copied().find(|id| {
-        id.rsplit_once('.').is_some_and(|(_, short)| short == name) || *id == name
-    })
+    UNSUPPORTED_STORAGES
+        .iter()
+        .copied()
+        .find(|id| id.rsplit_once('.').is_some_and(|(_, short)| short == name) || *id == name)
 }
 
 // ---- config loaders (T-CORE-034 / T-REJECT-REMAINING-MODULES) ----
@@ -1175,9 +1254,10 @@ const UNSUPPORTED_CONFIG_LOADERS: &[&str] = &["caddy.config_loaders.http"];
 /// `caddy.config_loaders.http` (external/caddy/caddyconfig/httploader.go:78); no config-loader
 /// handling exists anywhere in caddy-rs, so the short key `http` is a gap position too.
 fn unsupported_config_loader_module(name: &str) -> Option<&'static str> {
-    UNSUPPORTED_CONFIG_LOADERS.iter().copied().find(|id| {
-        id.rsplit_once('.').is_some_and(|(_, short)| short == name) || *id == name
-    })
+    UNSUPPORTED_CONFIG_LOADERS
+        .iter()
+        .copied()
+        .find(|id| id.rsplit_once('.').is_some_and(|(_, short)| short == name) || *id == name)
 }
 
 fn validate_storage(storage: &StorageConfig, registry: &ModuleRegistry, path: &str) -> Result<()> {
@@ -1186,6 +1266,18 @@ fn validate_storage(storage: &StorageConfig, registry: &ModuleRegistry, path: &s
         .module
         .as_deref()
         .ok_or_else(|| Error::invalid(&module_path, "storage object must name a `module`"))?;
+    // Loud rejection for the test-blocking storage module (`caddy.storage.test_blocking`): an
+    // upstream test registration (external/caddy/modules/caddytls/storage_clean_test.go) that the
+    // audit row still tracks (T-CORE-034). The registry check below would demote it to a generic
+    // unknown-module error; the named rejection comes first. Covers all three call sites:
+    // top-level storage, pki storage and automation-policy storage.
+    if let Some(id) = unsupported_storage_module(module) {
+        return Err(Error::unsupported(
+            module_path.clone(),
+            format!("storage module `{id}`"),
+            "T-CORE-034",
+        ));
+    }
     if registry.get_by_key(ModuleKind::Storage, module).is_none() {
         return Err(registry.unknown_module(ModuleKind::Storage, module.to_string(), module_path));
     }
@@ -1443,6 +1535,27 @@ impl Validator<'_> {
                 format!("admin API module `{name}`"),
                 "T-OPS-037",
             ));
+        }
+        // Loud rejection for the three precompressed modules (`http.precompressed.br`, `.gzip`,
+        // `.zstd`) when named as fully qualified ids in a `file_server` `precompressed` module
+        // map (external/caddy/modules/caddyhttp/fileserver/staticfiles.go:165, `PrecompressedRaw
+        // ... namespace=http.precompressed`). The short keys are implemented natively by the
+        // runtime handler (crates/http/src/file_server.rs `PRECOMPRESSED_SUFFIXES`) and are left
+        // alone — the auth precedent ([`UNSUPPORTED_AUTH_MODULES`]); a fully qualified id in the
+        // map fails Caddy's own decode and is rejected here (T-HTTP-167). Scanned before the
+        // handler lookup because `file_server` has no arm of its own.
+        if name == "file_server" {
+            if let Some(precompressed) = object.get("precompressed").and_then(Value::as_object) {
+                for key in precompressed.keys() {
+                    if let Some(id) = unsupported_precompressed_module(key) {
+                        return Err(Error::unsupported(
+                            format!("{path}.precompressed.{key}"),
+                            format!("precompressed module `{id}`"),
+                            "T-HTTP-167",
+                        ));
+                    }
+                }
+            }
         }
         let module = self.registry.resolve_handler(name).ok_or_else(|| {
             self.registry.unknown_module(
@@ -1863,6 +1976,17 @@ impl Validator<'_> {
         if let Some(dns) = &tls.dns {
             let path = "apps.tls.dns.name";
             let name = require_module_name(dns.name.as_deref(), path, "DNS provider", "name")?;
+            // Loud rejection for the mock DNS provider (`dns.providers.mock`): an upstream test
+            // registration (external/caddy/caddytest/integration/mockdns_test.go:25) that the
+            // audit row still tracks (T-TLS-102). The registry check below would demote it to a
+            // generic unknown-module error; the named rejection comes first.
+            if let Some(id) = unsupported_dns_provider_module(name) {
+                return Err(Error::unsupported(
+                    path.to_string(),
+                    format!("DNS provider module `{id}`"),
+                    "T-TLS-102",
+                ));
+            }
             if self
                 .registry
                 .get_by_key(ModuleKind::DnsProvider, name)
@@ -2322,6 +2446,15 @@ impl Validator<'_> {
             .and_then(|dns| dns.get("provider"))
             .and_then(Value::as_str);
         if let Some(provider) = provider {
+            // Loud rejection for the mock DNS provider in the issuer-challenge position
+            // (T-TLS-102); same judgement call as the TLS app default at `apps.tls.dns.name`.
+            if let Some(id) = unsupported_dns_provider_module(provider) {
+                return Err(Error::unsupported(
+                    format!("{path}.challenges.dns.provider"),
+                    format!("DNS provider module `{id}`"),
+                    "T-TLS-102",
+                ));
+            }
             if self
                 .registry
                 .get_by_key(ModuleKind::DnsProvider, provider)
