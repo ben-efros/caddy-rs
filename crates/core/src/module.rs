@@ -71,6 +71,9 @@ pub enum ModuleKind {
     StekProvider,
     /// On-Demand TLS permission module (`tls.permission.*`).
     TlsPermission,
+    /// TLS CA pool source (`tls.ca_pool.source.*`), selected by the `provider` key of the
+    /// client-auth `ca` object (mTLS trust pools).
+    CaPoolSource,
     /// Log encoder (`caddy.logging.encoders.*`).
     LogEncoder,
     /// Log writer (`caddy.logging.writers.*`).
@@ -100,6 +103,7 @@ impl ModuleKind {
             ModuleKind::TlsCertificateLoader => "TLS certificate loader",
             ModuleKind::StekProvider => "session ticket key provider",
             ModuleKind::TlsPermission => "TLS on-demand permission",
+            ModuleKind::CaPoolSource => "ca pool source",
             ModuleKind::LogEncoder => "log encoder",
             ModuleKind::LogWriter => "log writer",
             ModuleKind::LogCore => "log core",
@@ -123,6 +127,7 @@ impl ModuleKind {
             ModuleKind::TlsCertificateLoader => "tls.certificates.",
             ModuleKind::StekProvider => "tls.stek.",
             ModuleKind::TlsPermission => "tls.permission.",
+            ModuleKind::CaPoolSource => "tls.ca_pool.source.",
             ModuleKind::LogEncoder => "caddy.logging.encoders.",
             ModuleKind::LogWriter => "caddy.logging.writers.",
             ModuleKind::LogCore => "caddy.logging.cores.",
@@ -1012,6 +1017,55 @@ pub const BUILTIN_MODULES: &[Module] = &[
         "pkcs11",
         ModuleKind::TlsCertificateLoader,
         "Load certificate chains from PEM and private keys from PKCS#11 tokens (config schema only; loader blocked on cryptoki)",
+    ),
+    // TLS CA pool sources (mTLS client-auth trust pools)
+    Module::new(
+        "tls.ca_pool.source.inline",
+        "inline",
+        ModuleKind::CaPoolSource,
+        "Inline base64 DER CA certificates from config",
+    ),
+    Module::new(
+        "tls.ca_pool.source.file",
+        "file",
+        ModuleKind::CaPoolSource,
+        "CA certificates loaded from PEM files",
+    ),
+    Module::new(
+        "tls.ca_pool.source.pki_root",
+        "pki_root",
+        ModuleKind::CaPoolSource,
+        "Root CA certificates from the apps.pki authority store",
+    ),
+    Module::new(
+        "tls.ca_pool.source.pki_intermediate",
+        "pki_intermediate",
+        ModuleKind::CaPoolSource,
+        "Intermediate CA certificates from the apps.pki authority store",
+    ),
+    Module::new(
+        "tls.ca_pool.source.storage",
+        "storage",
+        ModuleKind::CaPoolSource,
+        "CA certificates loaded from a Caddy storage module",
+    ),
+    Module::new(
+        "tls.ca_pool.source.http",
+        "http",
+        ModuleKind::CaPoolSource,
+        "CA certificates fetched over HTTP(S)",
+    ),
+    Module::new(
+        "tls.ca_pool.source.system",
+        "system",
+        ModuleKind::CaPoolSource,
+        "Platform system trust store",
+    ),
+    Module::new(
+        "tls.ca_pool.source.combined",
+        "combined",
+        ModuleKind::CaPoolSource,
+        "Combination of multiple CA pool sources",
     ),
     // TLS leaf certificate loaders (for client auth verifier allowlist)
     Module::new(
