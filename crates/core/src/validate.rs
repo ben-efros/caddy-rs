@@ -1103,6 +1103,83 @@ fn unsupported_auth_module(namespace: &str, name: &str) -> Option<&'static str> 
         .find(|id| id.starts_with(&format!("{namespace}.")) && *id == name)
 }
 
+// ---- ip sources (T-HTTP-167 / T-REJECT-REMAINING-MODULES) ----
+
+const UNSUPPORTED_IP_SOURCES: &[&str] = &["http.ip_sources.static"];
+
+/// The canonical module id when `name` (a fully qualified id) names an unimplemented ip source
+/// module (`http.ip_sources.*`; external/caddy/modules/caddyhttp/ip_range.go:68). The only
+/// registrant is `http.ip_sources.static`, but the short key `static` is an implemented position:
+/// the server runtime consumes it natively (`crates/proxy/src/trusted_proxies.rs`,
+/// `from_server_json` accepts `{"source": "static", ...}` and rejects any other source) and the
+/// Caddyfile adapter emits exactly that shape (crates/config/src/adapter.rs), so — the same
+/// short-key judgement call the auth modules got (see [`UNSUPPORTED_AUTH_MODULES`]) — only
+/// fully qualified ids reject (T-HTTP-167).
+fn unsupported_ip_source_module(name: &str) -> Option<&'static str> {
+    UNSUPPORTED_IP_SOURCES.iter().copied().find(|id| *id == name)
+}
+
+// ---- precompressed (T-HTTP-167 / T-REJECT-REMAINING-MODULES) ----
+
+const UNSUPPORTED_PRECOMPRESSED: &[&str] = &[
+    "http.precompressed.br",
+    "http.precompressed.gzip",
+    "http.precompressed.zstd",
+];
+
+/// The canonical module id when a `file_server` `precompressed` module-map key names an
+/// unimplemented precompressed module (`http.precompressed.*`, registered in
+/// external/caddy/modules/caddyhttp/encode/{brotli,gzip,zstd}/*_precompressed.go). Fully
+/// qualified ids only: the three short keys `gzip`/`br`/`zstd` are implemented natively by the
+/// runtime handler (crates/http/src/file_server.rs `PRECOMPRESSED_SUFFIXES`), the same
+/// short-key judgement call the auth modules got (see [`UNSUPPORTED_AUTH_MODULES`]).
+fn unsupported_precompressed_module(name: &str) -> Option<&'static str> {
+    UNSUPPORTED_PRECOMPRESSED.iter().copied().find(|id| *id == name)
+}
+
+// ---- dns providers (T-TLS-102 / T-REJECT-REMAINING-MODULES) ----
+
+const UNSUPPORTED_DNS_PROVIDERS: &[&str] = &["dns.providers.mock"];
+
+/// The canonical module id when `name` (short key or fully qualified id) names an unimplemented
+/// DNS provider (`dns.providers.*`). The only gap module is `dns.providers.mock`, an upstream
+/// test registration (external/caddy/caddytest/integration/mockdns_test.go:25) that the audit
+/// row still tracks; the registry's only DnsProvider is `dns.providers.cloudflare`, so the short
+/// key `mock` is a gap position too and both forms reject.
+fn unsupported_dns_provider_module(name: &str) -> Option<&'static str> {
+    UNSUPPORTED_DNS_PROVIDERS.iter().copied().find(|id| {
+        id.rsplit_once('.').is_some_and(|(_, short)| short == name) || *id == name
+    })
+}
+
+// ---- storage (T-CORE-034 / T-REJECT-REMAINING-MODULES) ----
+
+const UNSUPPORTED_STORAGES: &[&str] = &["caddy.storage.test_blocking"];
+
+/// The canonical module id when `name` (short key or fully qualified id) names an unimplemented
+/// storage module (`caddy.storage.*`). The only gap module is `caddy.storage.test_blocking`, an
+/// upstream test registration (external/caddy/modules/caddytls/storage_clean_test.go:52-54);
+/// the registry's only Storage module is `file_system`, so the short key is a gap position too.
+fn unsupported_storage_module(name: &str) -> Option<&'static str> {
+    UNSUPPORTED_STORAGES.iter().copied().find(|id| {
+        id.rsplit_once('.').is_some_and(|(_, short)| short == name) || *id == name
+    })
+}
+
+// ---- config loaders (T-CORE-034 / T-REJECT-REMAINING-MODULES) ----
+
+const UNSUPPORTED_CONFIG_LOADERS: &[&str] = &["caddy.config_loaders.http"];
+
+/// The canonical module id when `name` (short key or fully qualified id) names an unimplemented
+/// config loader (`caddy.config_loaders.*`). The only upstream registrant is
+/// `caddy.config_loaders.http` (external/caddy/caddyconfig/httploader.go:78); no config-loader
+/// handling exists anywhere in caddy-rs, so the short key `http` is a gap position too.
+fn unsupported_config_loader_module(name: &str) -> Option<&'static str> {
+    UNSUPPORTED_CONFIG_LOADERS.iter().copied().find(|id| {
+        id.rsplit_once('.').is_some_and(|(_, short)| short == name) || *id == name
+    })
+}
+
 fn validate_storage(storage: &StorageConfig, registry: &ModuleRegistry, path: &str) -> Result<()> {
     let module_path = format!("{path}.module");
     let module = storage
