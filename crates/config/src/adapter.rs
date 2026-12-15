@@ -3319,8 +3319,10 @@ fn parse_site_tls(
 
 /// Parse a `tls { client_auth { ... } }` block into Caddy's canonical
 /// `client_authentication` JSON: `mode`, legacy `trusted_ca_cert`/`trusted_leaf_cert` fields
-/// (file variants are read at adapt time, as Caddy does), and the `trust_pool inline|file`
-/// modules. Unsupported providers/verifiers fail loudly.
+/// (file variants are read at adapt time, as Caddy does), the `trust_pool` module (all eight
+/// `tls.ca_pool.source.*` providers, `combined` recursing through
+/// [`trust_pool_source_json`]), and the accumulating `verifier` modules. Unsupported
+/// providers/verifiers fail loudly.
 fn parse_client_auth_option(
     option: &Directive,
     source: Option<&std::path::Path>,
@@ -3336,6 +3338,7 @@ fn parse_client_auth_option(
     let mut ca_pool: Option<Value> = None;
     let mut saw_legacy_ca = false;
     let mut accept_any_client_cert = false;
+    let mut verifiers: Vec<Value> = Vec::new();
     for sub in &option.block {
         match sub.name.as_str() {
             "mode" => {
@@ -3446,71 +3449,71 @@ fn parse_client_auth_option(
                         "`trust_pool` requires a provider module",
                     ));
                 };
-                ca_pool = Some(match provider.as_str() {
-                    "inline" => {
-                        let mut certs = Vec::new();
-                        for entry in &sub.block {
-                            if entry.name != "trust_der" {
-                                return Err(adapter_error(
-                                    entry.position.clone(),
-                                    format!(
-                                        "`trust_pool inline` option `{}` is not supported by this \
-                                         build",
-                                        entry.name
-                                    ),
-                                ));
-                            }
-                            if entry.args.len() != 1 || !entry.block.is_empty() {
-                                return Err(adapter_error(
-                                    entry.position.clone(),
-                                    "`trust_der` requires exactly one base64 DER value",
-                                ));
-                            }
-                            certs.push(json!(entry.args[0]));
-                        }
-                        json!({"provider": "inline", "trusted_ca_certs": certs})
-                    }
-                    "file" => {
-                        let mut files = Vec::new();
-                        for entry in &sub.block {
-                            if entry.name != "pem_file" {
-                                return Err(adapter_error(
-                                    entry.position.clone(),
-                                    format!(
-                                        "`trust_pool file` option `{}` is not supported by this \
-                                         build",
-                                        entry.name
-                                    ),
-                                ));
-                            }
-                            if entry.args.len() != 1 || !entry.block.is_empty() {
-                                return Err(adapter_error(
-                                    entry.position.clone(),
-                                    "`pem_file` requires exactly one path",
-                                ));
-                            }
-                            files.push(json!(entry.args[0]));
-                        }
-                        json!({"provider": "file", "pem_files": files})
-                    }
+                ca_pool = Some(trust_pool_source_json(
+                    provider,
+                    &sub.args[1..],
+                    &sub.block,
+                    &sub.position,
+                )?);
+            }
+            "verifier" => {
+                let Some(verifier) = sub.args.first() else {
+                    return Err(adapter_error(
+                        sub.position.clone(),
+                        "`verifier` requires a verifier module",
+                    ));
+                };
+                match verifier.as_str() {
+                    "leaf" | "dummy" => {}
                     other => {
                         return Err(adapter_error(
                             sub.position.clone(),
                             format!(
-                                "client-auth trust pool provider `{other}` is not supported by \
-                                 this build (runtime supports `inline` and `file`; tracked as \
-                                 TLS-CLIENT-AUTH)"
+                                "unknown client-auth verifier `{other}`; expected `leaf` or \
+                                 `dummy`"
                             ),
                         ))
                     }
-                });
-            }
-            "verifier" => {
-                return Err(adapter_error(
-                    sub.position.clone(),
-                    "custom client-auth verifiers (`verifier`) are not supported by this build \
-                     (tracked as TLS-CLIENT-AUTH)",
-                ))
+                }
+                let mut loaders: Vec<Value> = Vec::new();
+                if verifier == "leaf" {
+                    // One-liner form: `verifier leaf <loader> <args...>`; the block form nests
+                    // one loader directive per line.
+                    if sub.args.len() > 1 {
+                        if !sub.block.is_empty() {
+                            return Err(adapter_error(
+                                sub.position.clone(),
+                                "`verifier leaf` does not accept both inline loader arguments \
+                                 and a block",
+                            ));
+                        }
+                        loaders.push(leaf_cert_loader_json(
+                            &sub.args[1],
+                            &sub.args[2..],
+                            &[],
+                            &sub.position,
+                        )?);
+                    }
+                    for entry in &sub.block {
+                        loaders.push(leaf_cert_loader_json(
+                            &entry.name,
+                            &entry.args,
+                            &entry.block,
+                            &entry.position,
+                        )?);
+                    }
+                } else if !sub.args[1..].is_empty() || !sub.block.is_empty() {
+                    return Err(adapter_error(
+                        sub.position.clone(),
+                        "`verifier dummy` does not accept any configuration",
+                    ));
+                }
+                let mut verifier_object = Map::new();
+                verifier_object.insert("verifier".to_string(), json!(verifier));
+                if !loaders.is_empty() {
+                    verifier_object.insert("leaf_certs_loaders".to_string(), json!(loaders));
+                }
+                verifiers.push(Value::Object(verifier_object));
             }
             // caddy-rs extension (SEC-MEDIUM D2): emits the JSON `insecure_accept_any_client_cert`
             // acknowledgement. The runtime rejects it under `stock_compat true` (stock Caddy has
@@ -3550,6 +3553,389 @@ fn parse_client_auth_option(
     if let Some(mode) = mode {
         object.insert("mode".to_string(), json!(mode));
     }
+    if !verifiers.is_empty() {
+        object.insert("verifiers".to_string(), json!(verifiers));
+    }
+    Ok(Value::Object(object))
+}
+
+/// Adapt one `tls.ca_pool.source.*` provider into its JSON module object
+/// (`inline_key=provider`), mirroring each oracle module's `UnmarshalCaddyfile`. Shared by the
+/// `trust_pool` subdirective, the nested `source` entries of the `combined` provider, and the
+/// `ca` option of the `http` provider's `tls` block, so `combined` can recurse.
+///
+/// `args` are the tokens following the provider name on the directive line (Caddy appends them
+/// to the module's first option list); `position` is the position of the `trust_pool`/`source`
+/// directive itself.
+fn trust_pool_source_json(
+    provider: &str,
+    args: &[String],
+    block: &[Directive],
+    position: &Position,
+) -> caddy_rs_core::Result<Value> {
+    let mut object = Map::new();
+    object.insert("provider".to_string(), json!(provider));
+    match provider {
+        "inline" => {
+            if !args.is_empty() {
+                return Err(adapter_error(
+                    position.clone(),
+                    "`trust_pool inline` does not accept arguments after the provider name",
+                ));
+            }
+            let mut certs = Vec::new();
+            for entry in block {
+                if entry.name != "trust_der" {
+                    return Err(trust_pool_unknown_option(provider, entry));
+                }
+                if entry.args.len() != 1 || !entry.block.is_empty() {
+                    return Err(adapter_error(
+                        entry.position.clone(),
+                        "`trust_der` requires exactly one base64 DER value",
+                    ));
+                }
+                certs.push(json!(entry.args[0]));
+            }
+            if certs.is_empty() {
+                return Err(adapter_error(
+                    position.clone(),
+                    "`trust_pool inline` requires at least one `trust_der`",
+                ));
+            }
+            object.insert("trusted_ca_certs".to_string(), json!(certs));
+        }
+        "file" => {
+            let mut files: Vec<String> = args.to_vec();
+            for entry in block {
+                if entry.name != "pem_file" {
+                    return Err(trust_pool_unknown_option(provider, entry));
+                }
+                if entry.args.is_empty() || !entry.block.is_empty() {
+                    return Err(adapter_error(
+                        entry.position.clone(),
+                        "`pem_file` requires at least one path",
+                    ));
+                }
+                files.extend(entry.args.iter().cloned());
+            }
+            if files.is_empty() {
+                return Err(adapter_error(
+                    position.clone(),
+                    "`trust_pool file` requires at least one `pem_file`",
+                ));
+            }
+            object.insert("pem_files".to_string(), json!(files));
+        }
+        "pki_root" | "pki_intermediate" => {
+            let mut authorities: Vec<String> = args.to_vec();
+            for entry in block {
+                if entry.name != "authority" {
+                    return Err(trust_pool_unknown_option(provider, entry));
+                }
+                if entry.args.is_empty() || !entry.block.is_empty() {
+                    return Err(adapter_error(
+                        entry.position.clone(),
+                        "`authority` requires at least one authority id",
+                    ));
+                }
+                authorities.extend(entry.args.iter().cloned());
+            }
+            if authorities.is_empty() {
+                return Err(adapter_error(
+                    position.clone(),
+                    format!("`trust_pool {provider}` requires at least one `authority`"),
+                ));
+            }
+            object.insert("authority".to_string(), json!(authorities));
+        }
+        "storage" => {
+            let mut keys: Vec<String> = args.to_vec();
+            let mut storage: Option<Value> = None;
+            for entry in block {
+                match entry.name.as_str() {
+                    "storage" => {
+                        if storage.is_some() {
+                            return Err(adapter_error(
+                                entry.position.clone(),
+                                "storage module already set",
+                            ));
+                        }
+                        if entry.args.len() != 1 {
+                            return Err(adapter_error(
+                                entry.position.clone(),
+                                "`storage` requires exactly one storage module name",
+                            ));
+                        }
+                        storage = Some(storage_module_json(&entry.args[0], &entry.block));
+                    }
+                    "keys" => {
+                        if entry.args.is_empty() || !entry.block.is_empty() {
+                            return Err(adapter_error(
+                                entry.position.clone(),
+                                "`keys` requires at least one storage key path",
+                            ));
+                        }
+                        keys.extend(entry.args.iter().cloned());
+                    }
+                    _ => return Err(trust_pool_unknown_option(provider, entry)),
+                }
+            }
+            if let Some(storage) = storage {
+                object.insert("storage".to_string(), storage);
+            }
+            if !keys.is_empty() {
+                object.insert("pem_keys".to_string(), json!(keys));
+            }
+        }
+        "http" => {
+            let mut endpoints: Vec<String> = args.to_vec();
+            let mut tls: Option<Value> = None;
+            for entry in block {
+                match entry.name.as_str() {
+                    "endpoints" => {
+                        if entry.args.is_empty() || !entry.block.is_empty() {
+                            return Err(adapter_error(
+                                entry.position.clone(),
+                                "`endpoints` requires at least one URL",
+                            ));
+                        }
+                        endpoints.extend(entry.args.iter().cloned());
+                    }
+                    "tls" => {
+                        if tls.is_some() {
+                            return Err(adapter_error(
+                                entry.position.clone(),
+                                "tls block already defined",
+                            ));
+                        }
+                        if !entry.args.is_empty() {
+                            return Err(adapter_error(
+                                entry.position.clone(),
+                                "`tls` does not accept arguments after the directive name",
+                            ));
+                        }
+                        tls = Some(http_tls_config_json(&entry.block)?);
+                    }
+                    _ => return Err(trust_pool_unknown_option(provider, entry)),
+                }
+            }
+            if !endpoints.is_empty() {
+                object.insert("endpoints".to_string(), json!(endpoints));
+            }
+            if let Some(tls) = tls {
+                object.insert("tls".to_string(), tls);
+            }
+        }
+        "system" => {
+            if !args.is_empty() {
+                return Err(adapter_error(
+                    position.clone(),
+                    "`trust_pool system` does not support any configuration",
+                ));
+            }
+            if !block.is_empty() {
+                return Err(adapter_error(
+                    position.clone(),
+                    "system trust pool does not support any configuration",
+                ));
+            }
+        }
+        "combined" => {
+            if !args.is_empty() {
+                return Err(adapter_error(
+                    position.clone(),
+                    "`trust_pool combined` does not accept arguments after the provider name",
+                ));
+            }
+            let mut sources: Vec<Value> = Vec::new();
+            for entry in block {
+                if entry.name != "source" {
+                    return Err(trust_pool_unknown_option(provider, entry));
+                }
+                let Some(source_provider) = entry.args.first() else {
+                    return Err(adapter_error(
+                        entry.position.clone(),
+                        "`source` requires a provider module",
+                    ));
+                };
+                sources.push(trust_pool_source_json(
+                    source_provider,
+                    &entry.args[1..],
+                    &entry.block,
+                    &entry.position,
+                )?);
+            }
+            if sources.is_empty() {
+                return Err(adapter_error(
+                    position.clone(),
+                    "`trust_pool combined` requires at least one `source`",
+                ));
+            }
+            object.insert("sources".to_string(), json!(sources));
+        }
+        other => {
+            return Err(adapter_error(
+                position.clone(),
+                format!(
+                    "unknown client-auth trust pool provider `{other}`; expected inline, file, \
+                     pki_root, pki_intermediate, storage, http, system or combined"
+                ),
+            ))
+        }
+    }
+    Ok(Value::Object(object))
+}
+
+/// Located error for an unrecognized option inside a `trust_pool`/`source` provider block.
+fn trust_pool_unknown_option(provider: &str, entry: &Directive) -> CoreError {
+    adapter_error(
+        entry.position.clone(),
+        format!("unknown option `{}` for `trust_pool {provider}`", entry.name),
+    )
+}
+
+/// Adapt the options of a nested Caddy storage module reference (`storage <module> { ... }`)
+/// into the `caddy.storage.*` module-object shape (`inline_key=module`). Each option becomes a
+/// JSON key holding its argument (a bare marker with no argument becomes `true`).
+fn storage_module_json(module: &str, block: &[Directive]) -> Value {
+    let mut object = Map::new();
+    object.insert("module".to_string(), json!(module));
+    for entry in block {
+        let value = if entry.args.is_empty() {
+            json!(true)
+        } else if entry.args.len() == 1 {
+            json!(entry.args[0])
+        } else {
+            json!(entry.args)
+        };
+        object.insert(entry.name.clone(), value);
+    }
+    Value::Object(object)
+}
+
+/// Adapt the `tls { ... }` block of the `http` CA pool source into the oracle `TLSConfig`
+/// module-object shape. `ca` recurses into [`trust_pool_source_json`]; `handshake_timeout`
+/// marshals as integer nanoseconds like every other `caddy.Duration`.
+fn http_tls_config_json(block: &[Directive]) -> caddy_rs_core::Result<Value> {
+    let mut object = Map::new();
+    for entry in block {
+        match entry.name.as_str() {
+            "ca" => {
+                if entry.args.is_empty() {
+                    return Err(adapter_error(
+                        entry.position.clone(),
+                        "`ca` requires a provider module",
+                    ));
+                }
+                let ca = trust_pool_source_json(
+                    &entry.args[0],
+                    &entry.args[1..],
+                    &entry.block,
+                    &entry.position,
+                )?;
+                object.insert("ca".to_string(), ca);
+            }
+            "insecure_skip_verify" => {
+                if !entry.args.is_empty() || !entry.block.is_empty() {
+                    return Err(adapter_error(
+                        entry.position.clone(),
+                        "`insecure_skip_verify` takes no arguments",
+                    ));
+                }
+                object.insert("insecure_skip_verify".to_string(), json!(true));
+            }
+            "handshake_timeout" => {
+                if entry.args.len() != 1 || !entry.block.is_empty() {
+                    return Err(adapter_error(
+                        entry.position.clone(),
+                        "`handshake_timeout` requires exactly one duration",
+                    ));
+                }
+                let nanos = crate::parser::parse_go_duration_ns(&entry.args[0]).map_err(|reason| {
+                    adapter_error(
+                        entry.position.clone(),
+                        format!("bad timeout value '{}': {reason}", entry.args[0]),
+                    )
+                })?;
+                object.insert("handshake_timeout".to_string(), json!(nanos));
+            }
+            "server_name" => {
+                if entry.args.len() != 1 || !entry.block.is_empty() {
+                    return Err(adapter_error(
+                        entry.position.clone(),
+                        "`server_name` requires exactly one value",
+                    ));
+                }
+                object.insert("server_name".to_string(), json!(entry.args[0]));
+            }
+            "renegotiation" => {
+                if entry.args.len() != 1 || !entry.block.is_empty() {
+                    return Err(adapter_error(
+                        entry.position.clone(),
+                        "`renegotiation` requires exactly one value",
+                    ));
+                }
+                match entry.args[0].as_str() {
+                    "never" | "once" | "freely" => {
+                        object.insert("renegotiation".to_string(), json!(entry.args[0]));
+                    }
+                    other => {
+                        return Err(adapter_error(
+                            entry.position.clone(),
+                            format!("unrecognized renegotiation level: {other}"),
+                        ))
+                    }
+                }
+            }
+            other => {
+                return Err(adapter_error(
+                    entry.position.clone(),
+                    format!("unknown option `{other}` for the `http` trust pool `tls` block"),
+                ))
+            }
+        }
+    }
+    Ok(Value::Object(object))
+}
+
+/// Adapt one `tls.leaf_cert_loader.*` entry of a `verifier leaf` block into its JSON module
+/// object (`inline_key=loader`). The oracle loaders take only positional arguments, which map
+/// onto the JSON keys the runtime's `parse_client_auth_verifiers` expects.
+fn leaf_cert_loader_json(
+    loader: &str,
+    args: &[String],
+    block: &[Directive],
+    position: &Position,
+) -> caddy_rs_core::Result<Value> {
+    let key = match loader {
+        "file" => "files",
+        "folder" => "folders",
+        "pem" | "storage" => "certificates",
+        other => {
+            return Err(adapter_error(
+                position.clone(),
+                format!(
+                    "unknown leaf certificate loader `{other}` inside `verifier leaf`; expected \
+                     file, folder, pem or storage"
+                ),
+            ))
+        }
+    };
+    if args.is_empty() {
+        return Err(adapter_error(
+            position.clone(),
+            format!("`verifier leaf` `{loader}` loader requires at least one value"),
+        ));
+    }
+    if !block.is_empty() {
+        return Err(adapter_error(
+            position.clone(),
+            format!("`verifier leaf` `{loader}` loader does not take a block"),
+        ));
+    }
+    let mut object = Map::new();
+    object.insert("loader".to_string(), json!(loader));
+    object.insert(key.to_string(), json!(args));
     Ok(Value::Object(object))
 }
 

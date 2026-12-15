@@ -1000,15 +1000,18 @@ fn tls_protocols_map_to_runtime_array_and_alpn_matches_caddy() {
 #[test]
 fn tls_advanced_options_fail_loudly() {
     // `ciphers`/`curves` are supported for the runtime subset (see `tests/tls_ciphers.rs`);
-    // client-auth forms that need Caddy's provider modules still fail loudly.
+    // client-auth forms that need Caddy's provider modules still fail loudly. The `verifier
+    // leaf` and `trust_pool combined`/`pki_root`/... loud errors are gone as of
+    // T-IMPL-TLS-CA-POOLS C4: all eight CA pool providers and the leaf/dummy verifiers adapt
+    // (see `tests/client_auth_ca_pool_adapt.rs`); only genuinely unsupported forms remain.
     for (caddyfile, expected) in [
         (
-            "localhost {\n\ttls {\n\t\tclient_auth {\n\t\t\tverifier leaf\n\t\t}\n\t}\n}\n",
-            "TLS-CLIENT-AUTH",
+            "localhost {\n\ttls {\n\t\tclient_auth {\n\t\t\ttrust_pool combined { }\n\t\t}\n\t}\n}\n",
+            "requires at least one `source`",
         ),
         (
-            "localhost {\n\ttls {\n\t\tclient_auth {\n\t\t\ttrust_pool combined { }\n\t\t}\n\t}\n}\n",
-            "provider `combined`",
+            "localhost {\n\ttls {\n\t\tclient_auth {\n\t\t\ttrust_pool pki_root\n\t\t}\n\t}\n}\n",
+            "requires at least one `authority`",
         ),
         (
             "localhost {\n\ttls {\n\t\tclient_auth {\n\t\t\tmode bogus\n\t\t}\n\t}\n}\n",
