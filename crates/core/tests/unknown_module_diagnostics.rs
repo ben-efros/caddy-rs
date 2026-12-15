@@ -864,3 +864,320 @@ fn implemented_auth_positions_still_validate_and_namespaces_do_not_leak() {
     )
     .expect("the short hash key as a provider key must not trip the provider rejection");
 }
+
+// ---- T-REJECT-REMAINING-MODULES: the remaining gap modules ----
+
+/// Shared assertion for the remaining-module loud rejections (T-REJECT-REMAINING-MODULES): a
+/// module-name position carrying one of the unimplemented module ids produces a located
+/// `Error::Unsupported` naming the canonical module id, carrying the located path, the tracking
+/// task, and the `config.unsupported` code.
+fn assert_remaining_module_rejected(error: Error, path: &str, module: &str, task: &str) {
+    let message = error.to_string();
+    assert!(
+        message.contains(module),
+        "error must name the module `{module}`: {message}"
+    );
+    assert!(
+        message.contains(path),
+        "error must carry the located path `{path}` for `{module}`: {message}"
+    );
+    assert!(
+        message.contains(task),
+        "error must name the tracking task `{task}` for `{module}`: {message}"
+    );
+    assert_eq!(
+        error.code(),
+        "config.unsupported",
+        "code must be config.unsupported for `{module}`"
+    );
+}
+
+/// A server with one trusted_proxies value, so the ip source lands in
+/// `apps.http.servers.srv0.trusted_proxies`. `source` is inserted verbatim (string or object) so
+/// both the adapter shape and the upstream inline-module shape can be exercised.
+fn trusted_proxies_server_config(source: serde_json::Value) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {"http": {"servers": {"srv0": {
+            "listen": ["127.0.0.1:0"],
+            "trusted_proxies": {"source": source},
+            "routes": [{"handle": [{"handler": "file_server"}]}]
+        }}}}
+    }))
+    .expect("config decodes")
+}
+
+/// A file_server handler with one precompressed module-map key, so the precompressed module lands
+/// in `apps.http.servers.srv0.routes[0].handle[0].precompressed.<name>`.
+fn file_server_precompressed_config(name: &str) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {"http": {"servers": {"srv0": {
+            "listen": ["127.0.0.1:0"],
+            "routes": [{"handle": [{"handler": "file_server", "precompressed": {name: {}}}]}]
+        }}}}
+    }))
+    .expect("config decodes")
+}
+
+/// A TLS app with a default DNS provider, so the provider lands in `apps.tls.dns.name`.
+fn tls_dns_config(provider: &str) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {
+            "http": {"servers": {"srv0": {
+                "listen": ["127.0.0.1:0"],
+                "routes": [{"handle": [{"handler": "file_server"}]}]
+            }}},
+            "tls": {"dns": {"name": provider}}
+        }
+    }))
+    .expect("config decodes")
+}
+
+/// A TLS app whose automation policy issuer names a DNS challenge provider, so the provider lands
+/// in `apps.tls.automation.policies[0].issuers[0].challenges.dns.provider` (the
+/// `validate_dns_provider` position; shape mirrors the `rejects_unknown_dns_provider_in_issuer_
+/// challenges` unit test in validate.rs).
+fn issuer_dns_provider_config(provider: &str) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {
+            "http": {"servers": {"srv0": {
+                "listen": ["127.0.0.1:0"],
+                "routes": [{"handle": [{"handler": "file_server"}]}]
+            }}},
+            "tls": {"automation": {"policies": [{
+                "issuers": [{"module": "acme", "challenges": {"dns": {"provider": provider}}}]
+            }]}}
+        }
+    }))
+    .expect("config decodes")
+}
+
+/// A config with an admin config-loader `load` value, so the loader lands in `admin.load`.
+fn admin_load_config(loader: serde_json::Value) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true, "load": loader},
+        "apps": {"http": {"servers": {"srv0": {
+            "listen": ["127.0.0.1:0"],
+            "routes": [{"handle": [{"handler": "file_server"}]}]
+        }}}}
+    }))
+    .expect("config decodes")
+}
+
+/// A config with top-level storage naming one module, so the storage module lands in
+/// `storage.module`.
+fn storage_config(module: &str) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true},
+        "storage": {"module": module},
+        "apps": {"http": {"servers": {"srv0": {
+            "listen": ["127.0.0.1:0"],
+            "routes": [{"handle": [{"handler": "file_server"}]}]
+        }}}}
+    }))
+    .expect("config decodes")
+}
+
+/// A config with an extra apps key naming one app module, so the app lands in `apps.<name>`.
+fn apps_extra_config(app: &str) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {
+            app: {"filesystems": []},
+            "http": {"servers": {"srv0": {
+                "listen": ["127.0.0.1:0"],
+                "routes": [{"handle": [{"handler": "file_server"}]}]
+            }}}
+        }
+    }))
+    .expect("config decodes")
+}
+
+#[test]
+fn rejects_loud_ip_source_static() {
+    // Fully qualified string form: the short key `static` is an implemented runtime position
+    // (`crates/proxy/src/trusted_proxies.rs` consumes it natively), so only the fq id rejects.
+    let error = validate(&trusted_proxies_server_config(json!(
+        "http.ip_sources.static"
+    )));
+    assert_remaining_module_rejected(
+        error,
+        "trusted_proxies.source",
+        "http.ip_sources.static",
+        "T-HTTP-167",
+    );
+    // Upstream inline-module object shape with a fully qualified module id.
+    let error = validate(&trusted_proxies_server_config(
+        json!({"module": "http.ip_sources.static"}),
+    ));
+    assert_remaining_module_rejected(
+        error,
+        "trusted_proxies.source",
+        "http.ip_sources.static",
+        "T-HTTP-167",
+    );
+}
+
+#[test]
+fn rejects_loud_precompressed_modules() {
+    for name in [
+        "http.precompressed.br",
+        "http.precompressed.gzip",
+        "http.precompressed.zstd",
+    ] {
+        let error = validate(&file_server_precompressed_config(name));
+        assert_remaining_module_rejected(
+            error,
+            &format!("precompressed.{name}"),
+            name,
+            "T-HTTP-167",
+        );
+    }
+}
+
+#[test]
+fn rejects_loud_dns_provider_mock() {
+    // TLS app default position.
+    for name in ["mock", "dns.providers.mock"] {
+        let error = validate(&tls_dns_config(name));
+        assert_remaining_module_rejected(
+            error,
+            "apps.tls.dns.name",
+            "dns.providers.mock",
+            "T-TLS-102",
+        );
+    }
+    // Issuer-challenge position (validate_dns_provider).
+    for name in ["mock", "dns.providers.mock"] {
+        let error = validate(&issuer_dns_provider_config(name));
+        assert_remaining_module_rejected(
+            error,
+            "policies[0].issuers[0].challenges.dns.provider",
+            "dns.providers.mock",
+            "T-TLS-102",
+        );
+    }
+}
+
+#[test]
+fn rejects_loud_storage_test_blocking() {
+    for name in ["test_blocking", "caddy.storage.test_blocking"] {
+        let error = validate(&storage_config(name));
+        assert_remaining_module_rejected(
+            error,
+            "storage.module",
+            "caddy.storage.test_blocking",
+            "T-CORE-034",
+        );
+    }
+}
+
+#[test]
+fn rejects_loud_config_loader_http() {
+    // String module field.
+    let error = validate(&admin_load_config(json!({"module": "http"})));
+    assert_remaining_module_rejected(
+        error,
+        "admin.load.module",
+        "caddy.config_loaders.http",
+        "T-CORE-034",
+    );
+    // Fully qualified form.
+    let error = validate(&admin_load_config(
+        json!({"module": "caddy.config_loaders.http"}),
+    ));
+    assert_remaining_module_rejected(
+        error,
+        "admin.load.module",
+        "caddy.config_loaders.http",
+        "T-CORE-034",
+    );
+}
+
+#[test]
+fn rejects_loud_filesystems_app() {
+    let error = validate(&apps_extra_config("caddy.filesystems"));
+    assert_remaining_module_rejected(
+        error,
+        "apps.caddy.filesystems",
+        "caddy.filesystems",
+        "T-CORE-034",
+    );
+}
+
+/// Positive control: the new rejections are specific. Implemented positions still validate —
+/// the three short precompressed keys (runtime natives), `cloudflare` as DNS provider,
+/// `file_system` as storage module, trusted_proxies sources naming no gap module (including the
+/// runtime-consumed short `static` in both shapes), and an unknown apps key that is not
+/// `caddy.filesystems` (generic error, not config.unsupported).
+#[test]
+fn implemented_remaining_positions_still_validate_and_namespaces_do_not_leak() {
+    // Short precompressed keys are natives.
+    let config = Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {"http": {"servers": {"srv0": {
+            "listen": ["127.0.0.1:0"],
+            "routes": [{"handle": [{"handler": "file_server",
+                "precompressed": {"gzip": {}, "br": {}, "zstd": {}}}]}]
+        }}}}
+    }))
+    .expect("config decodes");
+    caddy_rs_core::validate_config(&config, &ModuleRegistry::builtin())
+        .expect("short precompressed keys must still validate");
+
+    // Cloudflare DNS provider is the registry native.
+    let config = Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {
+            "http": {"servers": {"srv0": {
+                "listen": ["127.0.0.1:0"],
+                "routes": [{"handle": [{"handler": "file_server"}]}]
+            }}},
+            "tls": {"dns": {"name": "cloudflare"}}
+        }
+    }))
+    .expect("config decodes");
+    caddy_rs_core::validate_config(&config, &ModuleRegistry::builtin())
+        .expect("cloudflare DNS provider must still validate");
+
+    // file_system storage is the registry native.
+    let config = Config::from_value(json!({
+        "admin": {"disabled": true},
+        "storage": {"module": "file_system"},
+        "apps": {"http": {"servers": {"srv0": {
+            "listen": ["127.0.0.1:0"],
+            "routes": [{"handle": [{"handler": "file_server"}]}]
+        }}}}
+    }))
+    .expect("config decodes");
+    caddy_rs_core::validate_config(&config, &ModuleRegistry::builtin())
+        .expect("file_system storage must still validate");
+
+    // A trusted_proxies source naming no gap module stays silent (no registry kind to reject
+    // it), including the runtime-consumed short `static` in both the adapter string shape and
+    // the upstream inline-module object shape.
+    for source in [
+        json!("not_a_gap_source"),
+        json!("static"),
+        json!({"module": "static"}),
+    ] {
+        let config = trusted_proxies_server_config(source);
+        caddy_rs_core::validate_config(&config, &ModuleRegistry::builtin())
+            .expect("non-gap trusted_proxies source must still validate");
+    }
+
+    // An unknown apps key that is not caddy.filesystems keeps the generic error.
+    let error = validate(&apps_extra_config("some.other.app"));
+    assert_eq!(
+        error.code(),
+        "config.invalid",
+        "a non-filesystems unknown app must stay a generic error: {error}"
+    );
+    assert!(
+        !error.to_string().contains("filesystems app module"),
+        "filesystems rejection must not leak into other app keys: {error}"
+    );
+}
