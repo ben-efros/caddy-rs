@@ -1062,6 +1062,47 @@ fn unsupported_tls_module(namespace: &str, name: &str) -> Option<&'static str> {
     })
 }
 
+/// The three `http.authentication.*` auth modules Caddy v2.11.9 registers under
+/// `external/caddy/modules/caddyhttp/caddyauth/` and this build implements nowhere as a
+/// registered module (T-HTTP-167 inventoried all three; every one is marked missing in
+/// `docs/compatibility/FUNCTION-COMPATIBILITY-AUDIT.md`): the two password-hash modules
+/// (`http.authentication.hashes.bcrypt` / `.argon2id`, `bcrypt.go` / `argon2id.go`) and the
+/// HTTP Basic provider (`http.authentication.providers.http_basic`, `basicauth.go`). They are
+/// named in two module-name positions of the `http.handlers.authentication` handler that this
+/// build's config model otherwise accepts silently: the `providers` module map
+/// (`caddyauth.go`, `ProvidersRaw ... namespace=http.authentication.providers`) and each
+/// provider's `hash` field (`basicauth.go`, `HashRaw ... namespace=http.authentication.hashes
+/// inline_key=algorithm`), where the inline key's value names the hash module.
+///
+/// All three short keys are implemented at runtime as natives of the `authentication` handler
+/// (`crates/http/src/auth.rs`, `BasicAuthHandler::from_json` accepts the short `http_basic`
+/// provider key and `parse_algorithm` verifies bcrypt and argon2id hashes natively), so — the
+/// same judgement call the TLS handshake matcher `sni` got — the short keys are implemented
+/// positions and are left alone, while the fully qualified ids still reject: Caddy's own loaders
+/// namespace every position at decode time (`Context.loadModuleMap` prepends the namespace to a
+/// module-map key; `Context.loadModuleInline` prepends it to an `inline_key` value,
+/// `external/caddy/context.go`), so a fully qualified id in either position fails vanilla
+/// Caddy's decode with a generic unknown-module error, and this build's runtime only ever
+/// accepts the short form. Both forms would otherwise be rejected loudly per DIV-0016, but the
+/// short form is the implemented one, so only the fully qualified id names a gap.
+const UNSUPPORTED_AUTH_MODULES: &[&str] = &[
+    "http.authentication.hashes.argon2id",
+    "http.authentication.hashes.bcrypt",
+    "http.authentication.providers.http_basic",
+];
+
+/// The canonical module id when `name` (a fully qualified id; see [`UNSUPPORTED_AUTH_MODULES`]
+/// for why the short keys are implemented positions) names one of the unimplemented auth
+/// modules in `namespace`. Scoping by namespace keeps the ids from leaking across the two
+/// positions: a provider key is only ever matched against `http.authentication.providers` and
+/// a hash algorithm against `http.authentication.hashes`.
+fn unsupported_auth_module(namespace: &str, name: &str) -> Option<&'static str> {
+    UNSUPPORTED_AUTH_MODULES
+        .iter()
+        .copied()
+        .find(|id| id.starts_with(&format!("{namespace}.")) && *id == name)
+}
+
 fn validate_storage(storage: &StorageConfig, registry: &ModuleRegistry, path: &str) -> Result<()> {
     let module_path = format!("{path}.module");
     let module = storage
@@ -1498,7 +1539,58 @@ impl Validator<'_> {
                     }
                 }
             }
+            "authentication" => {
+                self.authentication_handler(object, path)?;
+            }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Loud rejection for the auth modules named inside an `authentication` handler. Caddy
+    /// decodes the handler's `providers` map as a `http.authentication.providers` module map
+    /// keyed by short names (`external/caddy/modules/caddyhttp/caddyauth/caddyauth.go`,
+    /// `ProvidersRaw`), and each provider's `hash` field as a `http.authentication.hashes`
+    /// module with `inline_key=algorithm` (`.../basicauth.go`, `HashRaw`), so the module
+    /// names live at `providers.<key>` and `providers.<key>.hash.algorithm`. The short keys
+    /// `http_basic`, `bcrypt` and `argon2id` are implemented natively by the runtime handler
+    /// (`crates/http/src/auth.rs`) and are left alone — the `sni` judgement call
+    /// ([`UNSUPPORTED_AUTH_MODULES`]); a fully qualified id in either position fails Caddy's
+    /// own decode and is rejected here with a located error and the tracking task, before the
+    /// runtime would demote it to a generic not-implemented error (T-HTTP-167). The provider
+    /// key rejects first, so a fully qualified provider key subsumes any nested `hash` walk,
+    /// exactly like the ECH publisher key. The positions are opaque here, so only the object
+    /// form of `providers` and the string form of `hash.algorithm` are checked; everything
+    /// else fails Caddy's own decode.
+    fn authentication_handler(
+        &mut self,
+        handler: &serde_json::Map<String, Value>,
+        path: &str,
+    ) -> Result<()> {
+        let Some(providers) = handler.get("providers").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        for (name, provider) in providers {
+            if let Some(id) = unsupported_auth_module("http.authentication.providers", name) {
+                return Err(Error::unsupported(
+                    format!("{path}.providers.{name}"),
+                    format!("authentication provider module `{id}`"),
+                    "T-HTTP-167",
+                ));
+            }
+            if let Some(algorithm) = provider
+                .get("hash")
+                .and_then(|hash| hash.get("algorithm"))
+                .and_then(Value::as_str)
+            {
+                if let Some(id) = unsupported_auth_module("http.authentication.hashes", algorithm) {
+                    return Err(Error::unsupported(
+                        format!("{path}.providers.{name}.hash.algorithm"),
+                        format!("password hash module `{id}`"),
+                        "T-HTTP-167",
+                    ));
+                }
+            }
         }
         Ok(())
     }

@@ -685,3 +685,182 @@ fn implemented_tls_positions_still_validate_and_namespaces_do_not_leak() {
         "ECH publisher rejection must not leak into the STEK position: {error}"
     );
 }
+
+/// Shared assertion for the three auth module loud rejections: a module-name position carrying one
+/// of the unimplemented `http.authentication.*` module ids produces a located
+/// `Error::Unsupported` naming the canonical module id, carrying the located path and the
+/// T-HTTP-167 tracking task (T-REJECT-AUTH-MODULES).
+fn assert_auth_module_rejected(error: Error, path: &str, module: &str) {
+    let message = error.to_string();
+    assert!(
+        message.contains(module),
+        "error must name the auth module `{module}`: {message}"
+    );
+    assert!(
+        message.contains(path),
+        "error must carry the located path `{path}` for `{module}`: {message}"
+    );
+    assert!(
+        message.contains("T-HTTP-167"),
+        "error must name the tracking task for `{module}`: {message}"
+    );
+    assert_eq!(
+        error.code(),
+        "config.unsupported",
+        "code must be config.unsupported for `{module}`"
+    );
+}
+
+/// An `authentication` handler whose single provider is keyed by `provider`, so the key lands in
+/// `apps.http.servers.srv0.routes[0].handle[0].providers.<provider>`. The provider value is
+/// opaque to the rejection: Caddy decodes it, this build only rejects the key.
+fn auth_provider_server_config(provider: &str) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {"http": {"servers": {"srv0": {
+            "listen": ["127.0.0.1:0"],
+            "routes": [{"handle": [{
+                "handler": "authentication",
+                "providers": {provider: {"realm": "restricted"}}
+            }]}]
+        }}}}
+    }))
+    .expect("config decodes")
+}
+
+/// An `authentication` handler whose `http_basic` provider names `algorithm` as its hash module,
+/// so the name lands in `apps.http.servers.srv0.routes[0].handle[0].providers.http_basic.hash.algorithm`.
+fn auth_hash_server_config(algorithm: &str) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {"http": {"servers": {"srv0": {
+            "listen": ["127.0.0.1:0"],
+            "routes": [{"handle": [{
+                "handler": "authentication",
+                "providers": {"http_basic": {"hash": {"algorithm": algorithm}}}
+            }]}]
+        }}}}
+    }))
+    .expect("config decodes")
+}
+
+/// The HTTP Basic provider Caddy registers in the `http.authentication.providers` namespace
+/// (external/caddy/modules/caddyhttp/caddyauth/basicauth.go). The runtime handler implements the
+/// short `http_basic` key natively (`crates/http/src/auth.rs`, `BasicAuthHandler::from_json`),
+/// so the short key is a tolerated position (the `sni` judgement call); the fully qualified id
+/// fails Caddy's own decode (`loadModuleMap` namespaces the key) and must be rejected loudly
+/// instead (T-HTTP-167, T-REJECT-AUTH-MODULES).
+#[test]
+fn rejects_loud_provider_http_basic() {
+    let error = validate(&auth_provider_server_config(
+        "http.authentication.providers.http_basic",
+    ));
+    assert_auth_module_rejected(
+        error,
+        "routes[0].handle[0].providers.http.authentication.providers.http_basic",
+        "http.authentication.providers.http_basic",
+    );
+}
+
+/// The bcrypt password hash Caddy registers in the `http.authentication.hashes` namespace
+/// (external/caddy/modules/caddyhttp/caddyauth/bcrypt.go). As with the provider, the runtime
+/// implements the short `bcrypt` algorithm natively, so the fully qualified id — which fails
+/// Caddy's own decode (`loadModuleInline` namespaces the `inline_key` value) — must be rejected
+/// loudly (T-HTTP-167, T-REJECT-AUTH-MODULES).
+#[test]
+fn rejects_loud_hash_bcrypt() {
+    let error = validate(&auth_hash_server_config(
+        "http.authentication.hashes.bcrypt",
+    ));
+    assert_auth_module_rejected(
+        error,
+        "routes[0].handle[0].providers.http_basic.hash.algorithm",
+        "http.authentication.hashes.bcrypt",
+    );
+}
+
+/// The argon2id password hash Caddy registers in the `http.authentication.hashes` namespace
+/// (external/caddy/modules/caddyhttp/caddyauth/argon2id.go), rejected like `bcrypt` above
+/// (T-HTTP-167, T-REJECT-AUTH-MODULES).
+#[test]
+fn rejects_loud_hash_argon2id() {
+    let error = validate(&auth_hash_server_config(
+        "http.authentication.hashes.argon2id",
+    ));
+    assert_auth_module_rejected(
+        error,
+        "routes[0].handle[0].providers.http_basic.hash.algorithm",
+        "http.authentication.hashes.argon2id",
+    );
+}
+
+/// The three short keys are the exception to the rejection: the runtime handler implements all
+/// three as natives — `providers.http_basic` is the provider key `BasicAuthHandler::from_json`
+/// accepts, and `hash.algorithm` `bcrypt`/`argon2id` are the algorithms `parse_algorithm`
+/// verifies natively with the `bcrypt`/`argon2` crates — so an `authentication` handler naming
+/// them must still validate rather than be rejected as a gap module, matching how the runtime
+/// only ever accepts the short form.
+#[test]
+fn tolerates_implemented_auth_positions() {
+    for config in [
+        // Provider key with no `hash`: Caddy's default algorithm is bcrypt.
+        auth_provider_server_config("http_basic"),
+        auth_hash_server_config("bcrypt"),
+        auth_hash_server_config("argon2id"),
+    ] {
+        caddy_rs_core::validate_config(&config, &ModuleRegistry::builtin())
+            .expect("the implemented auth positions must still validate");
+    }
+}
+
+/// Positive control: the rejections are namespace-scoped and specific to the fully qualified
+/// ids. The canonical adapter/fixture shape (`crates/config/tests/fixtures/local/basic_auth.json`
+/// — the `authentication` handler with `providers.http_basic`, accounts, `hash_cache` and a
+/// realm) still validates with both implemented hash algorithms, and the module names do not
+/// leak across namespaces or positions: the fully qualified provider id as a handler name stays
+/// an unknown-module error rather than tripping the provider rejection, and the short hash key
+/// `bcrypt` as a provider key is not over-rejected (only the fully qualified id names a gap).
+#[test]
+fn implemented_auth_positions_still_validate_and_namespaces_do_not_leak() {
+    for algorithm in ["bcrypt", "argon2id"] {
+        let config = Config::from_value(json!({
+            "admin": {"disabled": true},
+            "apps": {"http": {"servers": {"srv0": {
+                "listen": ["127.0.0.1:0"],
+                "routes": [{"handle": [{
+                    "handler": "authentication",
+                    "providers": {"http_basic": {
+                        "accounts": [{"username": "alice", "password": "hash"}],
+                        "hash": {"algorithm": algorithm},
+                        "hash_cache": {},
+                        "realm": "restricted"
+                    }}
+                }]}]
+            }}}}
+        }))
+        .expect("config decodes");
+        caddy_rs_core::validate_config(&config, &ModuleRegistry::builtin())
+            .expect("the canonical auth handler shape must still validate");
+    }
+
+    // The fully qualified provider id as a handler name is an unknown handler module, not an
+    // auth provider reference: it stays a `module.unknown` error.
+    let error = validate(&server_config("http.authentication.providers.http_basic"));
+    assert_eq!(
+        error.code(),
+        "module.unknown",
+        "the fully qualified provider id as a handler name must stay an unknown-module error: {error}"
+    );
+    assert!(
+        !error.to_string().contains("authentication provider module"),
+        "provider rejection must not leak into the handler-name position: {error}"
+    );
+
+    // `bcrypt` is only a hash module short key: as a provider key it is an ordinary provider
+    // key this build's validation leaves to the runtime, not an over-rejection.
+    caddy_rs_core::validate_config(
+        &auth_provider_server_config("bcrypt"),
+        &ModuleRegistry::builtin(),
+    )
+    .expect("the short hash key as a provider key must not trip the provider rejection");
+}
