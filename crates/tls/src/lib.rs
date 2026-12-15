@@ -10,6 +10,7 @@
 
 pub mod acme;
 pub mod automatic_https;
+pub mod ca_pool;
 pub mod certificate;
 pub mod client_auth;
 pub mod cloudflare;
@@ -48,6 +49,7 @@ pub use automatic_https::{
     plan as plan_automatic_https, AutomaticHttpsIssuer, AutomaticHttpsPlan, AutomaticHttpsPolicy,
     AutomaticHttpsProvisioner, AutomaticHttpsRenewals, ProvisionedCertificates, DEFAULT_HTTP_PORT,
 };
+pub use ca_pool::{CaPoolContext, load_ca_pool_source};
 pub use certificate::{renewal_queue, Certificate, CertificateCache, RenewalItem};
 pub use client_auth::{
     chain_anchored_by, client_certificate_infos, ClientCertificateInfo, ClientCertificateInfoError,
