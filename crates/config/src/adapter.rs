@@ -3790,7 +3790,10 @@ fn trust_pool_source_json(
 fn trust_pool_unknown_option(provider: &str, entry: &Directive) -> CoreError {
     adapter_error(
         entry.position.clone(),
-        format!("unknown option `{}` for `trust_pool {provider}`", entry.name),
+        format!(
+            "unknown option `{}` for `trust_pool {provider}`",
+            entry.name
+        ),
     )
 }
 
@@ -3851,12 +3854,13 @@ fn http_tls_config_json(block: &[Directive]) -> caddy_rs_core::Result<Value> {
                         "`handshake_timeout` requires exactly one duration",
                     ));
                 }
-                let nanos = crate::parser::parse_go_duration_ns(&entry.args[0]).map_err(|reason| {
-                    adapter_error(
-                        entry.position.clone(),
-                        format!("bad timeout value '{}': {reason}", entry.args[0]),
-                    )
-                })?;
+                let nanos =
+                    crate::parser::parse_go_duration_ns(&entry.args[0]).map_err(|reason| {
+                        adapter_error(
+                            entry.position.clone(),
+                            format!("bad timeout value '{}': {reason}", entry.args[0]),
+                        )
+                    })?;
                 object.insert("handshake_timeout".to_string(), json!(nanos));
             }
             "server_name" => {

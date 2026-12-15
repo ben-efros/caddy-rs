@@ -21,12 +21,12 @@ pub mod go_duration;
 pub mod internal_ca;
 pub mod issuer;
 mod key_type;
+pub mod leaf_cert_loader;
 pub mod ocsp;
 pub mod pkcs11;
 pub mod propagation;
 pub mod renewal;
 pub mod route53;
-pub mod leaf_cert_loader;
 pub mod s3;
 pub mod sigv4;
 pub mod solver;
@@ -49,7 +49,7 @@ pub use automatic_https::{
     plan as plan_automatic_https, AutomaticHttpsIssuer, AutomaticHttpsPlan, AutomaticHttpsPolicy,
     AutomaticHttpsProvisioner, AutomaticHttpsRenewals, ProvisionedCertificates, DEFAULT_HTTP_PORT,
 };
-pub use ca_pool::{CaPoolContext, load_ca_pool_source};
+pub use ca_pool::{load_ca_pool_source, CaPoolContext};
 pub use certificate::{renewal_queue, Certificate, CertificateCache, RenewalItem};
 pub use client_auth::{
     chain_anchored_by, client_certificate_infos, ClientCertificateInfo, ClientCertificateInfoError,
@@ -76,6 +76,10 @@ pub use issuer::{
     within_renewal_window, AcmeIssuer, AcmeIssuerConfig, CertificateIssuer, InternalIssuer,
     IssuanceRequest, ProductionAcmeIssuer,
 };
+pub use leaf_cert_loader::{
+    certificate_chain_from_pem, FileLoader, FolderLoader, LeafCertificateLoader, PemLoader,
+    StorageLoader,
+};
 pub use ocsp::{
     build_ocsp_request, parse_ocsp_response, staple_for_certificate, verify_ocsp_response,
     DenyOcspTransport, HyperOcspTransport, OcspCertStatus, OcspError, OcspPolicy, OcspRequest,
@@ -100,10 +104,6 @@ pub use solver::{
     dns01_record_name, dns01_txt_value, key_authorization, ChallengeHandle, ChallengeSolver,
     Dns01Solver, Http01Solver, Http01Token, Http01TokenStore, SolverRegistry, TlsAlpn01Solver,
     DNS01_RECORD_PREFIX, HTTP01_PATH_PREFIX,
-};
-pub use leaf_cert_loader::{
-    certificate_chain_from_pem, FileLoader, FolderLoader, LeafCertificateLoader, PemLoader,
-    StorageLoader,
 };
 pub use storage::{
     caddy_certificate_storage_name, caddy_issuer_key, from_config, parse_storage_config,

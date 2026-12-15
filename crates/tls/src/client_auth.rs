@@ -547,13 +547,15 @@ mod tests {
     }
 }
 
-pub use crate::ca_pool::{CaPoolContext, load_ca_pool_source};
+pub use crate::ca_pool::{load_ca_pool_source, CaPoolContext};
 
 // ---------------------------------------------------------------------------------------------
 // Client certificate verifiers (`tls.client_auth.verifier.*`)
 // ---------------------------------------------------------------------------------------------
 
-use super::leaf_cert_loader::{LeafCertificateLoader, FileLoader, FolderLoader, PemLoader, StorageLoader};
+use super::leaf_cert_loader::{
+    FileLoader, FolderLoader, LeafCertificateLoader, PemLoader, StorageLoader,
+};
 
 /// Trait for verifying client certificates, mirroring Caddy's
 /// `ClientCertificateVerifier` interface.
@@ -631,7 +633,10 @@ impl ClientCertificateVerifier for LeafVerifier {
         };
 
         // Check if the presented leaf exactly matches one in the allowlist
-        if !trusted_leafs.iter().any(|trusted| trusted.as_ref() == presented_leaf) {
+        if !trusted_leafs
+            .iter()
+            .any(|trusted| trusted.as_ref() == presented_leaf)
+        {
             return Err(crate::Error::TlsConfig {
                 path: "client_auth".to_string(),
                 message: "presented client certificate not in allowlist".to_string(),
@@ -667,7 +672,9 @@ mod verifier_tests {
     fn dummy_verifier_always_passes() {
         let verifier = DummyVerifier;
         assert!(verifier.verify_client_certificate(&[], &[]).is_ok());
-        assert!(verifier.verify_client_certificate(&[vec![1, 2, 3]], &[]).is_ok());
+        assert!(verifier
+            .verify_client_certificate(&[vec![1, 2, 3]], &[])
+            .is_ok());
     }
 
     #[test]

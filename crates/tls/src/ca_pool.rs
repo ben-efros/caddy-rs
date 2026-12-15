@@ -836,7 +836,9 @@ mod ca_pool_tests {
         let empty = json!({"provider": "combined", "sources": []});
         let error = load_ca_pool_source(&empty, "ca", &context).unwrap_err();
         assert!(
-            error.to_string().contains("no sources specified for combined CA pool"),
+            error
+                .to_string()
+                .contains("no sources specified for combined CA pool"),
             "{error}"
         );
     }

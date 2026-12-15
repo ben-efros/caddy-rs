@@ -47,11 +47,9 @@ impl LeafCertificateLoader for FileLoader {
     fn load_leaf_certificates(&self) -> Result<Vec<CertificateDer<'static>>> {
         let mut certs = Vec::new();
         for path in &self.files {
-            let pem = std::fs::read_to_string(path).map_err(|e| {
-                Error::TlsConfig {
-                    path: path.display().to_string(),
-                    message: format!("cannot read leaf certificate file: {e}"),
-                }
+            let pem = std::fs::read_to_string(path).map_err(|e| Error::TlsConfig {
+                path: path.display().to_string(),
+                message: format!("cannot read leaf certificate file: {e}"),
             })?;
             certs.extend(certificate_chain_from_pem(&pem)?);
         }
@@ -106,12 +104,12 @@ impl LeafCertificateLoader for PemLoader {
     fn load_leaf_certificates(&self) -> Result<Vec<CertificateDer<'static>>> {
         let mut certs = Vec::new();
         for (i, pem) in self.certificates.iter().enumerate() {
-            certs.extend(certificate_chain_from_pem(pem).map_err(|e| {
-                Error::TlsConfig {
+            certs.extend(
+                certificate_chain_from_pem(pem).map_err(|e| Error::TlsConfig {
                     path: format!("certificates[{i}]"),
                     message: format!("PEM leaf certificate loader, cert {i}: {e}"),
-                }
-            })?);
+                })?,
+            );
         }
         Ok(certs)
     }
@@ -161,12 +159,12 @@ impl LeafCertificateLoader for StorageLoader {
                 .build()
                 .map_err(|e| crate::Error::Storage(format!("failed to create runtime: {e}")))?;
 
-            let stored = rt.block_on(cert_store.load(path)).map_err(|e| {
-                crate::Error::TlsConfig {
-                    path: path.clone(),
-                    message: format!("cannot load leaf certificate from storage: {e}"),
-                }
-            })?;
+            let stored =
+                rt.block_on(cert_store.load(path))
+                    .map_err(|e| crate::Error::TlsConfig {
+                        path: path.clone(),
+                        message: format!("cannot load leaf certificate from storage: {e}"),
+                    })?;
 
             let stored = stored.ok_or_else(|| crate::Error::TlsConfig {
                 path: path.clone(),
@@ -199,11 +197,10 @@ pub fn certificate_chain_from_pem(pem: &str) -> Result<Vec<CertificateDer<'stati
         };
 
         // Decode this single PEM block
-        let mut decoder = pem_rfc7468::Decoder::new(block)
-            .map_err(|e| Error::TlsConfig {
-                path: "pem".to_string(),
-                message: format!("PEM decode error: {e}"),
-            })?;
+        let mut decoder = pem_rfc7468::Decoder::new(block).map_err(|e| Error::TlsConfig {
+            path: "pem".to_string(),
+            message: format!("PEM decode error: {e}"),
+        })?;
 
         let label = decoder.type_label().to_string();
         let mut buf = Vec::new();
@@ -267,11 +264,9 @@ fn walk_folder_for_pem(folder: &PathBuf, certs: &mut Vec<CertificateDer<'static>
         if path.is_file() {
             if let Some(ext) = path.extension() {
                 if ext.to_string_lossy().to_lowercase() == "pem" {
-                    let pem = std::fs::read_to_string(path).map_err(|e| {
-                        Error::TlsConfig {
-                            path: path.display().to_string(),
-                            message: format!("cannot read leaf certificate file: {e}"),
-                        }
+                    let pem = std::fs::read_to_string(path).map_err(|e| Error::TlsConfig {
+                        path: path.display().to_string(),
+                        message: format!("cannot read leaf certificate file: {e}"),
                     })?;
                     certs.extend(certificate_chain_from_pem(&pem)?);
                 }
@@ -395,7 +390,9 @@ mod tests {
         };
         let error = loader.load_leaf_certificates().unwrap_err();
         assert!(
-            error.to_string().contains("certificate not found in storage"),
+            error
+                .to_string()
+                .contains("certificate not found in storage"),
             "{error}"
         );
     }

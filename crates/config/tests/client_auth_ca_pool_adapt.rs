@@ -25,21 +25,17 @@ fn client_auth(options: &str) -> Value {
 fn client_auth_error(options: &str) -> String {
     let caddyfile =
         format!("localhost {{\n\ttls {{\n\t\tclient_auth {{\n\t\t\t{options}\n\t\t}}\n\t}}\n}}\n");
-    adapt(&caddyfile)
-        .expect_err("must fail loudly")
-        .to_string()
+    adapt(&caddyfile).expect_err("must fail loudly").to_string()
 }
 
 // ---- the eight trust_pool providers ---------------------------------------------------------
 
 #[test]
 fn trust_pool_inline_emits_trust_der_array() {
-    let ca = client_auth(
-        "trust_pool inline {\n\t\t\ttrust_der AAAA\n\t\t\ttrust_der BBBB\n\t\t}",
-    )
-    .get("ca")
-    .cloned()
-    .expect("ca pool");
+    let ca = client_auth("trust_pool inline {\n\t\t\ttrust_der AAAA\n\t\t\ttrust_der BBBB\n\t\t}")
+        .get("ca")
+        .cloned()
+        .expect("ca pool");
     assert_eq!(
         ca,
         json!({"provider": "inline", "trusted_ca_certs": ["AAAA", "BBBB"]})
@@ -48,12 +44,10 @@ fn trust_pool_inline_emits_trust_der_array() {
 
 #[test]
 fn trust_pool_file_merges_line_args_and_pem_file_entries() {
-    let ca = client_auth(
-        "trust_pool file a.pem {\n\t\t\tpem_file b.pem c.pem\n\t\t}",
-    )
-    .get("ca")
-    .cloned()
-    .expect("ca pool");
+    let ca = client_auth("trust_pool file a.pem {\n\t\t\tpem_file b.pem c.pem\n\t\t}")
+        .get("ca")
+        .cloned()
+        .expect("ca pool");
     assert_eq!(
         ca,
         json!({"provider": "file", "pem_files": ["a.pem", "b.pem", "c.pem"]})
@@ -123,7 +117,10 @@ fn trust_pool_http_emits_endpoints_and_tls_block() {
 
 #[test]
 fn trust_pool_system_takes_no_configuration() {
-    let ca = client_auth("trust_pool system").get("ca").cloned().expect("ca pool");
+    let ca = client_auth("trust_pool system")
+        .get("ca")
+        .cloned()
+        .expect("ca pool");
     assert_eq!(ca, json!({"provider": "system"}));
 }
 
