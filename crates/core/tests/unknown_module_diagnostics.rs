@@ -405,3 +405,283 @@ fn implemented_handlers_still_validate_and_short_keys_are_not_over_rejected() {
         "short key must not trip the admin API rejection: {error}"
     );
 }
+
+/// Shared assertion for the ten TLS module loud rejections: a module-name position carrying one
+/// of the unimplemented `tls.*` module ids produces a located `Error::Unsupported` naming the
+/// canonical module id, carrying the located path and the T-TLS-102 tracking task
+/// (T-REJECT-TLS-MODULES).
+fn assert_tls_module_rejected(error: Error, path: &str, module: &str) {
+    let message = error.to_string();
+    assert!(
+        message.contains(module),
+        "error must name the TLS module `{module}`: {message}"
+    );
+    assert!(
+        message.contains(path),
+        "error must carry the located path `{path}` for `{module}`: {message}"
+    );
+    assert!(
+        message.contains("T-TLS-102"),
+        "error must name the tracking task for `{module}`: {message}"
+    );
+    assert_eq!(
+        error.code(),
+        "config.unsupported",
+        "code must be config.unsupported for `{module}`"
+    );
+}
+
+/// A server whose single connection policy names one handshake matcher, so the matcher key lands
+/// in `apps.http.servers.srv0.tls_connection_policies[0].match.<name>`. The matcher value is
+/// opaque to the rejection: Caddy decodes it, this build only rejects the key.
+fn connection_policy_server_config(matcher: &str) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {"http": {"servers": {"srv0": {
+            "listen": ["127.0.0.1:0"],
+            "tls_connection_policies": [{"match": {matcher: ["example.com"]}}],
+            "routes": [{"handle": [{"handler": "file_server"}]}]
+        }}}}
+    }))
+    .expect("config decodes")
+}
+
+/// A TLS automation policy with one issuer module, so the module lands in
+/// `apps.tls.automation.policies[0].issuers[0].module`.
+fn issuer_policy_config(issuer: &str) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {"tls": {"automation": {"policies": [{
+            "subjects": ["example.com"],
+            "issuers": [{"module": issuer}]
+        }]}}}
+    }))
+    .expect("config decodes")
+}
+
+/// A TLS automation policy with one get-certificate manager, so the manager lands in
+/// `apps.tls.automation.policies[0].get_certificate[0].via`.
+fn manager_policy_config(via: &str) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {"tls": {"automation": {"policies": [{
+            "subjects": ["example.com"],
+            "get_certificate": [{"via": via}]
+        }]}}}
+    }))
+    .expect("config decodes")
+}
+
+/// A TLS app with one session ticket key source, so the provider lands in
+/// `apps.tls.session_tickets.key_source.provider`.
+fn session_ticket_config(provider: &str) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {"tls": {"session_tickets": {"key_source": {"provider": provider}}}}
+    }))
+    .expect("config decodes")
+}
+
+/// A TLS app with ECH publishers, so the publisher lands in
+/// `apps.tls.encrypted_client_hello.publishers.<name>`.
+fn ech_config(publisher: &str) -> Config {
+    Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {"tls": {"encrypted_client_hello": {"publishers": {publisher: {}}}}}
+    }))
+    .expect("config decodes")
+}
+
+/// The five handshake matchers Caddy registers in the `tls.handshake_match` namespace
+/// (external/caddy/modules/caddytls/matchers.go). Four are gap modules and a connection policy
+/// naming one is rejected loudly with the located policy path and tracking task instead of being
+/// accepted silently by the opaque policy model (T-TLS-102, T-REJECT-TLS-MODULES); one test per
+/// module. The fifth, `sni`, is implemented as a builtin by the TLS runtime's connection-policy
+/// parser, so it is tolerated at this position instead (its own test below).
+#[test]
+fn rejects_loud_handshake_match_local_ip() {
+    let error = validate(&connection_policy_server_config("local_ip"));
+    assert_tls_module_rejected(
+        error,
+        "tls_connection_policies[0].match.local_ip",
+        "tls.handshake_match.local_ip",
+    );
+}
+
+#[test]
+fn rejects_loud_handshake_match_not() {
+    // `not` nests further matcher sets, but it is itself a gap module and Caddy's loader fails
+    // at the `not` key before reading the nested sets, so the key-level rejection subsumes it.
+    let error = validate(&connection_policy_server_config("not"));
+    assert_tls_module_rejected(
+        error,
+        "tls_connection_policies[0].match.not",
+        "tls.handshake_match.not",
+    );
+}
+
+#[test]
+fn rejects_loud_handshake_match_remote_ip() {
+    let error = validate(&connection_policy_server_config("remote_ip"));
+    assert_tls_module_rejected(
+        error,
+        "tls_connection_policies[0].match.remote_ip",
+        "tls.handshake_match.remote_ip",
+    );
+}
+
+#[test]
+fn rejects_loud_handshake_match_sni_regexp() {
+    let error = validate(&connection_policy_server_config("sni_regexp"));
+    assert_tls_module_rejected(
+        error,
+        "tls_connection_policies[0].match.sni_regexp",
+        "tls.handshake_match.sni_regexp",
+    );
+}
+
+/// The fifth handshake matcher, `sni`, is the exception to the rejection: the TLS runtime parses
+/// `match.sni` as a builtin for per-connection certificate selection
+/// (`crates/tls/src/tls_server.rs`, `parse_connection_policy`, which accepts only `match.sni` and
+/// rejects every other key), and the Caddyfile adapter emits it for every hostname site, so a
+/// connection policy naming the short `sni` key must still validate rather than be rejected as a
+/// gap module. The fully qualified id is a different story — the runtime only ever accepts the
+/// short form — and is asserted rejected in `rejects_loud_fully_qualified_module_ids_too`.
+#[test]
+fn tolerates_builtin_sni_matcher() {
+    let config = connection_policy_server_config("sni");
+    caddy_rs_core::validate_config(&config, &ModuleRegistry::builtin())
+        .expect("the builtin `match.sni` field must still validate");
+}
+
+/// The two get-certificate managers Caddy registers in the `tls.get_certificate` namespace
+/// (external/caddy/modules/caddytls/automation.go). A policy naming one is rejected loudly with
+/// the located manager path and tracking task (T-TLS-102, T-REJECT-TLS-MODULES).
+#[test]
+fn rejects_loud_get_certificate_http() {
+    let error = validate(&manager_policy_config("http"));
+    assert_tls_module_rejected(error, "get_certificate[0].via", "tls.get_certificate.http");
+}
+
+#[test]
+fn rejects_loud_get_certificate_tailscale() {
+    let error = validate(&manager_policy_config("tailscale"));
+    assert_tls_module_rejected(
+        error,
+        "get_certificate[0].via",
+        "tls.get_certificate.tailscale",
+    );
+}
+
+/// The ZeroSH issuer Caddy registers in the `tls.issuance` namespace. A policy naming it is
+/// rejected loudly instead of demoting to a generic unknown-module error at the registry lookup
+/// (T-TLS-102, T-REJECT-TLS-MODULES).
+#[test]
+fn rejects_loud_issuance_zerossl() {
+    let error = validate(&issuer_policy_config("zerossl"));
+    assert_tls_module_rejected(error, "issuers[0].module", "tls.issuance.zerossl");
+}
+
+/// The distributed STEK provider Caddy registers in the `tls.stek` namespace. A session ticket
+/// configuration naming it is rejected loudly instead of demoting to a generic unknown-module
+/// error at the registry lookup (T-TLS-102, T-REJECT-TLS-MODULES).
+#[test]
+fn rejects_loud_stek_distributed() {
+    let error = validate(&session_ticket_config("distributed"));
+    assert_tls_module_rejected(
+        error,
+        "session_tickets.key_source.provider",
+        "tls.stek.distributed",
+    );
+}
+
+/// The ECH DNS publisher Caddy registers in the `tls.ech.publishers` namespace
+/// (external/caddy/modules/caddytls/ech.go). It is the only upstream module in that namespace,
+/// so a publisher key is rejected loudly (T-TLS-102, T-REJECT-TLS-MODULES).
+#[test]
+fn rejects_loud_ech_publisher_dns() {
+    let error = validate(&ech_config("dns"));
+    assert_tls_module_rejected(
+        error,
+        "encrypted_client_hello.publishers.dns",
+        "tls.ech.publishers.dns",
+    );
+}
+
+/// Caddy's JSON names these modules by short keys only (its loaders namespace every position at
+/// decode time), but a config copied from the module inventory can carry the fully qualified id.
+/// Both forms must fire loudly, in every namespace — one assertion per namespace.
+#[test]
+fn rejects_loud_fully_qualified_module_ids_too() {
+    assert_tls_module_rejected(
+        validate(&connection_policy_server_config("tls.handshake_match.sni")),
+        "tls_connection_policies[0].match.tls.handshake_match.sni",
+        "tls.handshake_match.sni",
+    );
+    assert_tls_module_rejected(
+        validate(&manager_policy_config("tls.get_certificate.http")),
+        "get_certificate[0].via",
+        "tls.get_certificate.http",
+    );
+    assert_tls_module_rejected(
+        validate(&issuer_policy_config("tls.issuance.zerossl")),
+        "issuers[0].module",
+        "tls.issuance.zerossl",
+    );
+    assert_tls_module_rejected(
+        validate(&session_ticket_config("tls.stek.distributed")),
+        "session_tickets.key_source.provider",
+        "tls.stek.distributed",
+    );
+    assert_tls_module_rejected(
+        validate(&ech_config("tls.ech.publishers.dns")),
+        "encrypted_client_hello.publishers.tls.ech.publishers.dns",
+        "tls.ech.publishers.dns",
+    );
+}
+
+/// Positive control: the rejections are namespace-scoped and specific to the ten gap modules.
+/// Implemented positions still validate — `standard` as STEK provider, `acme` as issuer, a
+/// non-gap `via` manager, ECH without a `publishers` key, and connection policies whose `match`
+/// names no gap module — and a short key that only collides with a gap module's name in another
+/// namespace is not over-rejected.
+#[test]
+fn implemented_tls_positions_still_validate_and_namespaces_do_not_leak() {
+    let config = Config::from_value(json!({
+        "admin": {"disabled": true},
+        "apps": {
+            "http": {"servers": {"srv0": {
+                "listen": ["127.0.0.1:0"],
+                "tls_connection_policies": [{
+                    "match": {"not_a_gap_matcher": ["example.com"]}
+                }],
+                "routes": [{"handle": [{"handler": "file_server"}]}]
+            }}},
+            "tls": {
+                "session_tickets": {"key_source": {"provider": "standard"}},
+                "encrypted_client_hello": {"config": "opaque"},
+                "automation": {"policies": [{
+                    "subjects": ["example.com"],
+                    "issuers": [{"module": "acme"}],
+                    "get_certificate": [{"via": "custom"}]
+                }]}
+            }
+        }
+    }))
+    .expect("config decodes");
+    caddy_rs_core::validate_config(&config, &ModuleRegistry::builtin())
+        .expect("implemented TLS positions must still validate");
+
+    // `dns` is only an ECH publisher key: as a session ticket provider it stays an ordinary
+    // unknown-module error rather than tripping the ECH publisher rejection.
+    let error = validate(&session_ticket_config("dns"));
+    assert_eq!(
+        error.code(),
+        "module.unknown",
+        "the short key `dns` must stay an unknown-module error outside its namespace: {error}"
+    );
+    assert!(
+        !error.to_string().contains("ECH publisher module"),
+        "ECH publisher rejection must not leak into the STEK position: {error}"
+    );
+}

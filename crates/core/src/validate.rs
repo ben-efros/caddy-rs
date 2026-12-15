@@ -1014,6 +1014,54 @@ fn require_module_name<'a>(
     })
 }
 
+/// The ten `tls.*` modules Caddy v2.11.9 registers under namespaces this build does not
+/// implement (T-TLS-102 inventoried all ten; every one is marked missing in
+/// `docs/compatibility/FUNCTION-COMPATIBILITY-AUDIT.md`): the five handshake matchers
+/// (`tls.handshake_match.*`, `external/caddy/modules/caddytls/matchers.go`), the two
+/// get-certificate managers (`tls.get_certificate.http` / `.tailscale`,
+/// `external/caddy/modules/caddytls/automation.go`), the ZeroSH issuer
+/// (`tls.issuance.zerossl`), the distributed STEK provider (`tls.stek.distributed`) and the
+/// ECH DNS publisher (`tls.ech.publishers.dns`, `external/caddy/modules/caddytls/ech.go`).
+///
+/// Nine of the ten are rejected wherever they are named. The handshake matcher `sni` is the one
+/// exception at the connection-policy `match` position, where the TLS runtime implements it as a
+/// builtin rather than a registered module (`crates/tls/src/tls_server.rs`,
+/// `parse_connection_policy`): there the short `sni` key is an implemented field and is left
+/// alone, while the fully qualified `tls.handshake_match.sni` is still rejected (see `fn http`).
+///
+/// Caddy namespaces every module-name position at decode time (`Context.loadModuleMap` /
+/// `loadModuleInline`, `external/caddy/context.go`), so a JSON config normally names these
+/// modules by their short key — but a config copied from the module inventory can equally carry
+/// the fully qualified id, and the opaque positions (connection-policy matchers, ECH
+/// publishers) would otherwise accept either form silently. Both forms are therefore rejected
+/// with a located `Error::unsupported` naming the canonical module id and the tracking task,
+/// following the landed admin API rejection (T-OPS-037) and the log-filter rejection
+/// (T-ADMIN-025).
+const UNSUPPORTED_TLS_MODULES: &[&str] = &[
+    "tls.ech.publishers.dns",
+    "tls.get_certificate.http",
+    "tls.get_certificate.tailscale",
+    "tls.handshake_match.local_ip",
+    "tls.handshake_match.not",
+    "tls.handshake_match.remote_ip",
+    "tls.handshake_match.sni",
+    "tls.handshake_match.sni_regexp",
+    "tls.issuance.zerossl",
+    "tls.stek.distributed",
+];
+
+/// The canonical module id when `name` (a short JSON key or a fully qualified id) names one of
+/// the unimplemented TLS modules in `namespace` — e.g. `"sni"` or `"tls.handshake_match.sni"`
+/// for `namespace = "tls.handshake_match"`. Scoping by namespace keeps the short keys from
+/// leaking across positions: `dns` is only an ECH publisher key and `http` only a
+/// get-certificate manager key.
+fn unsupported_tls_module(namespace: &str, name: &str) -> Option<&'static str> {
+    UNSUPPORTED_TLS_MODULES.iter().copied().find(|id| {
+        id.starts_with(&format!("{namespace}."))
+            && (id.rsplit_once('.').is_some_and(|(_, short)| short == name) || *id == name)
+    })
+}
+
 fn validate_storage(storage: &StorageConfig, registry: &ModuleRegistry, path: &str) -> Result<()> {
     let module_path = format!("{path}.module");
     let module = storage
@@ -1144,6 +1192,41 @@ impl Validator<'_> {
                         format!("{server_path}.listen[{index}]"),
                         reason,
                     ));
+                }
+            }
+            // Loud rejection for the TLS handshake matchers (`tls.handshake_match.*`). Caddy
+            // decodes a connection policy's `match` as a `tls.handshake_match` module map
+            // (`external/caddy/modules/caddytls/connpolicy.go`, `MatchersRaw`), keyed by short
+            // names. Four of the five are gap modules this build implements nowhere, so any of
+            // those keys is rejected with a located error and the tracking task (T-TLS-102).
+            // `not` nests further matcher sets, but it is itself a gap module and Caddy's loader
+            // fails at the `not` key before reading the nested sets, so rejecting the key subsumes
+            // the nesting. The fifth, `sni`, is the exception: the TLS runtime parses it as a
+            // builtin (`crates/tls/src/tls_server.rs`, `parse_connection_policy`, which accepts
+            // only `match.sni` and rejects every other key with `TLS-CONN-MATCH`), and the
+            // Caddyfile adapter emits it for every hostname site, so the short `sni` key is an
+            // implemented field, not a gap-module reference, and is left alone — while the fully
+            // qualified `tls.handshake_match.sni` is still rejected, matching the runtime, which
+            // only ever accepts the short form. The policies are opaque here, so only the object
+            // form of `match` is walked; an array or scalar `match` fails Caddy's own decode.
+            if let Some(policies) = &server.tls_connection_policies {
+                for (index, policy) in policies.iter().enumerate() {
+                    let policy_path = format!("{server_path}.tls_connection_policies[{index}]");
+                    let Some(matchers) = policy.get("match").and_then(Value::as_object) else {
+                        continue;
+                    };
+                    for key in matchers.keys() {
+                        if key == "sni" {
+                            continue;
+                        }
+                        if let Some(id) = unsupported_tls_module("tls.handshake_match", key) {
+                            return Err(Error::unsupported(
+                                format!("{policy_path}.match.{key}"),
+                                format!("TLS handshake matcher module `{id}`"),
+                                "T-TLS-102",
+                            ));
+                        }
+                    }
                 }
             }
             if let Some(automatic_https) = &server.automatic_https {
@@ -1583,6 +1666,18 @@ impl Validator<'_> {
                     "session ticket key provider",
                     "provider",
                 )?;
+                // Loud rejection for the distributed STEK provider (`tls.stek.distributed`):
+                // Caddy decodes `provider` as a `tls.stek` module short key
+                // (inline_key=provider), and this build implements only `standard`, so the name
+                // is rejected with a located error and the tracking task before the registry
+                // lookup would demote it to a generic unknown-module error (T-TLS-102).
+                if let Some(id) = unsupported_tls_module("tls.stek", provider) {
+                    return Err(Error::unsupported(
+                        path,
+                        format!("TLS session ticket key provider module `{id}`"),
+                        "T-TLS-102",
+                    ));
+                }
                 if self
                     .registry
                     .get_by_key(ModuleKind::StekProvider, provider)
@@ -1609,6 +1704,27 @@ impl Validator<'_> {
                     name.to_string(),
                     path.to_string(),
                 ));
+            }
+        }
+        if let Some(ech) = &tls.encrypted_client_hello {
+            // Loud rejection for the ECH DNS publisher (`tls.ech.publishers.dns`). Caddy decodes
+            // `publishers` as a `tls.ech.publishers` module map keyed by short names
+            // (`external/caddy/modules/caddytls/ech.go`), and the DNS publisher is the only
+            // upstream module in that namespace, so a key naming it is rejected loudly. The value is
+            // opaque in this build (ECH is experimental), so only the object form is walked; a
+            // non-object `publishers` fails Caddy's own decode, and the nested
+            // `dns.providers` names are a different namespace reached only after the publisher
+            // itself loads, so the publisher key rejects first (T-TLS-102).
+            if let Some(publishers) = ech.get("publishers").and_then(Value::as_object) {
+                for key in publishers.keys() {
+                    if let Some(id) = unsupported_tls_module("tls.ech.publishers", key) {
+                        return Err(Error::unsupported(
+                            format!("apps.tls.encrypted_client_hello.publishers.{key}"),
+                            format!("ECH publisher module `{id}`"),
+                            "T-TLS-102",
+                        ));
+                    }
+                }
             }
         }
         Ok(())
@@ -1939,6 +2055,18 @@ impl Validator<'_> {
                 "TLS issuer",
                 "module",
             )?;
+            // Loud rejection for the ZeroSH issuer (`tls.issuance.zerossl`): Caddy decodes
+            // `issuers[].module` as a `tls.issuance` module short key, and this build implements
+            // only `acme` and `internal` there, so the name is rejected with a located error and
+            // the tracking task before the registry lookup would demote it to a generic
+            // unknown-module error (T-TLS-102).
+            if let Some(id) = unsupported_tls_module("tls.issuance", module) {
+                return Err(Error::unsupported(
+                    module_path,
+                    format!("TLS issuer module `{id}`"),
+                    "T-TLS-102",
+                ));
+            }
             if self
                 .registry
                 .get_by_key(ModuleKind::TlsIssuer, module)
@@ -1954,6 +2082,26 @@ impl Validator<'_> {
                 self.internal_issuer_ca(issuer, &issuer_path)?;
             }
             self.validate_dns_provider(issuer, &issuer_path)?;
+        }
+        // Loud rejection for the get-certificate managers (`tls.get_certificate.http` and
+        // `.tailscale`). Caddy decodes each `get_certificate[].via` as a `tls.get_certificate`
+        // module (`external/caddy/modules/caddytls/automation.go`, `ManagersRaw ...
+        // inline_key=via`), and this build implements neither manager, so a policy naming one is
+        // rejected with a located error and the tracking task (T-TLS-102). The entries are
+        // opaque here, so only the string form of `via` is checked; a missing or non-string
+        // `via` fails Caddy's own decode.
+        if let Some(managers) = &policy.get_certificate {
+            for (index, manager) in managers.iter().enumerate() {
+                if let Some(via) = manager.get("via").and_then(Value::as_str) {
+                    if let Some(id) = unsupported_tls_module("tls.get_certificate", via) {
+                        return Err(Error::unsupported(
+                            format!("{path}.get_certificate[{index}].via"),
+                            format!("get certificate module `{id}`"),
+                            "T-TLS-102",
+                        ));
+                    }
+                }
+            }
         }
         if let Some(storage) = &policy.storage {
             validate_storage(storage, self.registry, &format!("{path}.storage"))?;
@@ -3116,11 +3264,13 @@ mod tests {
         }));
         validate_config(&config, &registry()).expect("internal issuer is exempt");
 
-        // Explicit external managers allow on-demand even for default subjects.
+        // Explicit external managers allow on-demand even for default subjects. The manager name
+        // is opaque to the exemption check; `custom` stands in because the two upstream manager
+        // names (`http`, `tailscale`) are now rejected as gap modules (T-TLS-102).
         let config = tls_config(serde_json::json!({
             "automation": {"policies": [{
                 "on_demand": true,
-                "get_certificate": [{"via": "tailscale"}]
+                "get_certificate": [{"via": "custom"}]
             }]}
         }));
         validate_config(&config, &registry()).expect("explicit managers are exempt");
