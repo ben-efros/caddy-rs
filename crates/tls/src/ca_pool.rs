@@ -805,4 +805,39 @@ mod ca_pool_tests {
         );
         assert!(error.to_string().contains("T-TLS-079"), "{error}");
     }
+
+    #[test]
+    fn combined_sources_concatenate_without_dedup_like_the_oracle() {
+        // Oracle `CombinedCAPool.Provision` (capools.go :849+) adds every source certificate to
+        // one `x509.CertPool` — where duplicates collapse inside the pool — and appends all of
+        // them to `allCerts` unconditionally. caddy-rs mirrors that by concatenating the
+        // per-source certificate lists; the rustls root store does the dedup at verification
+        // time, so a repeated CA must appear once per source here.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ca.pem"), CERT).unwrap();
+        let mut context = default_context();
+        context.storage_root = Some(dir.path().to_path_buf());
+
+        let storage = json!({"provider": "storage", "pem_keys": ["ca.pem"]});
+        let inline = json!({"provider": "inline", "trusted_ca_certs": [base64::engine::general_purpose::STANDARD.encode(certs(CERT)[0].as_ref())]});
+        let file = json!({"provider": "file", "pem_files": [dir.path().join("ca.pem")]});
+        let combined = json!({"provider": "combined", "sources": [storage, inline, file]});
+
+        let merged = load_ca_pool_source(&combined, "ca", &context).unwrap();
+        let one = certs(CERT);
+        assert_eq!(
+            merged,
+            vec![one[0].clone(), one[0].clone(), one[0].clone()],
+            "every source contributes its certificates, duplicates included"
+        );
+
+        // A combined source with an empty `sources` array is the oracle's "no sources specified"
+        // error, located at the combined source itself.
+        let empty = json!({"provider": "combined", "sources": []});
+        let error = load_ca_pool_source(&empty, "ca", &context).unwrap_err();
+        assert!(
+            error.to_string().contains("no sources specified for combined CA pool"),
+            "{error}"
+        );
+    }
 }

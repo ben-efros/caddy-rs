@@ -329,4 +329,74 @@ mod tests {
         let certs = certificate_chain_from_pem(&pem).unwrap();
         assert_eq!(certs.len(), 2);
     }
+
+    #[test]
+    fn certificate_chain_from_pem_rejects_garbage() {
+        let error = certificate_chain_from_pem("not a certificate").unwrap_err();
+        assert!(
+            error.to_string().contains("no CERTIFICATE PEM block found"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn storage_loader_loads_from_file_system_storage() {
+        use crate::storage::{
+            parse_storage_config, CertificateStorage, SelectedStorage, StoredCertificate,
+        };
+
+        const CLIENT_KEY: &str = include_str!("../testdata/client-auth/client.key");
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage_config =
+            serde_json::json!({"module": "file_system", "root": dir.path().to_string_lossy()});
+        let storage = SelectedStorage::from_storage_config(
+            &parse_storage_config(storage_config.clone()).expect("storage config parses"),
+            None,
+        )
+        .expect("file_system storage builds");
+        let cert_store = storage.certificate_storage();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(cert_store.store(
+                "certs/leaf",
+                &StoredCertificate {
+                    certificate_pem: vec![TEST_CERT_PEM.to_string()],
+                    private_key_pem: CLIENT_KEY.to_string(),
+                    token_key: None,
+                    domains: vec!["leaf.example".to_string()],
+                    not_after_unix: 2_000_000_000,
+                    issuer_data: None,
+                    metadata_extra: Default::default(),
+                },
+            ))
+            .expect("certificate stores");
+
+        let loader = StorageLoader {
+            certificates: vec!["certs/leaf".to_string()],
+            storage: Some(storage_config),
+        };
+        let certs = loader
+            .load_leaf_certificates()
+            .expect("storage loader loads the stored certificate");
+        assert!(!certs.is_empty());
+    }
+
+    #[test]
+    fn storage_loader_without_storage_reports_a_missing_key() {
+        // No `storage` config means the in-memory default store, which is empty; the miss must
+        // be a located error naming the key, not a silent empty pool.
+        let loader = StorageLoader {
+            certificates: vec!["certs/missing".to_string()],
+            storage: None,
+        };
+        let error = loader.load_leaf_certificates().unwrap_err();
+        assert!(
+            error.to_string().contains("certificate not found in storage"),
+            "{error}"
+        );
+    }
 }
