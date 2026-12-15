@@ -1578,6 +1578,13 @@ impl SelectedStorage {
     }
 }
 
+/// Parse a storage configuration from a JSON value.
+pub fn parse_storage_config(value: serde_json::Value) -> Result<caddy_rs_core::config::StorageConfig> {
+    let config: caddy_rs_core::config::StorageConfig = serde_json::from_value(value)
+        .map_err(|e| Error::Storage(format!("invalid storage configuration: {e}")))?;
+    Ok(config)
+}
+
 /// Expand Caddy environmental placeholders in a storage root (`{env.VAR}` or `{$VAR}`).
 fn resolve_storage_root(root: &str) -> Result<PathBuf> {
     let mut output = String::with_capacity(root.len());

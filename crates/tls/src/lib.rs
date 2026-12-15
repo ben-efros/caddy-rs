@@ -25,6 +25,7 @@ pub mod pkcs11;
 pub mod propagation;
 pub mod renewal;
 pub mod route53;
+pub mod leaf_cert_loader;
 pub mod s3;
 pub mod sigv4;
 pub mod solver;
@@ -50,6 +51,7 @@ pub use automatic_https::{
 pub use certificate::{renewal_queue, Certificate, CertificateCache, RenewalItem};
 pub use client_auth::{
     chain_anchored_by, client_certificate_infos, ClientCertificateInfo, ClientCertificateInfoError,
+    ClientCertificateVerifier, DummyVerifier, LeafVerifier,
 };
 pub use cloudflare::{
     resolve_env_placeholders, CloudflareConfig, CloudflareProvider, CLOUDFLARE_API_BASE,
@@ -97,9 +99,13 @@ pub use solver::{
     Dns01Solver, Http01Solver, Http01Token, Http01TokenStore, SolverRegistry, TlsAlpn01Solver,
     DNS01_RECORD_PREFIX, HTTP01_PATH_PREFIX,
 };
+pub use leaf_cert_loader::{
+    certificate_chain_from_pem, FileLoader, FolderLoader, LeafCertificateLoader, PemLoader,
+    StorageLoader,
+};
 pub use storage::{
-    caddy_certificate_storage_name, caddy_issuer_key, from_config, CertificateStorage, FileStorage,
-    MemoryStorage, SelectedStorage, StoredCertificate,
+    caddy_certificate_storage_name, caddy_issuer_key, from_config, parse_storage_config,
+    CertificateStorage, FileStorage, MemoryStorage, SelectedStorage, StoredCertificate,
 };
 pub use tls_alpn::{
     AcmeTlsAlpnResolver, TlsAlpn01Challenge, TlsAlpn01TokenStore, ACME_IDENTIFIER_OID,

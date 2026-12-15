@@ -1349,3 +1349,134 @@ mod ca_pool_tests {
         assert!(error.to_string().contains("T-TLS-079"), "{error}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Client certificate verifiers (`tls.client_auth.verifier.*`)
+// ---------------------------------------------------------------------------------------------
+
+use super::leaf_cert_loader::{LeafCertificateLoader, FileLoader, FolderLoader, PemLoader, StorageLoader};
+
+/// Trait for verifying client certificates, mirroring Caddy's
+/// `ClientCertificateVerifier` interface.
+///
+/// The `tls.client_auth.verifier.leaf` module implements this to verify that
+/// the presented client certificate matches an exact leaf certificate in an
+/// allowlist loaded by `tls.leaf_cert_loader.*` modules.
+///
+/// The `tls.client_auth.verifier.dummy` module implements this as a no-op
+/// verifier for testing purposes (always returns Ok).
+pub trait ClientCertificateVerifier: Send + Sync {
+    /// Verify the presented client certificate chain.
+    ///
+    /// `raw_certs` is the raw DER-encoded certificate chain presented by the
+    /// client (leaf first). `verified_chains` is the chain(s) that were
+    /// successfully verified against the configured trust anchors.
+    fn verify_client_certificate(
+        &self,
+        raw_certs: &[Vec<u8>],
+        verified_chains: &[Vec<CertificateDer<'_>>],
+    ) -> crate::Result<()>;
+}
+
+/// `tls.client_auth.verifier.leaf` - Verify client certificates against an exact
+/// leaf certificate allowlist.
+///
+/// The allowlist is built from certificates loaded by `tls.leaf_cert_loader.*`
+/// modules (file, folder, pem, storage). The presented leaf certificate must
+/// exactly match (DER equality) one of the certificates in the allowlist.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+pub struct LeafVerifier {
+    /// List of leaf certificate loaders to build the allowlist from.
+    #[serde(default)]
+    pub leaf_certs_loaders: Vec<LeafCertLoaderConfig>,
+}
+
+/// Configuration for a single leaf certificate loader within the leaf verifier.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "loader")]
+pub enum LeafCertLoaderConfig {
+    #[serde(rename = "file")]
+    File(FileLoader),
+    #[serde(rename = "folder")]
+    Folder(FolderLoader),
+    #[serde(rename = "pem")]
+    Pem(PemLoader),
+    #[serde(rename = "storage")]
+    Storage(StorageLoader),
+}
+
+impl ClientCertificateVerifier for LeafVerifier {
+    fn verify_client_certificate(
+        &self,
+        raw_certs: &[Vec<u8>],
+        _verified_chains: &[Vec<CertificateDer<'_>>],
+    ) -> crate::Result<()> {
+        // Build the allowlist of trusted leaf certificates
+        let mut trusted_leafs = Vec::new();
+        for loader_config in &self.leaf_certs_loaders {
+            let loader: &dyn LeafCertificateLoader = match loader_config {
+                LeafCertLoaderConfig::File(l) => l,
+                LeafCertLoaderConfig::Folder(l) => l,
+                LeafCertLoaderConfig::Pem(l) => l,
+                LeafCertLoaderConfig::Storage(l) => l,
+            };
+            trusted_leafs.extend(loader.load_leaf_certificates()?);
+        }
+
+        // The presented leaf is the first certificate in the chain
+        let Some(presented_leaf) = raw_certs.first() else {
+            return Err(crate::Error::TlsConfig {
+                path: "client_auth".to_string(),
+                message: "no client certificate presented".to_string(),
+            });
+        };
+
+        // Check if the presented leaf exactly matches one in the allowlist
+        if !trusted_leafs.iter().any(|trusted| trusted.as_ref() == presented_leaf) {
+            return Err(crate::Error::TlsConfig {
+                path: "client_auth".to_string(),
+                message: "presented client certificate not in allowlist".to_string(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// `tls.client_auth.verifier.dummy` - No-op verifier for testing.
+///
+/// Always returns Ok regardless of the presented certificate. Used in tests
+/// to bypass client certificate verification.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+pub struct DummyVerifier;
+
+impl ClientCertificateVerifier for DummyVerifier {
+    fn verify_client_certificate(
+        &self,
+        _raw_certs: &[Vec<u8>],
+        _verified_chains: &[Vec<CertificateDer<'_>>],
+    ) -> crate::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod verifier_tests {
+    use super::*;
+
+    #[test]
+    fn dummy_verifier_always_passes() {
+        let verifier = DummyVerifier;
+        assert!(verifier.verify_client_certificate(&[], &[]).is_ok());
+        assert!(verifier.verify_client_certificate(&[vec![1, 2, 3]], &[]).is_ok());
+    }
+
+    #[test]
+    fn leaf_verifier_empty_allowlist_rejects() {
+        let verifier = LeafVerifier::default();
+        let err = verifier
+            .verify_client_certificate(&[vec![1, 2, 3]], &[])
+            .unwrap_err();
+        assert!(err.to_string().contains("not in allowlist"));
+    }
+}

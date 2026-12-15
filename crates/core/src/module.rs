@@ -1013,6 +1013,44 @@ pub const BUILTIN_MODULES: &[Module] = &[
         ModuleKind::TlsCertificateLoader,
         "Load certificate chains from PEM and private keys from PKCS#11 tokens (config schema only; loader blocked on cryptoki)",
     ),
+    // TLS leaf certificate loaders (for client auth verifier allowlist)
+    Module::new(
+        "tls.leaf_cert_loader.file",
+        "file",
+        ModuleKind::Other,
+        "Load leaf certificates from file paths",
+    ),
+    Module::new(
+        "tls.leaf_cert_loader.folder",
+        "folder",
+        ModuleKind::Other,
+        "Load leaf certificates from folders (recursive)",
+    ),
+    Module::new(
+        "tls.leaf_cert_loader.pem",
+        "pem",
+        ModuleKind::Other,
+        "Load leaf certificates from inline PEM blocks",
+    ),
+    Module::new(
+        "tls.leaf_cert_loader.storage",
+        "storage",
+        ModuleKind::Other,
+        "Load leaf certificates from Caddy storage module",
+    ),
+    // TLS client authentication verifiers
+    Module::new(
+        "tls.client_auth.verifier.leaf",
+        "leaf",
+        ModuleKind::Other,
+        "Verify client certificate against leaf certificate allowlist",
+    ),
+    Module::new(
+        "tls.client_auth.verifier.dummy",
+        "dummy",
+        ModuleKind::Other,
+        "Dummy client certificate verifier for testing (always passes)",
+    ),
     // TLS session ticket key providers
     Module::new(
         "tls.stek.standard",
