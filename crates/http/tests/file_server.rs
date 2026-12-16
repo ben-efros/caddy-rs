@@ -188,7 +188,11 @@ async fn browse_breadcrumbs() {
     assert!(body.contains("baz.txt"), "file missing: {}", body);
 }
 
-/// Test symlink in escaped path (ported from browsetplcontext_test.go)
+/// Test symlink in escaped path (ported from browsetplcontext_test.go).
+///
+/// Unix only: the fixture is a symlink, and creating one on Windows needs a privilege (Developer
+/// Mode or an elevated token) that an ordinary test run does not have.
+#[cfg(unix)]
 #[tokio::test]
 async fn browse_symlink_in_escaped_path() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -583,7 +587,14 @@ async fn serve_http_stat_errors() {
             let Outcome::Respond(response) = response else {
                 panic!("expected response")
             };
-            assert_eq!(response.status, StatusCode::FORBIDDEN);
+            // Windows reports a path below a regular file as "path not found", which is a plain 404;
+            // Unix reports ENOTDIR, which this handler turns into 403 (or an error).
+            let expected = if cfg!(windows) {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(response.status, expected);
         }
         Err(e) => {
             // Current behavior: returns error (NotADirectory)
@@ -766,6 +777,16 @@ async fn file_matcher_php_split() {
         let result = handler.handle(req).await;
         // Path below file returns error (NotADirectory)
         match path {
+            // Windows reports a path below a regular file as "path not found" (a 404 response),
+            // Unix as ENOTDIR (an error).
+            #[cfg(windows)]
+            "/index.php/somewhere" => {
+                let Outcome::Respond(response) = result.unwrap() else {
+                    panic!("expected response")
+                };
+                assert_eq!(response.status, StatusCode::NOT_FOUND);
+            }
+            #[cfg(not(windows))]
             "/index.php/somewhere" => {
                 assert!(result.is_err(), "expected error for path below file")
             }
@@ -929,7 +950,12 @@ async fn browse_empty_directory() {
     assert!(body.contains("</ul>"));
 }
 
-/// Test hostile filename escaping
+/// Test hostile filename escaping.
+///
+/// Unix only: `<` and `>` are not legal in Windows file names, so the hostile fixture cannot be
+/// created there (the OS rejects it with `ERROR_INVALID_NAME`), and a name that cannot exist cannot
+/// appear in a listing.
+#[cfg(unix)]
 #[tokio::test]
 async fn browse_hostile_filename_escaping() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -506,23 +506,26 @@ mod tests {
 
     #[test]
     fn paths_use_the_names_each_product_ships() {
+        // Compare as paths, not strings: `Path::join` uses the platform separator, so the string
+        // form is `\data\...` on Windows.
+        use std::path::Path;
         let dbip = GeoIpPaths::dbip("/data");
         assert_eq!(
-            dbip.asn.unwrap().to_str().unwrap(),
-            "/data/dbip-asn-lite.mmdb"
+            dbip.asn.as_deref(),
+            Some(Path::new("/data").join("dbip-asn-lite.mmdb").as_path())
         );
         assert_eq!(
-            dbip.country.unwrap().to_str().unwrap(),
-            "/data/dbip-country-lite.mmdb"
+            dbip.country.as_deref(),
+            Some(Path::new("/data").join("dbip-country-lite.mmdb").as_path())
         );
         let maxmind = GeoIpPaths::maxmind("/data");
         assert_eq!(
-            maxmind.asn.unwrap().to_str().unwrap(),
-            "/data/GeoLite2-ASN.mmdb"
+            maxmind.asn.as_deref(),
+            Some(Path::new("/data").join("GeoLite2-ASN.mmdb").as_path())
         );
         assert_eq!(
-            maxmind.country.unwrap().to_str().unwrap(),
-            "/data/GeoLite2-Country.mmdb"
+            maxmind.country.as_deref(),
+            Some(Path::new("/data").join("GeoLite2-Country.mmdb").as_path())
         );
     }
 }

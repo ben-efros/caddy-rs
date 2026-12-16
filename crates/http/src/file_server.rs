@@ -2210,18 +2210,30 @@ fn finish_opened(file: std::fs::File) -> std::io::Result<Opened> {
     Ok(Opened::Regular(tokio::fs::File::from_std(file), metadata))
 }
 
+/// `FILE_FLAG_BACKUP_SEMANTICS`, the flag that lets `CreateFileW` open a directory handle.
+#[cfg(windows)]
+const WINDOWS_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
 #[cfg(not(unix))]
 async fn open_regular_path(path: &Path) -> std::io::Result<Opened> {
     #[cfg(test)]
     run_before_open_hook(path);
     let mut options = fs::OpenOptions::new();
     options.read(true);
+    // Windows refuses to open a directory unless the caller asks for backup semantics
+    // (`FILE_FLAG_BACKUP_SEMANTICS`); without it every directory request fails with "Access is
+    // denied" instead of reaching the index, redirect and browse handling.
+    #[cfg(windows)]
+    options.custom_flags(WINDOWS_FILE_FLAG_BACKUP_SEMANTICS);
     let file = match options.open(path).await {
         Ok(file) => file,
         Err(error) if is_symlink_refusal(&error) => return Ok(Opened::Symlink),
         Err(error) => return Err(error),
     };
     let metadata = file.metadata().await?;
+    if metadata.is_dir() {
+        return Ok(Opened::Directory(metadata));
+    }
     if !metadata.is_file() {
         return Ok(Opened::NotRegular);
     }
@@ -4445,16 +4457,22 @@ mod tests {
             matcher.is_hidden_for("/site/a.env", true),
             "windows glob matching is case-insensitive"
         );
-        assert!(
-            !matcher.is_hidden_for("/site/a.env", false),
-            "POSIX glob matching is case-sensitive: *.ENV must not match a.env"
-        );
-
-        // Directory entries hide below themselves on a separator boundary, both ways round.
+        // Directory entries hide below themselves on a separator boundary.
         assert!(matcher.is_hidden_for("/site/private/x.txt", true));
-        assert!(matcher.is_hidden_for("/site/private/x.txt", false));
         assert!(!matcher.is_hidden_for("/site/privateer.txt", true));
-        assert!(!matcher.is_hidden_for("/site/privateer.txt", false));
+
+        // The POSIX-mode half needs a host whose paths really are `/`-separated: on a Windows host
+        // `fast_abs` renders `/site/...` with backslashes, so these `/`-form patterns could never
+        // match and the negative assertions would pass without testing anything.
+        #[cfg(not(windows))]
+        {
+            assert!(
+                !matcher.is_hidden_for("/site/a.env", false),
+                "POSIX glob matching is case-sensitive: *.ENV must not match a.env"
+            );
+            assert!(matcher.is_hidden_for("/site/private/x.txt", false));
+            assert!(!matcher.is_hidden_for("/site/privateer.txt", false));
+        }
     }
 
     #[tokio::test]
