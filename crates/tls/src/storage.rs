@@ -705,15 +705,18 @@ pub(crate) fn serialize_certificate_metadata(
 ///   `acme-v02.api.letsencrypt.org-directory`).
 /// * Internal issuer: the CA ID unchanged (`local`, `my-ca`, ...).
 ///
+/// In both cases a `:` becomes `-` (`http://localhost:14000/dir` -> `localhost-14000-dir`). CertMagic
+/// does this on every platform when it builds the path (`KeyBuilder.Safe`), so a CA reached on a
+/// port is stored in the same directory as under Caddy. It also keeps the name valid on Windows,
+/// where `:` is reserved and a directory called `localhost:14000-dir` cannot be created.
+///
 /// This mirrors CertMagic's `ACMEIssuer.IssuerKey` and Caddy's `InternalIssuer.IssuerKey`.
 pub fn caddy_issuer_key(ca: &str) -> String {
-    match ca.find("://") {
-        Some(scheme_end) => {
-            let without_scheme = &ca[scheme_end + 3..];
-            without_scheme.replace('/', "-")
-        }
+    let key = match ca.find("://") {
+        Some(scheme_end) => ca[scheme_end + 3..].replace('/', "-"),
         None => ca.to_string(),
-    }
+    };
+    key.replace(':', "-")
 }
 
 /// Convert a certificate name (possibly a wildcard) to CertMagic's filesystem-safe name.
@@ -1979,10 +1982,17 @@ mod tests {
             caddy_issuer_key("https://acme.zerossl.com/v2/DV90"),
             "acme.zerossl.com-v2-DV90"
         );
+        // A port's colon becomes a hyphen, as in CertMagic's `KeyBuilder.Safe`; a colon cannot
+        // appear in a Windows directory name.
         assert_eq!(
             caddy_issuer_key("http://localhost:14000/dir"),
-            "localhost:14000-dir"
+            "localhost-14000-dir"
         );
+        assert_eq!(
+            caddy_issuer_key("https://127.0.0.1:14000/directory"),
+            "127.0.0.1-14000-directory"
+        );
+        assert!(!caddy_issuer_key("https://[::1]:14000/dir").contains(':'));
         // Internal issuers use the CA ID unchanged.
         assert_eq!(caddy_issuer_key("local"), "local");
         assert_eq!(caddy_issuer_key("my-ca"), "my-ca");
