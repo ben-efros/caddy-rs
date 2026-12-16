@@ -1482,7 +1482,9 @@ fn path_has_glob_meta(pattern: &str) -> bool {
 /// without metacharacters behaves like Go's `Glob`: the path itself when it exists, else nothing.
 fn glob_expand(pattern: &str) -> Vec<String> {
     let absolute = pattern.starts_with('/');
-    let (mut results, body): (Vec<String>, &str) = if absolute {
+    let (mut results, body): (Vec<String>, &str) = if let Some(unc) = windows_unc_prefix(pattern) {
+        (vec![unc.to_string()], &pattern[unc.len()..])
+    } else if absolute {
         (vec!["/".to_string()], &pattern[1..])
     } else if let Some(drive) = windows_drive_prefix(pattern) {
         (vec![drive.to_string()], &pattern[drive.len()..])
@@ -1549,7 +1551,12 @@ fn glob_expand(pattern: &str) -> Vec<String> {
 /// ever resolve. Windows accepts `/` in every filesystem API, so nothing else needs to change.
 /// On other platforms `\` is an ordinary file-name character and the root is left alone.
 fn slash_separated(root: &str) -> std::borrow::Cow<'_, str> {
-    if cfg!(windows) && root.contains('\\') {
+    slash_separated_for(root, cfg!(windows))
+}
+
+/// Testable form of [`slash_separated`]; `windows` selects the Windows behaviour explicitly.
+fn slash_separated_for(root: &str, windows: bool) -> std::borrow::Cow<'_, str> {
+    if windows && root.contains('\\') {
         std::borrow::Cow::Owned(root.replace('\\', "/"))
     } else {
         std::borrow::Cow::Borrowed(root)
@@ -1559,7 +1566,12 @@ fn slash_separated(root: &str) -> std::borrow::Cow<'_, str> {
 /// The inverse of [`slash_separated`] for a path handed back to the configuration, which sees the
 /// platform's own spelling (`C:\site\index.html`). The internal `/` form is only for matching.
 fn native_separators(path: String) -> String {
-    if cfg!(windows) {
+    native_separators_for(path, cfg!(windows))
+}
+
+/// Testable form of [`native_separators`]; `windows` selects the Windows behaviour explicitly.
+fn native_separators_for(path: String, windows: bool) -> String {
+    if windows {
         path.replace('/', "\\")
     } else {
         path
@@ -1568,13 +1580,55 @@ fn native_separators(path: String) -> String {
 
 /// The `X:/` prefix of a `/`-separated Windows drive path, or `None` elsewhere.
 fn windows_drive_prefix(path: &str) -> Option<&str> {
+    windows_drive_prefix_for(path, cfg!(windows))
+}
+
+/// Testable form of [`windows_drive_prefix`]; `windows` selects the Windows behaviour explicitly.
+fn windows_drive_prefix_for(path: &str, windows: bool) -> Option<&str> {
     let bytes = path.as_bytes();
-    (cfg!(windows)
+    (windows
         && bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && bytes[2] == b'/')
         .then(|| &path[..3])
+}
+
+/// The `//host/share/` (or, without a trailing component, `//host/share`) prefix of a
+/// `/`-separated Windows UNC path, or `None` elsewhere. Host and share must both be non-empty, so
+/// `//` and `//host` are not UNC roots.
+fn windows_unc_prefix(path: &str) -> Option<&str> {
+    windows_unc_prefix_for(path, cfg!(windows))
+}
+
+/// Testable form of [`windows_unc_prefix`]; `windows` selects the Windows behaviour explicitly.
+fn windows_unc_prefix_for(path: &str, windows: bool) -> Option<&str> {
+    if !windows {
+        return None;
+    }
+    let rest = path.strip_prefix("//")?;
+    let (host, after_host) = rest.split_once('/')?;
+    if host.is_empty() || after_host.starts_with('/') {
+        return None;
+    }
+    let share_length = after_host.find('/').unwrap_or(after_host.len());
+    if share_length == 0 {
+        return None;
+    }
+    let end = 2 + host.len() + 1 + share_length;
+    // Keep the separator that follows the share so the base is a directory path.
+    Some(if path.len() > end {
+        &path[..=end]
+    } else {
+        path
+    })
+}
+
+/// Whether `path` is a bare Windows drive (`C:`), which names the drive's current directory rather
+/// than its root. Always false elsewhere.
+fn is_bare_windows_drive(path: &str, windows: bool) -> bool {
+    let bytes = path.as_bytes();
+    windows && bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn join_glob_path(base: &str, name: &str) -> String {
@@ -1800,7 +1854,8 @@ fn sanitized_join(root: &str, request_path: &str) -> String {
         return root.to_string();
     }
     let mut full = root.trim_end_matches('/').to_string();
-    if full.is_empty() {
+    // `C:/` trims to `C:`, which Windows reads as the drive's current directory, not its root.
+    if full.is_empty() || is_bare_windows_drive(&full, cfg!(windows)) {
         full.push('/');
     }
     if !relative.is_empty() {
@@ -3339,6 +3394,147 @@ mod tests {
         assert_eq!(response.status, http::StatusCode::IM_A_TEAPOT);
         assert!(response.body.is_empty());
         assert!(response.headers.is_empty());
+    }
+    #[test]
+    fn glob_escaping_uses_classes_on_windows_and_backslashes_elsewhere() {
+        // Windows: `normalized_path` turns `\` into `/` before globbing, so an escape must not rely
+        // on a backslash. Every metacharacter becomes a one-character class instead.
+        assert_eq!(
+            escape_glob_metacharacters_for("a*b[c]?\\d", true),
+            "a[*]b[[]c][?]/d"
+        );
+        // Elsewhere: unchanged from the original behaviour.
+        assert_eq!(
+            escape_glob_metacharacters_for("a*b[c]?\\d", false),
+            "a\\*b\\[c]\\?\\\\d"
+        );
+        assert_eq!(
+            escape_glob_metacharacters_for("plain.txt", true),
+            "plain.txt"
+        );
+    }
+
+    #[test]
+    fn escaped_classes_match_only_the_literal_character() {
+        for (value, name) in [
+            ("a*", "a*"),
+            ("a?.txt", "a?.txt"),
+            ("a[1].txt", "a[1].txt"),
+            ("[a-z].txt", "[a-z].txt"),
+            ("a]*", "a]*"),
+        ] {
+            let escaped = escape_glob_metacharacters_for(value, true);
+            assert!(
+                glob_path_match(&escaped, name),
+                "{escaped} must match {name}"
+            );
+        }
+        // The point of escaping: nothing else matches.
+        assert!(!glob_path_match(
+            &escape_glob_metacharacters_for("a*", true),
+            "a.txt"
+        ));
+        assert!(!glob_path_match(
+            &escape_glob_metacharacters_for("a?.txt", true),
+            "ab.txt"
+        ));
+        assert!(!glob_path_match(
+            &escape_glob_metacharacters_for("[a-z].txt", true),
+            "b.txt"
+        ));
+        assert!(!glob_path_match(
+            &escape_glob_metacharacters_for("a[1].txt", true),
+            "a1.txt"
+        ));
+    }
+
+    #[test]
+    fn windows_roots_are_slash_separated_and_come_back_native() {
+        assert_eq!(slash_separated_for("C:\\site\\www", true), "C:/site/www");
+        assert_eq!(slash_separated_for("//srv/share", true), "//srv/share");
+        // A backslash is an ordinary file-name byte off Windows.
+        assert_eq!(slash_separated_for("/srv/a\\b", false), "/srv/a\\b");
+        assert_eq!(
+            native_separators_for("C:/site/www/a.txt".to_string(), true),
+            "C:\\site\\www\\a.txt"
+        );
+        assert_eq!(
+            native_separators_for("/srv/a.txt".to_string(), false),
+            "/srv/a.txt"
+        );
+    }
+
+    #[test]
+    fn drive_and_unc_prefixes_are_recognised_only_on_windows() {
+        assert_eq!(windows_drive_prefix_for("C:/site/a", true), Some("C:/"));
+        assert_eq!(windows_drive_prefix_for("c:/", true), Some("c:/"));
+        assert_eq!(windows_drive_prefix_for("C:", true), None);
+        assert_eq!(windows_drive_prefix_for("C:site", true), None);
+        assert_eq!(windows_drive_prefix_for("\u{e9}:/x", true), None);
+        assert_eq!(windows_drive_prefix_for("C:/site", false), None);
+
+        assert_eq!(
+            windows_unc_prefix_for("//srv/share/dir/f", true),
+            Some("//srv/share/")
+        );
+        assert_eq!(
+            windows_unc_prefix_for("//srv/share", true),
+            Some("//srv/share")
+        );
+        assert_eq!(
+            windows_unc_prefix_for("//srv/share/", true),
+            Some("//srv/share/")
+        );
+        for not_unc in ["//", "//srv", "//srv/", "///x/y", "/srv/share", "srv/share"] {
+            assert_eq!(windows_unc_prefix_for(not_unc, true), None, "{not_unc}");
+        }
+        assert_eq!(windows_unc_prefix_for("//srv/share/x", false), None);
+
+        assert!(is_bare_windows_drive("C:", true));
+        assert!(!is_bare_windows_drive("C:", false));
+        assert!(!is_bare_windows_drive("C:/", true));
+        assert!(!is_bare_windows_drive("/", true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_root_keeps_its_separator_when_joined() {
+        assert_eq!(sanitized_join("C:/", "/"), "C:/");
+        assert_eq!(sanitized_join("C:/", "/Windows"), "C:/Windows");
+        assert_eq!(sanitized_join("//srv/share", "/a/b"), "//srv/share/a/b");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_request_value_cannot_become_a_glob_under_a_windows_root() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("a.txt"), b"x").unwrap();
+        std::fs::write(directory.path().join("ab.txt"), b"x").unwrap();
+        std::fs::write(directory.path().join("a[1].txt"), b"x").unwrap();
+        let matcher = file_matcher(serde_json::json!({
+            "root": directory.path().to_string_lossy(),
+            "try_files": ["{http.vars.attempt}"]
+        }));
+        for hostile in ["/a*", "/a?.txt", "/[a-b].txt", "/a[0-9].txt", "/*", "/a\\*"] {
+            let mut request = file_request("/anything", directory.path());
+            request
+                .vars
+                .insert("attempt".to_string(), hostile.to_string());
+            assert!(!matcher.matches(&request), "{hostile} must stay literal");
+        }
+        // A literal name containing metacharacters still resolves to exactly that file.
+        let mut request = file_request("/anything", directory.path());
+        request
+            .vars
+            .insert("attempt".to_string(), "/a[1].txt".to_string());
+        assert!(matcher.matches_mut(&mut request));
+        assert_eq!(
+            request
+                .vars
+                .get("matchers.file.absolute")
+                .map(String::as_str),
+            Some(directory.path().join("a[1].txt").to_string_lossy().as_ref())
+        );
     }
 }
 
