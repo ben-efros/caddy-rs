@@ -33,6 +33,8 @@ tokio = { workspace = true }
 # the same mechanism `axum-test` used -- and covers exactly the API surface the suite calls.
 # Adding it back reintroduces the advisory.
 http-body-util = { workspace = true }
+# Asserts that secrets are private on Windows, where there are no mode bits.
+caddy-rs-fsperm = { path = "../../../crates/fsperm" }
 tempfile = { workspace = true }
 # `ServiceExt::oneshot`, used by the harness to drive the router in-process.
 tower = { version = "0.5", features = ["util"] }

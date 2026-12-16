@@ -243,7 +243,18 @@ async fn restrict_key_permissions(path: &std::path::Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        // Windows has no mode bits: replace the access list with the protected owner/SYSTEM/
+        // Administrators one, for the key and the directory that holds it.
+        let key = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            caddy_rs_fsperm::restrict_file(&key)?;
+            if let Some(directory) = key.parent() {
+                caddy_rs_fsperm::restrict_dir(directory)?;
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(|error| Error::Issuer(error.to_string()))??;
     }
     Ok(())
 }

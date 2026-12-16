@@ -40,11 +40,20 @@ version = "0.1.0-trial.8"
 dependencies = [
  "async-trait",
  "base64",
+ "caddy-rs-fsperm",
  "regex",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "caddy-rs-fsperm"
+version = "0.1.0-trial.8"
+dependencies = [
+ "libc",
+ "windows-sys",
 ]
 
 [[package]]

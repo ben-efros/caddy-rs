@@ -8,3 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+caddy-rs-fsperm = { path = "../fsperm" }

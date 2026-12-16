@@ -2299,6 +2299,8 @@ impl AcmeStorage for FileStorage {
     async fn store(&self, key: &str, value: &[u8]) -> Result<()> {
         let path = storage_path(self.root(), key)?;
         if let Some(parent) = path.parent() {
+            #[cfg(not(unix))]
+            crate::storage::create_private_directories(parent).await?;
             let mut root_builder = fs::DirBuilder::new();
             root_builder.recursive(true);
             #[cfg(unix)]
@@ -2374,13 +2376,9 @@ impl AcmeStorage for FileStorage {
             TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let temporary = path.with_file_name(temporary_name);
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
         // Opening exclusively means a failure here names a file this call did not create, so it is
         // never removed; only a temporary this call made is cleaned up on a later error.
-        let mut file = options.open(&temporary).await?;
+        let mut file = crate::storage::create_new_private_file(&temporary).await?;
         let mut renamed = false;
         let written = async {
             tokio::io::AsyncWriteExt::write_all(&mut file, value).await?;

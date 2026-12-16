@@ -781,14 +781,7 @@ async fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
         .as_nanos();
     let counter = TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_file_name(format!(".{file_name}.{nonce}.{counter}.tmp"));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = match options.open(&temporary).await {
+    let mut file = match create_new_private_file(&temporary).await {
         Ok(file) => file,
         Err(error) => return Err(Error::Io(error)),
     };
@@ -904,8 +897,41 @@ async fn verify_private_key_load_path(root: &Path, key_path: &Path) -> Result<()
     Ok(())
 }
 
+/// Exclusively create `path` readable only by its owner: mode 0600 on Unix, a protected
+/// owner/SYSTEM/Administrators DACL on Windows (which has no mode bits and otherwise inherits the
+/// parent's access list, often granting every local user read access).
+pub(crate) async fn create_new_private_file(path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        options.mode(0o600);
+        options.open(path).await
+    }
+    #[cfg(not(unix))]
+    {
+        let path = path.to_path_buf();
+        let file =
+            tokio::task::spawn_blocking(move || caddy_rs_fsperm::create_new_file_private(&path))
+                .await
+                .map_err(std::io::Error::other)??;
+        Ok(fs::File::from_std(file))
+    }
+}
+
+/// Create `directory` (and missing parents) owner-only on platforms without mode bits.
+#[cfg(not(unix))]
+pub(crate) async fn create_private_directories(directory: &Path) -> std::io::Result<()> {
+    let directory = directory.to_path_buf();
+    tokio::task::spawn_blocking(move || caddy_rs_fsperm::create_dir_all_private(&directory))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 /// Create private directories owner-only, tightening existing key-containing directories.
 async fn ensure_private_directory(root: &Path, directory: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    create_private_directories(directory).await?;
     let mut root_builder = fs::DirBuilder::new();
     root_builder.recursive(true);
     #[cfg(unix)]
@@ -1028,13 +1054,7 @@ async fn atomic_write_private_key(
         std::process::id()
     ));
 
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary).await?;
+    let mut file = create_new_private_file(&temporary).await?;
     #[cfg(all(test, unix))]
     {
         use std::os::unix::fs::PermissionsExt;
