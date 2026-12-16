@@ -606,6 +606,7 @@ impl FileMatcher {
         let Some((before_split, remainder)) = self.clean_split(pattern, &expanded) else {
             return Vec::new();
         };
+        let root = &*slash_separated(root);
         let fullpath = sanitized_join(root, &before_split);
         let trailing = fullpath.ends_with('/');
         let glob_pattern = if trailing {
@@ -656,6 +657,7 @@ impl FileMatcher {
     ) -> Option<FileCandidate> {
         let expanded = expand_placeholders_raw(request, pattern);
         let (before_split, remainder) = self.clean_split(pattern, &expanded)?;
+        let root = &*slash_separated(root);
         let fullpath = sanitized_join(root, &before_split);
         let relative = fullpath
             .strip_prefix(root)
@@ -799,7 +801,7 @@ impl Matcher for FileMatcher {
         );
         vars.insert(
             "matchers.file.absolute".to_string(),
-            selected.candidate.fullpath,
+            native_separators(selected.candidate.fullpath),
         );
         vars.insert(
             "matchers.file.remainder".to_string(),
@@ -1425,12 +1427,33 @@ fn expand_placeholders_raw(request: &Request, pattern: &str) -> String {
 }
 
 fn escape_glob_metacharacters(value: &str) -> String {
+    escape_glob_metacharacters_for(value, cfg!(windows))
+}
+
+/// Testable form of [`escape_glob_metacharacters`]; `windows` selects the Windows spelling.
+///
+/// Elsewhere a backslash escapes the next character. On Windows `normalized_path` turns every
+/// `\` into a `/` before the pattern is globbed (a decoded backslash is a separator there), which
+/// would silently delete such an escape and let a request-controlled `*` or `?` act as a live
+/// glob. A one-character class (`[*]`) means the same thing and survives that rewrite. The value
+/// cannot contain a backslash at this point on Windows, but if it did it is a separator too, so it
+/// is emitted as one.
+fn escape_glob_metacharacters_for(value: &str, windows: bool) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
-        if matches!(character, '*' | '[' | '?' | '\\') {
-            escaped.push('\\');
+        match (windows, character) {
+            (true, '*' | '[' | '?') => {
+                escaped.push('[');
+                escaped.push(character);
+                escaped.push(']');
+            }
+            (true, '\\') => escaped.push('/'),
+            (false, '*' | '[' | '?' | '\\') => {
+                escaped.push('\\');
+                escaped.push(character);
+            }
+            _ => escaped.push(character),
         }
-        escaped.push(character);
     }
     escaped
 }
@@ -1461,6 +1484,8 @@ fn glob_expand(pattern: &str) -> Vec<String> {
     let absolute = pattern.starts_with('/');
     let (mut results, body): (Vec<String>, &str) = if absolute {
         (vec!["/".to_string()], &pattern[1..])
+    } else if let Some(drive) = windows_drive_prefix(pattern) {
+        (vec![drive.to_string()], &pattern[drive.len()..])
     } else if let Some(rest) = pattern.strip_prefix("./") {
         (vec!["./".to_string()], rest)
     } else {
@@ -1515,6 +1540,41 @@ fn glob_expand(pattern: &str) -> Vec<String> {
     // Go's Glob uses Lstat for literal patterns and only returns names that exist.
     results.retain(|path| std::fs::symlink_metadata(path).is_ok());
     results
+}
+
+/// The root `/`-separated, which is the only separator the matcher's path strings use.
+///
+/// A Windows root (`C:\Users\site`) otherwise reaches the glob code with its backslashes read
+/// as glob escapes and without the leading `/` that marks a path absolute, so no candidate would
+/// ever resolve. Windows accepts `/` in every filesystem API, so nothing else needs to change.
+/// On other platforms `\` is an ordinary file-name character and the root is left alone.
+fn slash_separated(root: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) && root.contains('\\') {
+        std::borrow::Cow::Owned(root.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(root)
+    }
+}
+
+/// The inverse of [`slash_separated`] for a path handed back to the configuration, which sees the
+/// platform's own spelling (`C:\site\index.html`). The internal `/` form is only for matching.
+fn native_separators(path: String) -> String {
+    if cfg!(windows) {
+        path.replace('/', "\\")
+    } else {
+        path
+    }
+}
+
+/// The `X:/` prefix of a `/`-separated Windows drive path, or `None` elsewhere.
+fn windows_drive_prefix(path: &str) -> Option<&str> {
+    let bytes = path.as_bytes();
+    (cfg!(windows)
+        && bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'/')
+        .then(|| &path[..3])
 }
 
 fn join_glob_path(base: &str, name: &str) -> String {
@@ -2790,7 +2850,8 @@ mod tests {
             Some(
                 nested
                     .path()
-                    .join("site/index.html")
+                    .join("site")
+                    .join("index.html")
                     .to_string_lossy()
                     .as_ref()
             )
