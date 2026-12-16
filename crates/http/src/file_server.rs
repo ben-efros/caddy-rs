@@ -2462,6 +2462,9 @@ async fn browse_html(
             };
             names.push((name, is_dir, symlink_target, modified));
         }
+        // The race window the re-check closes is exactly here, so the test hook runs here.
+        #[cfg(test)]
+        run_before_browse_open_hook(root);
         if path_contains_symlink(root, site_root).await? {
             return Ok(None);
         }
@@ -3029,6 +3032,34 @@ mod tests {
             .lock()
             .unwrap()
             .push((path, std::sync::Arc::new(hook)));
+    }
+
+    /// The Windows listing is by path, so a directory swapped for a junction while its entries are
+    /// being read must be caught by the re-check that follows the read.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn browse_directory_swapped_for_a_junction_during_the_listing_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"TOP SECRET").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("public.txt"), b"public").unwrap();
+        let target = nested.clone();
+        let outside_path = outside.path().to_path_buf();
+        install_browse_open_hook(nested.clone(), move || {
+            std::fs::rename(&target, target.with_file_name("nested-old")).unwrap();
+            make_junction(&target, &outside_path);
+        });
+
+        let handler = configured_handler(dir.path(), serde_json::json!({"browse": true}));
+        let response = respond(&handler, make_request(Method::GET, "/nested/")).await;
+        let body = String::from_utf8_lossy(&response.body);
+        assert!(
+            !body.contains("secret.txt") && !body.contains("TOP SECRET"),
+            "browse listed outside entries: {body}"
+        );
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
     }
 
     #[cfg(unix)]
