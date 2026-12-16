@@ -725,6 +725,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "pem-rfc7468",
  "percent-encoding",
  "quick-xml",
  "rand 0.8.8",
@@ -744,6 +745,7 @@ dependencies = [
  "tokio-rustls",
  "tower-service",
  "tracing",
+ "walkdir",
 ]
 
 [[package]]

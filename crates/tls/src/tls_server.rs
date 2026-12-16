@@ -323,7 +323,7 @@ pub struct TlsServerOptions {
     /// Trust anchors used to verify client certificates (`client_authentication.ca` /
     /// deprecated PEM fields). Parsed eagerly so invalid pools fail the configuration.
     pub client_auth_roots: Vec<CertificateDer<'static>>,
-    /// Client leaf certificates accepted by exact DER equality (`trusted_leaf_certs` /
+    /// Client leaf certificates accepted by exact DER equality (`verifiers` with `leaf_certs_loaders` /
     /// `trusted_leaf_cert_file`). When non-empty the presented leaf must be in this list in
     /// addition to any chain verification.
     pub client_auth_leaf_certs: Vec<CertificateDer<'static>>,
@@ -2387,13 +2387,22 @@ struct ParsedClientAuthentication {
     mode: ClientAuthMode,
     roots: Vec<CertificateDer<'static>>,
     leaf_certs: Vec<CertificateDer<'static>>,
+    /// Parsed client auth verifiers (leaf/dummy). Used to build the allowlist at runtime.
+    verifiers: Vec<ClientAuthVerifierConfig>,
+}
+
+/// Configuration for a client auth verifier module.
+#[derive(Debug, Clone)]
+enum ClientAuthVerifierConfig {
+    Leaf(crate::client_auth::LeafVerifier),
+    Dummy(crate::client_auth::DummyVerifier),
 }
 
 /// Parse Caddy's `tls_connection_policies[].client_authentication`.
 ///
 /// Supports the `ca` module (`tls.ca_pool.source.inline` / `tls.ca_pool.source.file`), the
 /// deprecated direct trust fields (`trusted_ca_certs`, `trusted_ca_certs_pem_files`,
-/// `trusted_leaf_certs`) and the task-facing aliases (`trusted_ca_pool`, `trusted_ca_pem_files`,
+/// `verifiers` with `leaf_certs_loaders`) and the task-facing aliases (`trusted_ca_pool`, `trusted_ca_pem_files`,
 /// `trusted_leaf_cert_file`). Unsupported verifier modules and unknown fields fail loudly.
 ///
 /// `mode: request` / `mode: require` ask for a client certificate but never validate it (stock
@@ -2458,7 +2467,7 @@ fn parse_client_authentication(
                     .extend(parse_client_auth_pem_files(field, &path)?);
             }
             "verifiers" => {
-                parse_client_auth_verifiers(field, &path, &mut parsed.leaf_certs)?;
+                parse_client_auth_verifiers(field, &path, &mut parsed)?;
             }
             ACCEPT_ANY_CLIENT_CERT_FIELD => {
                 if stock_compat {
@@ -2504,7 +2513,11 @@ fn parse_client_authentication(
             ),
         });
     }
-    if unverified_mode && parsed.leaf_certs.is_empty() && !accept_any_acknowledged && !stock_compat
+    if unverified_mode
+        && parsed.leaf_certs.is_empty()
+        && parsed.verifiers.is_empty()
+        && !accept_any_acknowledged
+        && !stock_compat
     {
         let hint = if parsed.roots.is_empty() {
             String::new()
@@ -2518,7 +2531,7 @@ fn parse_client_authentication(
             message: format!(
                 "mode `{}` accepts ANY client certificate without validating its chain (no \
                  trusted leaf certificates are configured){hint}. Use `require_and_verify`, pin \
-                 `trusted_leaf_certs`, or set `{ACCEPT_ANY_CLIENT_CERT_FIELD}: true` to \
+                 `verifiers` with `leaf_certs_loaders`, or set `{ACCEPT_ANY_CLIENT_CERT_FIELD}: true` to \
                  acknowledge this explicitly (stock Caddy behaviour is restored by `stock_compat \
                  true`)",
                 if mode == Some(ClientAuthMode::Request) {
@@ -2529,31 +2542,51 @@ fn parse_client_authentication(
             ),
         });
     }
-    let actionable = mode.is_some() || !parsed.roots.is_empty() || !parsed.leaf_certs.is_empty();
+    // Load leaf certificates from verifiers into leaf_certs for backward compatibility
+    for verifier in &parsed.verifiers {
+        if let ClientAuthVerifierConfig::Leaf(leaf_verifier) = verifier {
+            for loader_config in &leaf_verifier.leaf_certs_loaders {
+                let loader: &dyn crate::leaf_cert_loader::LeafCertificateLoader =
+                    match loader_config {
+                        crate::client_auth::LeafCertLoaderConfig::File(l) => l,
+                        crate::client_auth::LeafCertLoaderConfig::Folder(l) => l,
+                        crate::client_auth::LeafCertLoaderConfig::Pem(l) => l,
+                        crate::client_auth::LeafCertLoaderConfig::Storage(l) => l,
+                    };
+                parsed.leaf_certs.extend(loader.load_leaf_certificates()?);
+            }
+        }
+    }
+
+    let actionable = mode.is_some()
+        || !parsed.roots.is_empty()
+        || !parsed.leaf_certs.is_empty()
+        || !parsed.verifiers.is_empty();
     if !actionable {
         parsed.mode = ClientAuthMode::None;
         return Ok(parsed);
     }
     // Caddy's default: require_and_verify when a trust pool/leaf list is provided, otherwise
     // require. Explicit `mode` always wins.
-    parsed.mode = mode.unwrap_or(if parsed.roots.is_empty() && parsed.leaf_certs.is_empty() {
-        ClientAuthMode::Require
-    } else {
-        ClientAuthMode::RequireAndVerify
-    });
+    parsed.mode = mode.unwrap_or(
+        if parsed.roots.is_empty() && parsed.leaf_certs.is_empty() && parsed.verifiers.is_empty() {
+            ClientAuthMode::Require
+        } else {
+            ClientAuthMode::RequireAndVerify
+        },
+    );
     Ok(parsed)
 }
 
 /// Parse Caddy's `client_authentication.verifiers` modules.
 ///
-/// Caddy v2.11.9 registers only `tls.client_auth.verifier.leaf`, which enforces an exact leaf
-/// allowlist loaded by `tls.leaf_cert_loader.pem` / `.file` loaders. The allowlist is merged into
-/// the same exact-DER leaf list this crate already enforces after chain verification. Other
-/// verifier modules (for example custom CRL/OCSP verifiers) fail loudly.
+/// Caddy v2.11.9 registers `tls.client_auth.verifier.leaf` (enforces exact leaf allowlist
+/// loaded by `tls.leaf_cert_loader.*` modules) and `tls.client_auth.verifier.dummy` (no-op
+/// for testing). Other verifier modules fail loudly.
 fn parse_client_auth_verifiers(
     value: &Value,
     path: &str,
-    leaf_certs: &mut Vec<CertificateDer<'static>>,
+    parsed: &mut ParsedClientAuthentication,
 ) -> Result<()> {
     let verifiers = value.as_array().ok_or_else(|| Error::TlsConfig {
         path: path.to_string(),
@@ -2576,94 +2609,166 @@ fn parse_client_auth_verifiers(
         let name = name
             .strip_prefix("tls.client_auth.verifier.")
             .unwrap_or(name);
-        if name != "leaf" {
-            return Err(Error::Unsupported {
-                path: verifier_path,
-                feature: format!("client authentication verifier module `{name}`"),
-                tracking_id: "T-TLS-072",
-            });
-        }
-        let loaders = object
-            .get("leaf_certs_loaders")
-            .ok_or_else(|| Error::TlsConfig {
-                path: verifier_path.clone(),
-                message: "leaf verifier requires `leaf_certs_loaders`".to_string(),
-            })?;
-        let loaders = loaders.as_array().ok_or_else(|| Error::TlsConfig {
-            path: format!("{verifier_path}.leaf_certs_loaders"),
-            message: "leaf_certs_loaders must be an array".to_string(),
-        })?;
-        if loaders.is_empty() {
-            return Err(Error::TlsConfig {
-                path: format!("{verifier_path}.leaf_certs_loaders"),
-                message: "leaf verifier requires at least one certificate loader".to_string(),
-            });
-        }
-        for (loader_index, loader) in loaders.iter().enumerate() {
-            let loader_path = format!("{verifier_path}.leaf_certs_loaders[{loader_index}]");
-            let loader_object = loader.as_object().ok_or_else(|| Error::TlsConfig {
-                path: loader_path.clone(),
-                message: "leaf certificate loader must be an object".to_string(),
-            })?;
-            let loader_name = loader_object
-                .get("loader")
-                .or_else(|| loader_object.get("module"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| Error::TlsConfig {
-                    path: loader_path.clone(),
-                    message: "leaf certificate loader is missing its `loader` field".to_string(),
+        match name {
+            "leaf" => {
+                let loaders = object
+                    .get("leaf_certs_loaders")
+                    .ok_or_else(|| Error::TlsConfig {
+                        path: verifier_path.clone(),
+                        message: "leaf verifier requires `leaf_certs_loaders`".to_string(),
+                    })?;
+                let loaders = loaders.as_array().ok_or_else(|| Error::TlsConfig {
+                    path: format!("{verifier_path}.leaf_certs_loaders"),
+                    message: "leaf_certs_loaders must be an array".to_string(),
                 })?;
-            let loader_name = loader_name
-                .strip_prefix("tls.leaf_cert_loader.")
-                .unwrap_or(loader_name);
-            match loader_name {
-                "pem" => {
-                    let certificates = loader_object
-                        .get("certificates")
-                        .and_then(Value::as_array)
-                        .ok_or_else(|| Error::TlsConfig {
-                            path: format!("{loader_path}.certificates"),
-                            message: "pem loader requires a `certificates` array".to_string(),
-                        })?;
-                    for (certificate_index, certificate) in certificates.iter().enumerate() {
-                        let pem = certificate.as_str().ok_or_else(|| Error::TlsConfig {
-                            path: format!("{loader_path}.certificates[{certificate_index}]"),
-                            message: "pem loader entries must be PEM strings".to_string(),
-                        })?;
-                        leaf_certs.extend(certificate_chain_from_pem(pem)?);
-                    }
+                if loaders.is_empty() {
+                    return Err(Error::TlsConfig {
+                        path: format!("{verifier_path}.leaf_certs_loaders"),
+                        message: "leaf verifier requires at least one certificate loader"
+                            .to_string(),
+                    });
                 }
-                "file" => {
-                    let files = loader_object
-                        .get("files")
-                        .and_then(Value::as_array)
+                let mut leaf_verifier = crate::client_auth::LeafVerifier::default();
+                for (loader_index, loader) in loaders.iter().enumerate() {
+                    let loader_path = format!("{verifier_path}.leaf_certs_loaders[{loader_index}]");
+                    let loader_object = loader.as_object().ok_or_else(|| Error::TlsConfig {
+                        path: loader_path.clone(),
+                        message: "leaf certificate loader must be an object".to_string(),
+                    })?;
+                    let loader_name = loader_object
+                        .get("loader")
+                        .or_else(|| loader_object.get("module"))
+                        .and_then(Value::as_str)
                         .ok_or_else(|| Error::TlsConfig {
-                            path: format!("{loader_path}.files"),
-                            message: "file loader requires a `files` array".to_string(),
+                            path: loader_path.clone(),
+                            message: "leaf certificate loader is missing its `loader` field"
+                                .to_string(),
                         })?;
-                    for (file_index, file) in files.iter().enumerate() {
-                        let file_path = file.as_str().ok_or_else(|| Error::TlsConfig {
-                            path: format!("{loader_path}.files[{file_index}]"),
-                            message: "file loader entries must be paths".to_string(),
-                        })?;
-                        let pem = std::fs::read_to_string(file_path).map_err(|error| {
-                            Error::TlsConfig {
-                                path: format!("{loader_path}.files[{file_index}]"),
-                                message: format!(
-                                    "cannot read client leaf certificate file `{file_path}`: {error}"
-                                ),
+                    let loader_name = loader_name
+                        .strip_prefix("tls.leaf_cert_loader.")
+                        .unwrap_or(loader_name);
+                    let loader_config = match loader_name {
+                        "pem" => {
+                            let certificates = loader_object
+                                .get("certificates")
+                                .and_then(Value::as_array)
+                                .ok_or_else(|| Error::TlsConfig {
+                                    path: format!("{loader_path}.certificates"),
+                                    message: "pem loader requires a `certificates` array"
+                                        .to_string(),
+                                })?;
+                            let mut certs = Vec::new();
+                            for (certificate_index, certificate) in certificates.iter().enumerate()
+                            {
+                                let pem = certificate.as_str().ok_or_else(|| Error::TlsConfig {
+                                    path: format!(
+                                        "{loader_path}.certificates[{certificate_index}]"
+                                    ),
+                                    message: "pem loader entries must be PEM strings".to_string(),
+                                })?;
+                                certs.push(pem.to_string());
                             }
-                        })?;
-                        leaf_certs.extend(certificate_chain_from_pem(&pem)?);
-                    }
+                            crate::client_auth::LeafCertLoaderConfig::Pem(
+                                crate::leaf_cert_loader::PemLoader {
+                                    certificates: certs,
+                                },
+                            )
+                        }
+                        "file" => {
+                            let files = loader_object
+                                .get("files")
+                                .and_then(Value::as_array)
+                                .ok_or_else(|| Error::TlsConfig {
+                                    path: format!("{loader_path}.files"),
+                                    message: "file loader requires a `files` array".to_string(),
+                                })?;
+                            let mut file_paths = Vec::new();
+                            for (file_index, file) in files.iter().enumerate() {
+                                let file_path = file.as_str().ok_or_else(|| Error::TlsConfig {
+                                    path: format!("{loader_path}.files[{file_index}]"),
+                                    message: "file loader entries must be paths".to_string(),
+                                })?;
+                                file_paths.push(std::path::PathBuf::from(file_path));
+                            }
+                            crate::client_auth::LeafCertLoaderConfig::File(
+                                crate::leaf_cert_loader::FileLoader { files: file_paths },
+                            )
+                        }
+                        "folder" => {
+                            let folders = loader_object
+                                .get("folders")
+                                .and_then(Value::as_array)
+                                .ok_or_else(|| Error::TlsConfig {
+                                    path: format!("{loader_path}.folders"),
+                                    message: "folder loader requires a `folders` array".to_string(),
+                                })?;
+                            let mut folder_paths = Vec::new();
+                            for (folder_index, folder) in folders.iter().enumerate() {
+                                let folder_path =
+                                    folder.as_str().ok_or_else(|| Error::TlsConfig {
+                                        path: format!("{loader_path}.folders[{folder_index}]"),
+                                        message: "folder loader entries must be paths".to_string(),
+                                    })?;
+                                folder_paths.push(std::path::PathBuf::from(folder_path));
+                            }
+                            crate::client_auth::LeafCertLoaderConfig::Folder(
+                                crate::leaf_cert_loader::FolderLoader {
+                                    folders: folder_paths,
+                                },
+                            )
+                        }
+                        "storage" => {
+                            let certificates = loader_object
+                                .get("certificates")
+                                .and_then(Value::as_array)
+                                .ok_or_else(|| Error::TlsConfig {
+                                    path: format!("{loader_path}.certificates"),
+                                    message: "storage loader requires a `certificates` array"
+                                        .to_string(),
+                                })?;
+                            let mut cert_keys = Vec::new();
+                            for (cert_index, cert) in certificates.iter().enumerate() {
+                                let key = cert.as_str().ok_or_else(|| Error::TlsConfig {
+                                    path: format!("{loader_path}.certificates[{cert_index}]"),
+                                    message: "storage loader entries must be strings".to_string(),
+                                })?;
+                                cert_keys.push(key.to_string());
+                            }
+                            let storage = loader_object
+                                .get("storage")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok());
+                            crate::client_auth::LeafCertLoaderConfig::Storage(
+                                crate::leaf_cert_loader::StorageLoader {
+                                    certificates: cert_keys,
+                                    storage,
+                                },
+                            )
+                        }
+                        other => {
+                            return Err(Error::Unsupported {
+                                path: loader_path,
+                                feature: format!("leaf certificate loader module `{other}`"),
+                                tracking_id: "T-TLS-072",
+                            })
+                        }
+                    };
+                    leaf_verifier.leaf_certs_loaders.push(loader_config);
                 }
-                other => {
-                    return Err(Error::Unsupported {
-                        path: loader_path,
-                        feature: format!("leaf certificate loader module `{other}`"),
-                        tracking_id: "T-TLS-072",
-                    })
-                }
+                parsed
+                    .verifiers
+                    .push(ClientAuthVerifierConfig::Leaf(leaf_verifier));
+            }
+            "dummy" => {
+                parsed.verifiers.push(ClientAuthVerifierConfig::Dummy(
+                    crate::client_auth::DummyVerifier,
+                ));
+            }
+            other => {
+                return Err(Error::Unsupported {
+                    path: verifier_path,
+                    feature: format!("client authentication verifier module `{other}`"),
+                    tracking_id: "T-TLS-072",
+                })
             }
         }
     }
@@ -2942,7 +3047,7 @@ impl ClientCertVerifier for AcceptAnyClientCertVerifier {
 }
 
 /// Wrapper that adds exact-leaf allowlist enforcement after a chain verifier accepted the
-/// certificate (Caddy's deprecated `trusted_leaf_certs` verifier).
+/// certificate (Caddy's deprecated `verifiers` with `leaf_certs_loaders` verifier).
 #[derive(Debug)]
 struct LeafAllowlistClientCertVerifier {
     inner: Arc<dyn ClientCertVerifier>,

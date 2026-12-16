@@ -10,6 +10,7 @@
 
 pub mod acme;
 pub mod automatic_https;
+pub mod ca_pool;
 pub mod certificate;
 pub mod client_auth;
 pub mod cloudflare;
@@ -20,6 +21,7 @@ pub mod go_duration;
 pub mod internal_ca;
 pub mod issuer;
 mod key_type;
+pub mod leaf_cert_loader;
 pub mod ocsp;
 pub mod pkcs11;
 pub mod propagation;
@@ -47,9 +49,11 @@ pub use automatic_https::{
     plan as plan_automatic_https, AutomaticHttpsIssuer, AutomaticHttpsPlan, AutomaticHttpsPolicy,
     AutomaticHttpsProvisioner, AutomaticHttpsRenewals, ProvisionedCertificates, DEFAULT_HTTP_PORT,
 };
+pub use ca_pool::{load_ca_pool_source, CaPoolContext};
 pub use certificate::{renewal_queue, Certificate, CertificateCache, RenewalItem};
 pub use client_auth::{
     chain_anchored_by, client_certificate_infos, ClientCertificateInfo, ClientCertificateInfoError,
+    ClientCertificateVerifier, DummyVerifier, LeafVerifier,
 };
 pub use cloudflare::{
     resolve_env_placeholders, CloudflareConfig, CloudflareProvider, CLOUDFLARE_API_BASE,
@@ -71,6 +75,10 @@ pub use internal_ca::{
 pub use issuer::{
     within_renewal_window, AcmeIssuer, AcmeIssuerConfig, CertificateIssuer, InternalIssuer,
     IssuanceRequest, ProductionAcmeIssuer,
+};
+pub use leaf_cert_loader::{
+    certificate_chain_from_pem, FileLoader, FolderLoader, LeafCertificateLoader, PemLoader,
+    StorageLoader,
 };
 pub use ocsp::{
     build_ocsp_request, parse_ocsp_response, staple_for_certificate, verify_ocsp_response,
@@ -98,8 +106,8 @@ pub use solver::{
     DNS01_RECORD_PREFIX, HTTP01_PATH_PREFIX,
 };
 pub use storage::{
-    caddy_certificate_storage_name, caddy_issuer_key, from_config, CertificateStorage, FileStorage,
-    MemoryStorage, SelectedStorage, StoredCertificate,
+    caddy_certificate_storage_name, caddy_issuer_key, from_config, parse_storage_config,
+    CertificateStorage, FileStorage, MemoryStorage, SelectedStorage, StoredCertificate,
 };
 pub use tls_alpn::{
     AcmeTlsAlpnResolver, TlsAlpn01Challenge, TlsAlpn01TokenStore, ACME_IDENTIFIER_OID,
