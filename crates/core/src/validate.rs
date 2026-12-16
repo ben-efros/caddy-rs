@@ -2723,8 +2723,11 @@ mod tests {
         assert!(message.contains("normalized Unix socket path"), "{message}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_http_unix_listener_aliases_with_dot_components() {
+        // Unix-domain sockets are not supported on Windows (the server refuses them with a clear
+        // error), so there is no Windows behaviour for this test to pin.
         let config = Config::from_value(serde_json::json!({
             "apps": {"http": {"servers": {
                 "srv0": {"listen": ["unix//tmp/app.sock"], "routes": []},
@@ -4299,8 +4302,11 @@ mod tests {
         assert!(message.contains("must be absolute"), "{message}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn accepts_admin_unix_socket_octal_modes_and_rejects_malformed_suffixes() {
+        // Unix-domain sockets are not supported on Windows (the server refuses them with a clear
+        // error), so there is no Windows behaviour for this test to pin.
         for listen in ["unix//run/admin.sock|0200", "unix//run/admin.sock|0600"] {
             let config = Config::from_value(serde_json::json!({ "admin": { "listen": listen } }))
                 .expect("model decodes");

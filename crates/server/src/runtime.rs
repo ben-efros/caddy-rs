@@ -3475,6 +3475,9 @@ mod shutdown_latch_tests {
         );
     }
 
+    // Unix-domain admin sockets are not supported on Windows (the listener refuses them), so the
+    // exit path has no socket file to remove there.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_suffixed_unix_admin_socket_is_removed_by_the_exit_path() {
         let directory = tempfile::tempdir().expect("temporary directory");
