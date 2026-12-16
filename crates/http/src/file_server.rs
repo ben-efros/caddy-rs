@@ -2222,9 +2222,18 @@ async fn open_regular_path(path: &Path) -> std::io::Result<Opened> {
     options.read(true);
     // Windows refuses to open a directory unless the caller asks for backup semantics
     // (`FILE_FLAG_BACKUP_SEMANTICS`); without it every directory request fails with "Access is
-    // denied" instead of reaching the index, redirect and browse handling.
+    // denied" (or "path not found" for a name with a trailing separator) instead of reaching the
+    // index, redirect and browse handling. The flag is requested only for a path that is a
+    // directory: it also tells the system to skip access checks for a token holding
+    // SeBackupPrivilege, which a regular file must never get. The stat only chooses the flag; what
+    // was actually opened is judged from the handle's own metadata below.
     #[cfg(windows)]
-    options.custom_flags(WINDOWS_FILE_FLAG_BACKUP_SEMANTICS);
+    if fs::metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        options.custom_flags(WINDOWS_FILE_FLAG_BACKUP_SEMANTICS);
+    }
     let file = match options.open(path).await {
         Ok(file) => file,
         Err(error) if is_symlink_refusal(&error) => return Ok(Opened::Symlink),
@@ -2420,6 +2429,10 @@ async fn browse_html(
     }
     #[cfg(not(unix))]
     {
+        // No descriptor pins the directory on this platform, so the listing is by path. The caller
+        // checked the path for symlinks and junctions just before; re-check once the entries have
+        // been read, so a directory swapped for a junction in between is refused instead of
+        // having its entry names listed.
         let mut entries = fs::read_dir(root).await?;
         names = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
@@ -2448,6 +2461,9 @@ async fn browse_html(
                 None
             };
             names.push((name, is_dir, symlink_target, modified));
+        }
+        if path_contains_symlink(root, site_root).await? {
+            return Ok(None);
         }
     }
     names.sort_by(|a, b| a.0.cmp(&b.0));
@@ -4611,6 +4627,56 @@ mod tests {
             StatusCode::FORBIDDEN,
             "symlink directory pointing outside the root must be rejected"
         );
+    }
+
+    /// Create a directory junction (`mklink /J`): unlike a symlink it needs no privilege, so the
+    /// reparse-point protection can be exercised in an ordinary Windows test run.
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed");
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn junction_to_outside_root_is_rejected_for_files_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside_root = tempfile::tempdir().unwrap();
+        let outside_dir = outside_root.path().join("outside");
+        std::fs::create_dir(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("secret.txt"), b"secret").unwrap();
+        make_junction(&dir.path().join("linkdir"), &outside_dir);
+
+        let handler = handler(dir.path()).await;
+        for path in ["/linkdir/secret.txt", "/linkdir", "/linkdir/"] {
+            let response = respond(&handler, make_request(Method::GET, path)).await;
+            assert_eq!(
+                response.status,
+                StatusCode::FORBIDDEN,
+                "a junction pointing outside the root must be rejected: {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn a_junction_that_stays_inside_the_root_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("page.txt"), b"inside").unwrap();
+        make_junction(&dir.path().join("alias"), &real);
+
+        let handler = handler(dir.path()).await;
+        let response = respond(&handler, make_request(Method::GET, "/alias/page.txt")).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(&response.body[..], b"inside");
     }
 
     #[tokio::test]
