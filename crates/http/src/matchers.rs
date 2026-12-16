@@ -614,6 +614,12 @@ impl FileMatcher {
         } else {
             fullpath.clone()
         };
+        // `C:/` trims to `C:`, the drive's current directory; keep the separator that names its root.
+        let glob_pattern = if is_bare_windows_drive(&glob_pattern, cfg!(windows)) {
+            format!("{glob_pattern}/")
+        } else {
+            glob_pattern
+        };
         let glob_pattern = if glob_pattern.is_empty() {
             "/".to_string()
         } else {
@@ -3494,6 +3500,53 @@ mod tests {
         assert!(!is_bare_windows_drive("C:", false));
         assert!(!is_bare_windows_drive("C:/", true));
         assert!(!is_bare_windows_drive("/", true));
+    }
+
+    /// Globbing through a UNC path; the admin share `\\localhost\C$` exists on a normal Windows
+    /// machine, and the test is skipped where it does not (or is not readable).
+    #[cfg(windows)]
+    #[test]
+    fn globbing_through_a_unc_root_keeps_the_host_and_share() {
+        if std::fs::metadata("//localhost/c$/Windows").is_err() {
+            eprintln!("skipped: the administrative share //localhost/c$ is not available");
+            return;
+        }
+        assert_eq!(
+            glob_expand("//localhost/c$/Windows/System32/drivers/et[c]"),
+            vec!["//localhost/c$/Windows/System32/drivers/etc".to_string()]
+        );
+        assert_eq!(
+            glob_expand("//localhost/c$/Windows"),
+            vec!["//localhost/c$/Windows".to_string()]
+        );
+        // Not collapsed to `/localhost/c$/...`, which names nothing.
+        assert!(glob_expand("/localhost/c$/Windows").is_empty());
+    }
+
+    /// End-to-end check that a drive-root `root` serves a directory request. It does not by itself
+    /// prove the `candidates()` guard that keeps `C:/` from being statted as `C:` (the drive's
+    /// current directory): both spellings stat a directory and return the same path. That guard is
+    /// covered at its source by `a_drive_root_keeps_its_separator_when_joined` and the
+    /// `is_bare_windows_drive` assertions.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_root_serves_a_directory_request() {
+        let drive = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .chars()
+            .take(2)
+            .collect::<String>();
+        let matcher = file_matcher(serde_json::json!({
+            "root": format!("{drive}/"),
+            "try_files": ["{http.request.uri.path}"]
+        }));
+        let mut request = file_request("/", std::path::Path::new(&format!("{drive}/")));
+        assert!(matcher.matches_mut(&mut request));
+        assert_eq!(
+            request.vars.get("matchers.file.type").map(String::as_str),
+            Some("directory")
+        );
     }
 
     #[cfg(windows)]

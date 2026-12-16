@@ -2723,11 +2723,8 @@ mod tests {
         assert!(message.contains("normalized Unix socket path"), "{message}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_http_unix_listener_aliases_with_dot_components() {
-        // Unix-domain sockets are not supported on Windows (the server refuses them with a clear
-        // error), so there is no Windows behaviour for this test to pin.
         let config = Config::from_value(serde_json::json!({
             "apps": {"http": {"servers": {
                 "srv0": {"listen": ["unix//tmp/app.sock"], "routes": []},
@@ -2738,6 +2735,9 @@ mod tests {
         let error = validate_config(&config, &registry())
             .expect_err("dot-component Unix path aliases must collide");
         let message = error.to_string();
+        assert!(message.contains("app.sock"), "{message}");
+        // On Windows the normalised path keeps a mixed separator (`/tmp\app.sock`); Unix keeps `/`.
+        #[cfg(unix)]
         assert!(message.contains("/tmp/app.sock"), "{message}");
     }
 
@@ -4302,18 +4302,22 @@ mod tests {
         assert!(message.contains("must be absolute"), "{message}");
     }
 
+    /// The valid-mode half needs `/run` to exist as a parent directory, which only holds on Unix.
+    /// (Unix-domain admin sockets are refused at bind time on Windows.)
     #[cfg(unix)]
     #[test]
-    fn accepts_admin_unix_socket_octal_modes_and_rejects_malformed_suffixes() {
-        // Unix-domain sockets are not supported on Windows (the server refuses them with a clear
-        // error), so there is no Windows behaviour for this test to pin.
+    fn accepts_admin_unix_socket_octal_modes() {
         for listen in ["unix//run/admin.sock|0200", "unix//run/admin.sock|0600"] {
             let config = Config::from_value(serde_json::json!({ "admin": { "listen": listen } }))
                 .expect("model decodes");
             validate_config(&config, &registry())
                 .unwrap_or_else(|error| panic!("valid mode {listen}: {error}"));
         }
+    }
 
+    /// The mode suffix is parsed before any path check, so this holds on every platform.
+    #[test]
+    fn rejects_malformed_admin_unix_socket_mode_suffixes() {
         for listen in [
             "unix//run/admin.sock|",
             "unix//run/admin.sock|abc",
