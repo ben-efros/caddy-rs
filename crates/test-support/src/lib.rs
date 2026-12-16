@@ -101,3 +101,47 @@ mod tests {
         assert!(!is_address_in_use("permission denied"));
     }
 }
+
+/// Make a fixture directory private to its owner on Windows; a no-op elsewhere.
+///
+/// Tests that exercise the "other users must not be able to write here" rules (Caddyfile imports,
+/// the data directory, autosave) build their fixtures under the OS temp directory. On Unix that is
+/// `0700`/`0755` and passes. On Windows `%TEMP%` can grant other principals access (a sandbox
+/// account's group, a security agent), and the rules then, correctly, refuse the fixture. Calling
+/// this after creating the directory gives it the DACL a real configuration directory has, so the
+/// test exercises the rule it is about instead of the machine's ambient ACLs.
+///
+/// # Panics
+/// When the permissions cannot be changed, which would invalidate the test.
+pub fn make_private(path: &std::path::Path) {
+    #[cfg(windows)]
+    caddy_rs_fsperm::restrict_dir(path).expect("make the fixture directory private");
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
+/// Create a temporary directory that is private to its owner on Windows (see [`make_private`]).
+///
+/// Use it for a data directory or any fixture root the code under test refuses to trust when other
+/// principals can modify it.
+///
+/// # Panics
+/// When the directory cannot be created or made private.
+#[must_use]
+pub fn private_tempdir() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().expect("create a temporary directory");
+    make_private(directory.path());
+    directory
+}
+
+/// A private data-directory path that outlives the test process's temporary-directory guard.
+///
+/// For tests whose `start` helper returns only the runtime, so there is no place to keep a
+/// [`tempfile::TempDir`] alive. The directory is left in the OS temp directory.
+///
+/// # Panics
+/// When the directory cannot be created or made private.
+#[must_use]
+pub fn private_data_root() -> std::path::PathBuf {
+    private_tempdir().keep()
+}

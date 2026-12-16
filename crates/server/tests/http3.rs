@@ -173,6 +173,7 @@ fn is_addr_in_use(error: &str) -> bool {
     lower.contains("address already in use")
         || lower.contains("addrinuse")
         || lower.contains("address in use")
+        || lower.contains("only one usage of each socket address")
 }
 
 async fn start(config: Config) -> (ServerRuntime, caddy_rs_server::RuntimeStatus) {
@@ -181,7 +182,8 @@ async fn start(config: Config) -> (ServerRuntime, caddy_rs_server::RuntimeStatus
     for _ in 0..8 {
         let store = Arc::new(GenerationStore::with_builtin_registry());
         store.load(config.clone()).expect("test config validates");
-        let mut runtime = ServerRuntime::new(Arc::clone(&store));
+        let mut runtime = ServerRuntime::new(Arc::clone(&store))
+            .with_data_root(caddy_rs_test_support::private_data_root());
         match runtime.apply().await {
             Ok(status) => return (runtime, status),
             Err(error) => {
@@ -777,7 +779,8 @@ async fn udp_listener_supervision_keeps_and_removes_sockets() {
             static_routes(),
         ))
         .expect("config validates");
-    let mut runtime = ServerRuntime::new(Arc::clone(&store));
+    let mut runtime = ServerRuntime::new(Arc::clone(&store))
+        .with_data_root(caddy_rs_test_support::private_data_root());
     let first = runtime.apply().await.expect("first apply");
     let first_udp = udp_address(&first, udp);
     let first_tcp = tcp_address(&first, tcp);
@@ -1144,7 +1147,8 @@ async fn http3_allow_0rtt_must_be_a_boolean() {
     store
         .load(malformed)
         .expect("unknown server fields are preserved for apply-time validation");
-    let mut runtime = ServerRuntime::new(store);
+    let mut runtime =
+        ServerRuntime::new(store).with_data_root(caddy_rs_test_support::private_data_root());
     let error = runtime
         .apply()
         .await

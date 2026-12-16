@@ -8,6 +8,7 @@
 //! rustls handshake.
 
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::fd::IntoRawFd;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1020,6 +1021,12 @@ async fn plain_get(
     host: &str,
     path: &str,
 ) -> (u16, Vec<(String, String)>, String) {
+    // A listener bound to `0.0.0.0` is reached through loopback (Windows refuses to connect to
+    // the unspecified address).
+    let mut address = address;
+    if address.ip().is_unspecified() {
+        address.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+    }
     let mut stream = TcpStream::connect(address).await.expect("TCP connect");
     http_get(&mut stream, host, path).await
 }
@@ -1034,7 +1041,7 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 async fn apply(
     auto_https_disable: bool,
 ) -> (ServerRuntime, SocketAddr, SocketAddr, tempfile::TempDir) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store
@@ -1064,7 +1071,7 @@ async fn apply(
 async fn apply_with_identity(
     identity: serde_json::Value,
 ) -> (ServerRuntime, SocketAddr, tempfile::TempDir) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store
@@ -1102,19 +1109,51 @@ async fn post_plain(address: SocketAddr, path: &str) -> u16 {
     read_response(&mut stream).await.0
 }
 
-/// Pre-bind the TLS listener and hand it to the runtime as a systemd-style inherited socket.
+/// A pre-bound TLS listener for the runtime to serve on (see [`prebound_listener`]).
+struct Prebound {
+    /// Unix: the descriptor, handed over as a systemd-style inherited socket. Windows has no such
+    /// mechanism, so this is `None` and the runtime binds the (just released) port itself.
+    activation: Option<SocketActivation>,
+}
+
+/// Adopt a [`Prebound`] listener into a runtime.
+trait PreboundExt: Sized {
+    fn with_prebound(self, prebound: Prebound) -> Self;
+}
+
+impl PreboundExt for ServerRuntime {
+    fn with_prebound(self, prebound: Prebound) -> Self {
+        match prebound.activation {
+            Some(activation) => self.with_socket_activation(activation),
+            None => self,
+        }
+    }
+}
+
+/// Pre-bind the TLS listener and hand it to the runtime.
 ///
-/// This gives the CA probe a deterministic address without a reserve/drop race, and exercises the
-/// normal inherited-socket binding path used in production.
-fn prebound_listener() -> (SocketAddr, SocketActivation) {
+/// On Unix this passes the bound socket as a systemd-style inherited socket, which gives the CA
+/// probe a deterministic address without a reserve/drop race and exercises the normal
+/// inherited-socket binding path used in production. Windows has no inherited sockets, so there the
+/// port is reserved and released and the runtime binds it again (a window of a few microseconds in
+/// which another process could take it; the retry in `start` helpers covers the rare loss).
+fn prebound_listener() -> (SocketAddr, Prebound) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("pre-bind TLS listener");
     let address = listener.local_addr().expect("pre-bound address");
-    let activation = SocketActivation::from_raw_descriptors(vec![(
-        listener.into_raw_fd(),
-        Some("https".to_string()),
-    )])
-    .expect("valid inherited descriptor");
-    (address, activation)
+    #[cfg(unix)]
+    let activation = Some(
+        SocketActivation::from_raw_descriptors(vec![(
+            listener.into_raw_fd(),
+            Some("https".to_string()),
+        )])
+        .expect("valid inherited descriptor"),
+    );
+    #[cfg(not(unix))]
+    let activation = {
+        drop(listener);
+        None
+    };
+    (address, Prebound { activation })
 }
 
 /// A fixed port number that is currently free, for tests that need a connection to fail (probing a
@@ -1177,7 +1216,7 @@ fn tls_alpn_config(
 
 #[tokio::test]
 async fn fake_acme_issues_certificate_and_site_serves_https() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store
@@ -1406,7 +1445,7 @@ impl tracing::Subscriber for CapturedWarnings {
 /// responses (DIV-0126).
 #[tokio::test]
 async fn derived_http_listener_warns_when_automatic_servers_disagree_on_identity() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store
@@ -1485,7 +1524,7 @@ async fn derived_http_listener_warns_when_automatic_servers_disagree_on_identity
 
 #[tokio::test]
 async fn disable_redirects_serves_http_without_redirect() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store
@@ -1512,7 +1551,7 @@ async fn disable_redirects_serves_http_without_redirect() {
 
 #[tokio::test]
 async fn auto_https_off_fails_loudly_without_certificates() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store
@@ -1576,7 +1615,7 @@ fn reported_config(storage_root: &str, stock_compat: bool) -> Config {
 /// default keeps refusing.
 #[tokio::test]
 async fn default_mode_refuses_a_tls_listener_without_its_own_certificate() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store
@@ -1620,7 +1659,7 @@ async fn default_mode_refuses_a_tls_listener_without_its_own_certificate() {
 /// This test asserts what the listener actually does — not merely that the apply returned `Ok`.
 #[tokio::test]
 async fn stock_compat_accepts_a_tls_listener_without_its_own_certificate() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store
@@ -1654,7 +1693,7 @@ async fn stock_compat_accepts_a_tls_listener_without_its_own_certificate() {
 
 #[tokio::test]
 async fn failed_issuance_keeps_the_old_generation_serving() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     // First generation: plain cleartext static response.
@@ -1730,7 +1769,7 @@ async fn cleartext_static_regression() {
 
 #[tokio::test]
 async fn tls_alpn01_challenge_validates_and_issues_certificate() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let (address, activation) = prebound_listener();
     let listen = address.to_string();
@@ -1747,7 +1786,7 @@ async fn tls_alpn01_challenge_validates_and_issues_certificate() {
     let mut runtime = ServerRuntime::new(Arc::clone(&store))
         .with_acme_transport(fake.clone())
         .with_data_root(directory.path())
-        .with_socket_activation(activation);
+        .with_prebound(activation);
     runtime
         .apply()
         .await
@@ -1783,7 +1822,7 @@ async fn tls_alpn01_challenge_validates_and_issues_certificate() {
 
 #[tokio::test]
 async fn normal_tls_clients_are_unaffected_by_tls_alpn_overlay() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let (address, activation) = prebound_listener();
     let listen = address.to_string();
@@ -1800,7 +1839,7 @@ async fn normal_tls_clients_are_unaffected_by_tls_alpn_overlay() {
     let mut runtime = ServerRuntime::new(Arc::clone(&store))
         .with_acme_transport(fake.clone())
         .with_data_root(directory.path())
-        .with_socket_activation(activation);
+        .with_prebound(activation);
     runtime.apply().await.expect("apply");
     let address = runtime
         .listener_address(&listen)
@@ -1848,7 +1887,7 @@ async fn normal_tls_clients_are_unaffected_by_tls_alpn_overlay() {
 
 #[tokio::test]
 async fn adaptive_selection_validates_one_of_the_available_challenges() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let (address, activation) = prebound_listener();
     let listen = address.to_string();
@@ -1862,7 +1901,7 @@ async fn adaptive_selection_validates_one_of_the_available_challenges() {
     let mut runtime = ServerRuntime::new(Arc::clone(&store))
         .with_acme_transport(fake.clone())
         .with_data_root(directory.path())
-        .with_socket_activation(activation);
+        .with_prebound(activation);
     runtime.apply().await.expect("apply");
     // acmez randomizes the initial challenge order when several types are offered
     // (client.go:281-294), so either type may validate the first issuance; exactly the selected
@@ -1890,7 +1929,7 @@ async fn adaptive_selection_validates_one_of_the_available_challenges() {
 
 #[tokio::test]
 async fn unvalidatable_tls_alpn_falls_back_to_http01() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let (address, activation) = prebound_listener();
     let listen = address.to_string();
@@ -1904,7 +1943,7 @@ async fn unvalidatable_tls_alpn_falls_back_to_http01() {
     let mut runtime = ServerRuntime::new(Arc::clone(&store))
         .with_acme_transport(fake.clone())
         .with_data_root(directory.path())
-        .with_socket_activation(activation);
+        .with_prebound(activation);
     runtime
         .apply()
         .await
@@ -1928,7 +1967,7 @@ async fn unvalidatable_tls_alpn_falls_back_to_http01() {
 
 #[tokio::test]
 async fn tls_alpn_probe_failure_keeps_previous_generation() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     // First generation: cleartext static response.
@@ -1961,7 +2000,7 @@ async fn tls_alpn_probe_failure_keeps_previous_generation() {
     // listener is pre-bound and injected, so the failed apply does not race for a port.
     let (address, activation) = prebound_listener();
     let listen = address.to_string();
-    runtime = runtime.with_socket_activation(activation);
+    runtime = runtime.with_prebound(activation);
     store
         .load(tls_alpn_config(
             &listen,
@@ -1997,7 +2036,7 @@ async fn tls_alpn_probe_failure_keeps_previous_generation() {
 /// response because nothing watched the store for the "configuration removed" state.
 #[tokio::test]
 async fn admin_stop_ends_runtime_loop_with_automatic_https() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let admin_port = free_port();
     let store = Arc::new(GenerationStore::with_builtin_registry());
@@ -2150,7 +2189,7 @@ async fn stopping_the_configuration_stops_all_renewal_schedulers() {
 
 #[tokio::test]
 async fn failed_apply_aborts_the_new_scheduler_and_keeps_the_previous_one() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store
@@ -2267,7 +2306,7 @@ fn implicit_https_config(
 
 #[tokio::test]
 async fn default_on_issues_certificate_for_implicit_https_site() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let (https_address, activation) = prebound_listener();
     let listen = https_address.to_string();
@@ -2284,7 +2323,7 @@ async fn default_on_issues_certificate_for_implicit_https_site() {
     let mut runtime = ServerRuntime::new(Arc::clone(&store))
         .with_acme_transport(fake.clone())
         .with_data_root(directory.path())
-        .with_socket_activation(activation);
+        .with_prebound(activation);
     runtime
         .apply()
         .await
@@ -2315,7 +2354,7 @@ async fn default_on_issues_certificate_for_implicit_https_site() {
 
 #[tokio::test]
 async fn default_on_disable_does_not_issue_and_fails_loudly_without_certificates() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let (https_address, activation) = prebound_listener();
     let listen = https_address.to_string();
@@ -2333,7 +2372,7 @@ async fn default_on_disable_does_not_issue_and_fails_loudly_without_certificates
     let mut runtime = ServerRuntime::new(Arc::clone(&store))
         .with_acme_transport(fake.clone())
         .with_data_root(directory.path())
-        .with_socket_activation(activation);
+        .with_prebound(activation);
     let error = runtime
         .apply()
         .await
@@ -2352,7 +2391,7 @@ async fn default_on_disable_does_not_issue_and_fails_loudly_without_certificates
 
 #[tokio::test]
 async fn default_on_caddyfile_end_to_end() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let fake = Arc::new(FakeCa::new(false));
     // Both listeners bind fixed ports, so a parallel test can still claim one between allocation
     // and bind; re-adapt with fresh ports and retry the runtime start on AddrInUse.
@@ -2431,7 +2470,7 @@ async fn adapted_plain_http_site_serves_cleartext() {
     // Regression: Caddyfile `http://127.0.0.1:<port>` adapts to a host matcher on a non-standard
     // port plus server-level `automatic_https.skip`; it must stay plaintext instead of failing
     // with "host matchers require TLS".
-    let _directory = tempfile::tempdir().unwrap();
+    let _directory = caddy_rs_test_support::private_tempdir();
     // Port 0 makes the adapter emit a wildcard ephemeral listener; the runtime reports the port.
     let caddyfile = "http://127.0.0.1:0 {\n\trespond \"plain ok\"\n}\n";
     let adapted =
@@ -2458,7 +2497,7 @@ async fn adapted_plain_http_site_serves_cleartext() {
 
 #[tokio::test]
 async fn implicit_https_on_non_standard_port_terminates_tls_and_redirects_to_it() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let (https_address, activation) = prebound_listener();
     let https_port = https_address.port();
@@ -2474,7 +2513,7 @@ async fn implicit_https_on_non_standard_port_terminates_tls_and_redirects_to_it(
     let mut runtime = ServerRuntime::new(Arc::clone(&store))
         .with_acme_transport(fake.clone())
         .with_data_root(directory.path())
-        .with_socket_activation(activation);
+        .with_prebound(activation);
     runtime
         .apply()
         .await
@@ -2508,7 +2547,7 @@ async fn reload_reuses_the_previous_generations_in_memory_certificates() {
     // generation's provisioner (T-TLS-065, DIV-0064). Proof: wipe the persisted certificates and
     // make the fake CA reject any new order, then reload — with a shared store the reload must
     // succeed without issuing anything, because the still-running certificate is reused.
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store
@@ -2562,8 +2601,8 @@ async fn configured_storage_root_wins_over_the_data_directory() {
     // T-TLS-068: the top-level `storage` module now selects the provisioner's storage. Before
     // the wiring, the runtime preferred its data directory and only fell back to
     // `storage.root`, so a configured backend could be silently ignored.
-    let data_dir = tempfile::tempdir().unwrap();
-    let storage_dir = tempfile::tempdir().unwrap();
+    let data_dir = caddy_rs_test_support::private_tempdir();
+    let storage_dir = caddy_rs_test_support::private_tempdir();
     let root = storage_dir.path().to_string_lossy().to_string();
     let (https_address, activation) = prebound_listener();
     let listen = https_address.to_string();
@@ -2580,7 +2619,7 @@ async fn configured_storage_root_wins_over_the_data_directory() {
     let mut runtime = ServerRuntime::new(Arc::clone(&store))
         .with_acme_transport(fake.clone())
         .with_data_root(data_dir.path())
-        .with_socket_activation(activation);
+        .with_prebound(activation);
     runtime
         .apply()
         .await
@@ -2634,7 +2673,7 @@ fn walkdir(root: &std::path::Path) -> Vec<String> {
 /// already declined. A fix for `T-TLS-104` must make this assertion fail.
 #[tokio::test]
 async fn manual_arm_without_certificates_reproduces_the_reported_error() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store
@@ -2674,7 +2713,7 @@ async fn manual_arm_without_certificates_reproduces_the_reported_error() {
 /// arm.
 #[tokio::test]
 async fn a_tls_server_with_no_managed_subject_does_not_reach_the_certificates_gap_error() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store

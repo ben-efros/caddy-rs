@@ -63,7 +63,8 @@ fn config(dial: &str, tls: bool) -> Config {
 async fn start(config: Config) -> (ServerRuntime, SocketAddr) {
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store.load(config).expect("test config validates");
-    let mut runtime = ServerRuntime::new(Arc::clone(&store));
+    let mut runtime = ServerRuntime::new(Arc::clone(&store))
+        .with_data_root(caddy_rs_test_support::private_data_root());
     runtime.apply().await.expect("runtime applies");
     let address = runtime
         .listener_address("127.0.0.1:0")

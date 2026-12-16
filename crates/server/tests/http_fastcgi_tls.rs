@@ -58,6 +58,14 @@ fn spawn_fastcgi_upstream() -> (String, Arc<Mutex<Option<BTreeMap<String, String
                 .await;
                 let _ = write_record(&mut stream, FCGI_STDOUT, b"").await;
                 let _ = write_record(&mut stream, FCGI_END_REQUEST, &[0; 8]).await;
+                // Close politely: dropping a socket that still has unread input resets the
+                // connection on Windows and discards the response the client has not read yet.
+                let _ = stream.shutdown().await;
+                let mut sink = [0_u8; 1024];
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while matches!(stream.read(&mut sink).await, Ok(count) if count > 0) {}
+                })
+                .await;
             });
         }
     });
@@ -205,7 +213,8 @@ fn config_with(
 async fn start(config: Config) -> (ServerRuntime, SocketAddr) {
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store.load(config).expect("test config validates");
-    let mut runtime = ServerRuntime::new(Arc::clone(&store));
+    let mut runtime = ServerRuntime::new(Arc::clone(&store))
+        .with_data_root(caddy_rs_test_support::private_data_root());
     runtime.apply().await.expect("runtime applies");
     let address = runtime
         .listener_address("127.0.0.1:0")

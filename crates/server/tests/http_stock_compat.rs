@@ -131,7 +131,7 @@ fn tls_config(routes: serde_json::Value) -> Config {
 
 /// Start a runtime with a per-test data directory and return the bound listener address.
 async fn start(config: Config) -> (ServerRuntime, SocketAddr, tempfile::TempDir) {
-    let data_dir = tempfile::tempdir().expect("per-test data directory");
+    let data_dir = caddy_rs_test_support::private_tempdir();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store.load(config).expect("test config validates");
     let mut runtime = ServerRuntime::new(store).with_data_root(data_dir.path());
@@ -558,7 +558,7 @@ async fn the_certificates_gap_guard_is_mode_aware() {
     };
 
     // --- secure default: refuses, and the error locates the listener and the server.
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store.load(reported(None)).expect("default config loads");
     let mut runtime = ServerRuntime::new(store).with_data_root(directory.path());
@@ -577,7 +577,7 @@ async fn the_certificates_gap_guard_is_mode_aware() {
     );
 
     // --- stock compatibility: the same config starts.
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store
         .load(reported(Some(true)))

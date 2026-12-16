@@ -82,7 +82,7 @@ fn config(
 /// per-test root alive for as long as the runtime and removes it on drop, so a test never observes
 /// (or leaves behind) another test's data directory.
 async fn start(config: Config) -> (ServerRuntime, SocketAddr, tempfile::TempDir) {
-    let data_dir = tempfile::tempdir().expect("per-test data directory");
+    let data_dir = caddy_rs_test_support::private_tempdir();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store.load(config).expect("test config validates");
     let mut runtime = ServerRuntime::new(Arc::clone(&store)).with_data_root(data_dir.path());
@@ -145,7 +145,7 @@ fn config_with_certificate_files(files: &[(String, String)]) -> Config {
 /// The data directory is per call for the same reason as [`start`]: a failing apply still runs the
 /// preflight, and the test must not race another test's directory.
 async fn apply_error(config: Config) -> String {
-    let data_dir = tempfile::tempdir().expect("per-test data directory");
+    let data_dir = caddy_rs_test_support::private_tempdir();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store.load(config).expect("test config validates");
     let mut runtime = ServerRuntime::new(store).with_data_root(data_dir.path());
@@ -408,7 +408,7 @@ async fn https_port_forces_tls_without_connection_policies() {
 
 #[tokio::test]
 async fn tls_listener_without_certificates_fails_loudly() {
-    let data_dir = tempfile::tempdir().expect("per-test data directory");
+    let data_dir = caddy_rs_test_support::private_tempdir();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store
         .load(config("127.0.0.1:0", true, None, false))
@@ -435,7 +435,7 @@ async fn strict_sni_host_is_rejected_loudly() {
         .expect("config serializes");
     value["apps"]["http"]["servers"]["srv0"]["strict_sni_host"] = serde_json::json!(true);
     let config = Config::from_value(value).expect("config decodes");
-    let data_dir = tempfile::tempdir().expect("per-test data directory");
+    let data_dir = caddy_rs_test_support::private_tempdir();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store.load(config).expect("config validates");
     let mut runtime = ServerRuntime::new(store).with_data_root(data_dir.path());
@@ -455,7 +455,7 @@ async fn unimplemented_connection_policy_field_fails_loudly() {
     value["apps"]["http"]["servers"]["srv0"]["tls_connection_policies"] =
         serde_json::json!([{"default_sni": "example.com"}]);
     let config = Config::from_value(value).expect("config decodes");
-    let data_dir = tempfile::tempdir().expect("per-test data directory");
+    let data_dir = caddy_rs_test_support::private_tempdir();
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store.load(config).expect("config validates");
     let mut runtime = ServerRuntime::new(store).with_data_root(data_dir.path());
@@ -673,7 +673,7 @@ async fn encrypted_private_key_is_rejected_with_caddy_wording() {
 
 #[tokio::test]
 async fn second_load_files_certificate_with_unsupported_key_is_named() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let first_certificate = directory.path().join("first.pem");
     let first_key = directory.path().join("first.key");
     let second_certificate = directory.path().join("second.pem");

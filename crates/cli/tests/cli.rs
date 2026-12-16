@@ -153,7 +153,7 @@ const FMT_LINT: &str = "Caddyfile input is not formatted; Tip: use '--overwrite'
 
 #[test]
 fn fmt_formats_and_locates_unformatted_input() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("Caddyfile");
 
     // Caddy prints the formatted result and then fails with a located message.
@@ -177,7 +177,7 @@ fn fmt_formats_and_locates_unformatted_input() {
 
 #[test]
 fn fmt_preserves_heredocs_and_quoted_literals() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("Caddyfile");
     let input =
         "block {\n\theredoc <<EOF\n\tkeep   these    spaces\n\tEOF\n\trespond \"a  b\"\n}\n";
@@ -191,7 +191,7 @@ fn fmt_preserves_heredocs_and_quoted_literals() {
 
 #[test]
 fn fmt_overwrite_rewrites_in_place_and_skips_the_lint() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("Caddyfile");
     let formatted = "a b\nc {\n\td\n\te\n}\n";
 
@@ -212,7 +212,7 @@ fn fmt_overwrite_rewrites_in_place_and_skips_the_lint() {
 
 #[test]
 fn fmt_diff_prints_aligned_changes_and_still_fails() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("Caddyfile");
     std::fs::write(&config, "a b\nc {\nd\ne\n}\n").unwrap();
 
@@ -247,7 +247,7 @@ fn fmt_reads_stdin_for_dash_and_ignores_overwrite_and_diff() {
 
 #[test]
 fn fmt_reads_the_config_flag_as_the_path() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("site.caddy");
     std::fs::write(&config, "a b\n").unwrap();
 
@@ -258,7 +258,7 @@ fn fmt_reads_the_config_flag_as_the_path() {
 
 #[test]
 fn fmt_defaults_to_the_caddyfile_in_the_working_directory() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     std::fs::write(directory.path().join("Caddyfile"), "  a   b\n").unwrap();
 
     let (code, stdout, stderr) = run_in(directory.path(), &["fmt"]);
@@ -276,7 +276,7 @@ fn fmt_defaults_to_the_caddyfile_in_the_working_directory() {
 
 #[test]
 fn fmt_treats_an_empty_value_as_unset() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     std::fs::write(directory.path().join("Caddyfile"), "  a   b\n").unwrap();
 
     // Caddy's cmdFmt resolves an empty `--config` value to the default Caddyfile.
@@ -312,7 +312,7 @@ fn fmt_treats_an_empty_value_as_unset() {
     );
 
     // An empty value with no ./Caddyfile still reports the default path as the open target.
-    let empty = tempfile::tempdir().unwrap();
+    let empty = caddy_rs_test_support::private_tempdir();
     let (code, stdout, stderr) = run_in(empty.path(), &["fmt", "-c", ""]);
     assert_eq!(code, 1, "stderr: {stderr}");
     assert!(stdout.is_empty(), "stdout: {stdout}");
@@ -324,7 +324,7 @@ fn fmt_treats_an_empty_value_as_unset() {
 
 #[test]
 fn fmt_rejects_multiple_inputs_like_caddy() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let first = directory.path().join("a.caddy");
     let second = directory.path().join("b.caddy");
     std::fs::write(&first, "a\n").unwrap();
@@ -353,7 +353,7 @@ fn fmt_rejects_multiple_inputs_like_caddy() {
 
 #[test]
 fn fmt_reports_an_unreadable_file_with_caddys_io_wording() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let missing = directory.path().join("missing.caddy");
 
     let (code, stdout, stderr) = run(&["fmt", missing.to_str().unwrap()]);
@@ -392,7 +392,7 @@ fn fmt_help_matches_caddys_usage_and_flags() {
 
 #[test]
 fn adapts_caddyfile_to_caddy_json() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("Caddyfile");
     std::fs::write(&config, "example.com {\n\trespond \"hello\"\n}\n").unwrap();
     let (code, stdout, stderr) = run(&["adapt", "--config", config.to_str().unwrap(), "--pretty"]);
@@ -410,7 +410,7 @@ fn adapts_caddyfile_to_caddy_json() {
 
 #[test]
 fn validate_accepts_and_rejects() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let valid = directory.path().join("valid.json");
     std::fs::write(
         &valid,
@@ -450,7 +450,7 @@ fn adapt_surfaces_an_unknown_directive_as_an_invalid_configuration() {
     // T-HTTP-052 split the classes: a directive Caddy does not register at all is `config.invalid`
     // with Caddy's own "unrecognized directive" wording, not the "not supported by this build"
     // message (which is reserved for directives Caddy accepts).
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("Caddyfile");
     std::fs::write(&config, ":80 {\n\tsome_unknown_directive foo\n}\n").unwrap();
     let (code, _stdout, stderr) = run(&[
@@ -473,7 +473,7 @@ fn adapt_surfaces_an_unknown_directive_as_an_invalid_configuration() {
 fn adapt_surfaces_a_registered_but_unimplemented_directive_as_unsupported() {
     // The other half of the split: Caddy adapts `abort`, so refusing it is a documented gap and
     // must keep the "not supported by this build" class and the pointer to the compatibility doc.
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("Caddyfile");
     std::fs::write(&config, ":80 {\n\tabort\n}\n").unwrap();
     let (code, _stdout, stderr) = run(&[
@@ -491,7 +491,7 @@ fn adapt_surfaces_a_registered_but_unimplemented_directive_as_unsupported() {
 
 #[test]
 fn adapt_resolves_file_imports_relative_to_the_config_path() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let snippets = directory.path().join("snippets");
     std::fs::create_dir_all(&snippets).unwrap();
     std::fs::write(snippets.join("respond.conf"), "respond \"imported\"\n").unwrap();
@@ -711,7 +711,7 @@ fn admin_post_stop(port: u16) -> u16 {
 #[test]
 fn run_serves_hostless_caddyfile_site_and_admin_stop_exits() {
     let _guard = SERVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("Caddyfile");
     let (mut child, log, port) = spawn_until_ready(
         || {
@@ -775,7 +775,7 @@ fn run_serves_hostless_caddyfile_site_and_admin_stop_exits() {
 #[test]
 fn run_json_adapter_admin_stop_exits_process() {
     let _guard = SERVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("config.json");
     let (mut child, log, admin_port) = spawn_until_ready(
         || {
@@ -820,7 +820,7 @@ fn run_json_adapter_admin_stop_exits_process() {
 #[test]
 fn run_resume_loads_the_last_autosave_and_prefers_it_over_config() {
     let _guard = SERVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let autosave = directory.path().join("custom-autosave.json");
     // A --config passed alongside --resume must be ignored (Caddy's precedence) and warned about.
     let ignored_config = directory.path().join("ignored.json");
@@ -921,7 +921,7 @@ fn run_resume_loads_the_last_autosave_and_prefers_it_over_config() {
 #[test]
 fn run_honours_admin_config_persist_false_and_does_not_autosave() {
     let _guard = SERVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let autosave = directory.path().join("autosave.json");
     let config = directory.path().join("config.json");
     let log = directory.path().join("persist.stderr");
@@ -1013,7 +1013,7 @@ fn environ_prints_the_process_environment() {
 
 #[test]
 fn adapt_loads_an_envfile_before_adaptation() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("Caddyfile");
     std::fs::write(
         &config,
@@ -1040,7 +1040,7 @@ fn adapt_loads_an_envfile_before_adaptation() {
 #[test]
 fn run_discovers_caddyfile_in_the_working_directory() {
     let _guard = SERVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let log = directory.path().join("discovery.stderr");
     let (mut child, log, (_site_port, admin_port)) = spawn_until_ready(
         || {
@@ -1088,7 +1088,7 @@ fn run_sends_systemd_notifications() {
     let _guard = SERVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::os::unix::net::UnixDatagram;
 
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let notify_path = directory.path().join("notify.sock");
     let config = directory.path().join("config.json");
     let log = directory.path().join("notify.stderr");
@@ -1233,7 +1233,7 @@ fn copy_fixture_cas(data_dir: &Path) {
 /// A temporary data directory with root/intermediate certificates and key files for `local` and
 /// `staging`, matching the layout Caddy's `caddypki` writes.
 fn pki_data_dir_with_keys() -> tempfile::TempDir {
-    let directory = tempfile::tempdir().expect("temp data dir");
+    let directory = caddy_rs_test_support::private_tempdir();
     copy_fixture_cas(directory.path());
     for id in ["local", "staging"] {
         let ca = directory.path().join("pki/authorities").join(id);
@@ -1284,7 +1284,7 @@ fn row_for<'a>(stdout: &'a str, id: &str) -> &'a str {
 fn pki_list_reports_provisioned_cas_and_json_shape() {
     let data = pki_data_dir_with_keys();
     let data_dir = data.path().to_str().unwrap();
-    let trust_prefix = tempfile::tempdir().unwrap();
+    let trust_prefix = caddy_rs_test_support::private_tempdir();
     let (code, stdout, stderr) =
         run_pki_with(&["pki", "list", "--data-dir", data_dir], |command| {
             command.env("CADDY_RS_TRUST_PREFIX", trust_prefix.path());
@@ -1321,10 +1321,10 @@ fn pki_list_reports_provisioned_cas_and_json_shape() {
         authorities[0]["intermediate_common_name"],
         "caddy-rs test intermediate"
     );
-    assert!(authorities[0]["directory"]
-        .as_str()
-        .unwrap()
-        .ends_with("authorities/local"));
+    assert!(
+        std::path::Path::new(authorities[0]["directory"].as_str().unwrap())
+            .ends_with(std::path::Path::new("authorities").join("local"))
+    );
     assert!(authorities[0]["root_not_after"].is_string());
     assert!(authorities[0]["has_intermediate"].as_bool().unwrap());
     assert_eq!(authorities[0]["trust"]["install_trust"], "default");
@@ -1347,7 +1347,7 @@ fn pki_list_reports_provisioned_cas_and_json_shape() {
 
 #[test]
 fn pki_list_names_the_directory_checked_when_empty() {
-    let empty = tempfile::tempdir().unwrap();
+    let empty = caddy_rs_test_support::private_tempdir();
     let (code, stdout, stderr) =
         run_pki(&["pki", "list", "--data-dir", empty.path().to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -1370,7 +1370,7 @@ fn pki_list_names_the_directory_checked_when_empty() {
 
 #[test]
 fn pki_list_fails_loudly_for_a_missing_data_directory() {
-    let base = tempfile::tempdir().unwrap();
+    let base = caddy_rs_test_support::private_tempdir();
     let missing = base.path().join("does/not/exist");
     let (code, stdout, stderr) = run_pki(&["pki", "list", "--data-dir", missing.to_str().unwrap()]);
     assert_eq!(code, 1, "stderr: {stderr}");
@@ -1395,7 +1395,7 @@ fn pki_list_fails_loudly_for_a_missing_data_directory() {
 
 #[test]
 fn pki_list_fails_loudly_when_the_data_directory_is_a_file() {
-    let base = tempfile::tempdir().unwrap();
+    let base = caddy_rs_test_support::private_tempdir();
     let file = base.path().join("data-dir-is-a-file");
     std::fs::write(&file, b"not a directory").unwrap();
     let (code, stdout, stderr) = run_pki(&["pki", "list", "--data-dir", file.to_str().unwrap()]);
@@ -1410,7 +1410,7 @@ fn pki_list_uses_the_same_data_directory_resolution_as_run() {
     // A configured `storage.root` is the storage the server writes, so it wins over `--data-dir`
     // (the server's precedence in `caddy_rs_core::data_dir::resolve_server_data_dir`).
     let data = pki_data_dir_with_keys();
-    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = caddy_rs_test_support::private_tempdir();
     let config = elsewhere.path().join("caddy.json");
     let config_value = serde_json::json!({
         "storage": {"module": "file_system", "root": data.path().to_string_lossy()},
@@ -1434,7 +1434,7 @@ fn pki_list_uses_the_same_data_directory_resolution_as_run() {
     assert_eq!(value["authorities"].as_array().unwrap().len(), 2);
 
     // Caddy's `AppDataDir()`: `$XDG_DATA_HOME/caddy` is the default when no override is supplied.
-    let base = tempfile::tempdir().unwrap();
+    let base = caddy_rs_test_support::private_tempdir();
     let xdg = base.path().join("xdg");
     let work = base.path().join("work");
     let home = base.path().join("home");
@@ -1459,7 +1459,7 @@ fn pki_list_uses_the_same_data_directory_resolution_as_run() {
     assert_eq!(value["authorities"].as_array().unwrap().len(), 2);
 
     // The legacy `.caddy-rs` working-directory directory is still found, like the server's fallback.
-    let legacy_base = tempfile::tempdir().unwrap();
+    let legacy_base = caddy_rs_test_support::private_tempdir();
     let legacy_cwd = legacy_base.path().join("work");
     let legacy_home = legacy_base.path().join("home");
     let empty_xdg = legacy_base.path().join("xdg");
@@ -1557,7 +1557,7 @@ fn pki_list_reports_platform_trust_store_state() {
 fn pki_show_prints_subject_expiry_keys_and_ca_info() {
     let data = pki_data_dir_with_keys();
     let data_dir = data.path().to_str().unwrap();
-    let trust_prefix = tempfile::tempdir().unwrap();
+    let trust_prefix = caddy_rs_test_support::private_tempdir();
     let (code, stdout, stderr) = run_pki_with(
         &["pki", "show", "local", "--data-dir", data_dir],
         |command| {
@@ -1849,7 +1849,7 @@ fn pki_export_rejects_ambiguous_selectors_and_bad_output_paths() {
     assert!(!out.exists());
 
     // A CA with no intermediate reports that plainly instead of writing an empty file.
-    let root_only = tempfile::tempdir().unwrap();
+    let root_only = caddy_rs_test_support::private_tempdir();
     let ca = root_only.path().join("pki/authorities/root-only");
     std::fs::create_dir_all(&ca).unwrap();
     std::fs::copy(
@@ -1892,7 +1892,9 @@ fn trust_dry_run_prints_instructions_and_changes_nothing() {
     assert!(stdout.contains("CA id: local"), "{stdout}");
     assert!(stdout.contains("root certificate:"), "{stdout}");
     assert!(
-        stdout.contains("pki/authorities/local/root.crt"),
+        stdout
+            .replace(std::path::MAIN_SEPARATOR, "/")
+            .contains("pki/authorities/local/root.crt"),
         "{stdout}"
     );
     assert!(stdout.contains("caddy-rs test root"), "{stdout}");
@@ -1938,7 +1940,7 @@ fn trust_fails_loudly_before_touching_the_os_when_the_ca_is_missing() {
     assert!(stderr.contains("must be provisioned"), "{stderr}");
 
     // A missing data directory fails at CA lookup, before any installation step could run.
-    let empty = tempfile::tempdir().unwrap();
+    let empty = caddy_rs_test_support::private_tempdir();
     let (code, _stdout, stderr) = run_pki(&["trust", "--data-dir", empty.path().to_str().unwrap()]);
     assert_ne!(code, 0);
     assert!(
@@ -1949,7 +1951,7 @@ fn trust_fails_loudly_before_touching_the_os_when_the_ca_is_missing() {
 
 #[test]
 fn validate_reports_a_stable_error_code_and_a_did_you_mean_hint() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("config.json");
     std::fs::write(
         &config,
@@ -1976,7 +1978,7 @@ fn validate_reports_a_stable_error_code_and_a_did_you_mean_hint() {
 
 #[test]
 fn validate_keeps_the_plain_error_form_for_non_configuration_failures() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let missing = directory.path().join("does-not-exist.json");
     let (code, _stdout, stderr) = run(&["validate", "--config", missing.to_str().unwrap()]);
     assert_ne!(code, 0);
@@ -2017,7 +2019,7 @@ struct TrustFixture {
 
 #[cfg(unix)]
 fn trust_fixture(stub_tools: bool) -> TrustFixture {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let base = directory.path().to_path_buf();
     let root = base.join("rootfs");
     let home = base.join("home");
@@ -2101,7 +2103,7 @@ fn trust_uses_the_shared_data_directory_resolution() {
     // Caddy's `AppDataDir()` ($XDG_DATA_HOME/caddy) is used, and a legacy `.caddy-rs` directory is
     // only a fallback. Before T-CLI-011 trust kept the legacy resolver, so this test fails if the
     // shared resolver is dropped.
-    let base = tempfile::tempdir().unwrap();
+    let base = caddy_rs_test_support::private_tempdir();
     let xdg = base.path().join("xdg");
     let data = xdg.join("caddy");
     std::fs::create_dir_all(data.join("pki/authorities")).unwrap();
@@ -2240,7 +2242,7 @@ fn trust_fails_loudly_when_no_trust_store_can_be_updated() {
 #[cfg(unix)]
 #[test]
 fn trust_honours_install_trust_false_from_config_as_a_clear_no_op() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("config.json");
     std::fs::write(
         &config,
@@ -2312,7 +2314,7 @@ fn security_headers_json(fields: serde_json::Value) -> serde_json::Value {
 
 #[test]
 fn validate_applies_adapt_mode_to_security_headers() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
 
     // Acceptance (1): an invalid CSP fails validation with the located JSON path of the offending
     // directive and source (Caddyfile line/column locations belong to the adapter, T-ROUTE-051).
@@ -2400,7 +2402,7 @@ fn validate_applies_adapt_mode_to_security_headers() {
 
 #[test]
 fn adapt_mode_flag_controls_deprecated_alias_handling() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = write_caddyfile(&directory, ":8080 {\n\tskip_log\n\trespond \"ok\"\n}\n");
     let path = config.to_str().unwrap();
 
@@ -2436,7 +2438,7 @@ fn adapt_mode_flag_controls_deprecated_alias_handling() {
 
 #[test]
 fn adapt_mode_strict_still_accepts_log_skip() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = write_caddyfile(&directory, ":8080 {\n\tlog_skip\n\trespond \"ok\"\n}\n");
     let (code, stdout, stderr) = run(&[
         "adapt",
@@ -2455,7 +2457,7 @@ fn adapt_mode_strict_still_accepts_log_skip() {
 
 #[test]
 fn validate_honours_adapt_mode() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let skip_log = write_caddyfile(&directory, ":8080 {\n\tskip_log\n\trespond \"ok\"\n}\n");
 
     let (code, stdout, stderr) = run(&["validate", "--config", skip_log.to_str().unwrap()]);
@@ -2483,7 +2485,7 @@ fn validate_honours_adapt_mode() {
 
 #[test]
 fn run_honours_adapt_mode_before_starting_listeners() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = write_caddyfile(&directory, ":8080 {\n\tskip_log\n\trespond \"ok\"\n}\n");
     let (code, _stdout, stderr) = run_within(
         &[
@@ -2504,7 +2506,7 @@ fn run_honours_adapt_mode_before_starting_listeners() {
 
 #[test]
 fn unknown_adapt_mode_is_rejected_with_the_three_modes() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = write_caddyfile(&directory, ":8080 {\n\trespond \"ok\"\n}\n");
     let (code, _stdout, stderr) = run(&[
         "adapt",
@@ -2644,7 +2646,7 @@ fn environ_prints_caddys_header_and_the_process_environment() {
 
 #[test]
 fn environ_loads_envfiles_without_overwriting_and_reports_parse_errors() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let suffix = std::process::id();
     let key = format!("CADDY_RS_ENVFILE_TEST_{suffix}");
     let exported = format!("CADDY_RS_ENVFILE_EXPORTED_{suffix}");
@@ -2796,7 +2798,7 @@ fn completion_scripts_cover_every_subcommand_and_shell() {
 #[test]
 fn completion_install_writes_detected_shells_to_xdg_paths() {
     const MARKER: &str = "# generated by caddy-rs completion install; safe to delete with 'caddy-rs completion uninstall'";
-    let temp = tempfile::tempdir().unwrap();
+    let temp = caddy_rs_test_support::private_tempdir();
     let home = temp.path().join("home");
     let data = temp.path().join("xdg-data");
     let config = temp.path().join("xdg-config");
@@ -2859,7 +2861,7 @@ fn completion_install_writes_detected_shells_to_xdg_paths() {
 
 #[test]
 fn completion_install_shell_selects_only_that_shell() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = caddy_rs_test_support::private_tempdir();
     let home = temp.path().join("home");
     let data = temp.path().join("xdg-data");
     let config = temp.path().join("xdg-config");
@@ -2924,7 +2926,7 @@ fn completion_install_shell_selects_only_that_shell() {
 
 #[test]
 fn completion_install_is_idempotent() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = caddy_rs_test_support::private_tempdir();
     let home = temp.path().join("home");
     let data = temp.path().join("xdg-data");
     let config = temp.path().join("xdg-config");
@@ -2962,7 +2964,7 @@ fn completion_install_is_idempotent() {
 
 #[test]
 fn completion_status_reports_installed_then_stale() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = caddy_rs_test_support::private_tempdir();
     let home = temp.path().join("home");
     let data = temp.path().join("xdg-data");
     let config = temp.path().join("xdg-config");
@@ -3015,7 +3017,7 @@ fn completion_status_reports_installed_then_stale() {
 
 #[test]
 fn completion_uninstall_removes_only_marked_files() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = caddy_rs_test_support::private_tempdir();
     let home = temp.path().join("home");
     let data = temp.path().join("xdg-data");
     let config = temp.path().join("xdg-config");
@@ -3070,7 +3072,7 @@ fn completion_uninstall_removes_only_marked_files() {
 
 #[test]
 fn completion_install_refuses_to_overwrite_a_foreign_file() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = caddy_rs_test_support::private_tempdir();
     let home = temp.path().join("home");
     let data = temp.path().join("xdg-data");
     let config = temp.path().join("xdg-config");
@@ -3097,7 +3099,7 @@ fn completion_install_refuses_to_overwrite_a_foreign_file() {
 #[cfg(unix)]
 #[test]
 fn completion_install_refuses_a_dangling_symlink() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = caddy_rs_test_support::private_tempdir();
     let home = temp.path().join("home");
     let data = temp.path().join("xdg-data");
     let config = temp.path().join("xdg-config");
@@ -3137,7 +3139,7 @@ fn completion_install_refuses_a_dangling_symlink() {
 
 #[test]
 fn completion_install_writes_atomically_and_leaves_no_temporary_file() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = caddy_rs_test_support::private_tempdir();
     let home = temp.path().join("home");
     let data = temp.path().join("xdg-data");
     let config = temp.path().join("xdg-config");
@@ -3173,7 +3175,7 @@ fn completion_install_writes_atomically_and_leaves_no_temporary_file() {
 
 #[test]
 fn completion_install_and_uninstall_dry_run_write_nothing() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = caddy_rs_test_support::private_tempdir();
     let home = temp.path().join("home");
     let data = temp.path().join("xdg-data");
     let config = temp.path().join("xdg-config");
@@ -3219,7 +3221,7 @@ fn completion_install_and_uninstall_dry_run_write_nothing() {
 
 #[test]
 fn completion_shell_flag_rejects_unknown_values_with_the_accepted_set() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = caddy_rs_test_support::private_tempdir();
     let home = temp.path().join("home");
     let data = temp.path().join("xdg-data");
     let config = temp.path().join("xdg-config");
@@ -3244,7 +3246,7 @@ fn completion_shell_flag_rejects_unknown_values_with_the_accepted_set() {
 
 #[test]
 fn completion_install_without_a_detected_shell_fails() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = caddy_rs_test_support::private_tempdir();
     let home = temp.path().join("home");
     let data = temp.path().join("xdg-data");
     let config = temp.path().join("xdg-config");
@@ -3283,7 +3285,7 @@ fn run_with_layout(
 
 #[test]
 fn manpage_writes_root_and_subcommand_roff_pages() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let output = directory.path().join("man");
     let (code, stdout, stderr) = run(&["manpage", "--directory", output.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -3353,6 +3355,25 @@ fn manpage_requires_an_output_directory_with_caddys_exit_code() {
 use std::io::{BufRead, BufReader};
 use std::sync::mpsc;
 
+/// Ask a spawned server to stop the way a service manager would.
+///
+/// Unix: `SIGTERM`, which the server turns into a graceful shutdown (buffered logs are flushed).
+/// Windows has no signal that can be sent to one console child from a test (`Ctrl+C`/`Ctrl+Break`
+/// events go to a whole console), so the process is terminated; tests that assert on graceful
+/// behaviour (flushed buffers, the shutdown message) are Unix-only, and the Windows graceful stop is
+/// covered through the admin API's `/stop` instead.
+fn request_graceful_stop(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: `child.id()` is this live child's pid; SIGTERM is a valid signal.
+        unsafe { libc::kill(child.id() as libc::c_int, libc::SIGTERM) };
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+    }
+}
+
 /// A spawned `caddy-rs respond` process plus a line reader for its stdout.
 struct RespondProcess {
     child: Child,
@@ -3368,8 +3389,7 @@ impl RespondProcess {
 
     /// Send SIGTERM and wait for a graceful exit, returning the captured stderr.
     fn terminate(&mut self) -> String {
-        // SAFETY: `child.id()` is this live child's pid; SIGTERM is a valid signal.
-        unsafe { libc::kill(self.child.id() as libc::c_int, libc::SIGTERM) };
+        request_graceful_stop(&mut self.child);
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if self.child.try_wait().expect("poll respond child").is_some() {
@@ -3546,7 +3566,7 @@ fn free_port_pair() -> u16 {
 
 #[test]
 fn respond_serves_the_documented_default_and_prints_the_listen_address() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
     let mut server = spawn_respond(directory.path(), &["--listen", &listen], None);
@@ -3583,7 +3603,7 @@ impl RespondProcess {
 
 #[test]
 fn respond_serves_custom_status_body_and_headers() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let mut server = spawn_respond(
         directory.path(),
         &[
@@ -3640,7 +3660,7 @@ fn respond_serves_custom_status_body_and_headers() {
 
 #[test]
 fn respond_honours_head_semantics_and_caddy_positional_arguments() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let mut server = spawn_respond(
         directory.path(),
         &["--listen", "127.0.0.1:0", "--body", "hello"],
@@ -3684,7 +3704,7 @@ fn respond_honours_head_semantics_and_caddy_positional_arguments() {
 
 #[test]
 fn respond_reads_a_piped_stdin_body() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let mut server = spawn_respond(
         directory.path(),
         &["--listen", "127.0.0.1:0"],
@@ -3701,7 +3721,7 @@ fn respond_reads_a_piped_stdin_body() {
 
 #[test]
 fn respond_ignores_a_regular_file_stdin_redirect() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let page = directory.path().join("page.html");
     std::fs::write(&page, "file-body").expect("write stdin file");
     let stdin = std::fs::File::open(&page).expect("open stdin file");
@@ -3718,7 +3738,7 @@ fn respond_ignores_a_regular_file_stdin_redirect() {
 
 #[test]
 fn respond_expands_a_port_range_with_template_variables() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let base = free_port_pair();
     let listen = format!("127.0.0.1:{base}-{}", base + 1);
     let mut server = spawn_respond(
@@ -3748,9 +3768,10 @@ fn respond_expands_a_port_range_with_template_variables() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn respond_writes_the_access_log_when_requested() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let mut server = spawn_respond(
         directory.path(),
         &[
@@ -3813,7 +3834,7 @@ fn respond_ignores_systemd_socket_activation() {
 
     // Caddy's `respond` does not consult LISTEN_FDS; an inherited descriptor must not make the
     // command fail. The shell sets LISTEN_PID to the pid the final process keeps across exec.
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let inherited = TcpListener::bind("127.0.0.1:0").expect("inherited listener");
     let fd = inherited.as_raw_fd();
     let mut command = Command::new("sh");
@@ -3845,7 +3866,7 @@ fn respond_ignores_systemd_socket_activation() {
 
 #[test]
 fn respond_accepts_the_network_prefixes_caddy_drops() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     // Caddy's `buildHTTPServer` rebuilds the address with `JoinHostPort`, dropping the network
     // prefix; all of these end up as plain TCP listeners.
     let mut listens = vec!["tcp4/127.0.0.1:0", "udp/127.0.0.1:0", "udp4/127.0.0.1:0"];
@@ -3866,7 +3887,7 @@ fn respond_accepts_the_network_prefixes_caddy_drops() {
 
 #[test]
 fn respond_sanitizes_header_values_and_drops_bad_names_like_caddy() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let mut server = spawn_respond(
         directory.path(),
         &[
@@ -3899,7 +3920,7 @@ fn respond_sanitizes_header_values_and_drops_bad_names_like_caddy() {
 
 #[test]
 fn respond_applies_caddys_read_header_timeout() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let mut server = spawn_respond(directory.path(), &["--listen", "127.0.0.1:0"], None);
     let address = server.next_address();
     let mut stream =
@@ -4065,9 +4086,10 @@ fn storage_config(directory: &Path, name: &str, root: &Path) -> std::path::PathB
     let config = directory.join(name);
     std::fs::write(
         &config,
+        // Built with serde_json: a Windows root contains backslashes that must be escaped.
         format!(
-            "{{\"storage\":{{\"module\":\"file_system\",\"root\":\"{}\"}}}}\n",
-            root.display()
+            "{}\n",
+            serde_json::json!({"storage": {"module": "file_system", "root": root.to_str().unwrap()}})
         ),
     )
     .expect("write config");
@@ -4205,7 +4227,7 @@ fn storage_help_matches_caddys_usage_and_flags() {
 
 #[test]
 fn storage_export_writes_a_sorted_tar_of_the_storage_tree() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("storage");
     let files = populate_storage(&root);
     let config = storage_config(directory.path(), "config.json", &root);
@@ -4242,7 +4264,7 @@ fn storage_export_writes_a_sorted_tar_of_the_storage_tree() {
 
 #[test]
 fn storage_export_to_stdout_and_import_from_stdin_round_trip() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let source = directory.path().join("source");
     let files = populate_storage(&source);
     let source_config = storage_config(directory.path(), "source.json", &source);
@@ -4294,7 +4316,7 @@ fn storage_export_to_stdout_and_import_from_stdin_round_trip() {
 #[test]
 fn storage_import_writes_files_with_owner_only_mode() {
     use std::os::unix::fs::PermissionsExt;
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let source = directory.path().join("source");
     let files = populate_storage(&source);
     let source_config = storage_config(directory.path(), "source.json", &source);
@@ -4338,7 +4360,7 @@ fn storage_import_writes_files_with_owner_only_mode() {
 
 #[test]
 fn storage_requires_config_and_output_or_input_flags() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("storage");
     std::fs::create_dir_all(&root).unwrap();
     let config = storage_config(directory.path(), "config.json", &root);
@@ -4396,7 +4418,7 @@ fn storage_requires_config_and_output_or_input_flags() {
 
 #[test]
 fn storage_export_fails_when_the_storage_root_is_missing_and_leaves_the_output_alone() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let missing_root = directory.path().join("does-not-exist");
     let config = storage_config(directory.path(), "config.json", &missing_root);
     let output = directory.path().join("storage.tar");
@@ -4419,7 +4441,7 @@ fn storage_export_fails_when_the_storage_root_is_missing_and_leaves_the_output_a
 
 #[test]
 fn storage_export_writes_an_empty_archive_for_an_empty_root() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("empty");
     std::fs::create_dir_all(&root).unwrap();
     let config = storage_config(directory.path(), "config.json", &root);
@@ -4444,7 +4466,7 @@ fn storage_export_writes_an_empty_archive_for_an_empty_root() {
 
 #[test]
 fn storage_rejects_an_unsupported_storage_module() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("config.json");
     std::fs::write(
         &config,
@@ -4468,7 +4490,7 @@ fn storage_rejects_an_unsupported_storage_module() {
 
 #[test]
 fn storage_import_refuses_archive_keys_outside_the_root() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("storage");
     std::fs::create_dir_all(&root).unwrap();
     let config = storage_config(directory.path(), "config.json", &root);
@@ -4502,7 +4524,7 @@ fn storage_import_refuses_archive_keys_outside_the_root() {
 
 #[test]
 fn storage_import_reports_a_non_tar_input_and_leaves_the_root_empty() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("storage");
     std::fs::create_dir_all(&root).unwrap();
     let config = storage_config(directory.path(), "config.json", &root);
@@ -4533,7 +4555,7 @@ fn storage_import_reports_a_non_tar_input_and_leaves_the_root_empty() {
 
 #[test]
 fn storage_accepts_an_empty_archive_as_a_successful_no_op() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("storage");
     std::fs::create_dir_all(&root).unwrap();
     let config = storage_config(directory.path(), "config.json", &root);
@@ -4559,7 +4581,7 @@ fn storage_accepts_an_empty_archive_as_a_successful_no_op() {
 
 #[test]
 fn storage_defaults_to_the_caddy_data_directory() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let data_home = directory.path().join("xdg");
     let storage_root = data_home.join("caddy");
     std::fs::create_dir_all(storage_root.join("acme")).unwrap();
@@ -4591,7 +4613,7 @@ fn storage_defaults_to_the_caddy_data_directory() {
 
 #[test]
 fn storage_accepts_a_caddyfile_config() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let data_home = directory.path().join("xdg");
     let storage_root = data_home.join("caddy");
     std::fs::create_dir_all(storage_root.join("pki/authorities/local")).unwrap();
@@ -4627,7 +4649,7 @@ fn storage_accepts_a_caddyfile_config() {
 
 #[test]
 fn storage_export_reports_an_unwritable_output_path() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("storage");
     std::fs::create_dir_all(&root).unwrap();
     let config = storage_config(directory.path(), "config.json", &root);
@@ -4646,7 +4668,7 @@ fn storage_export_reports_an_unwritable_output_path() {
 
 #[test]
 fn storage_import_cleans_a_dot_prefixed_archive_key_into_the_root() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("storage");
     std::fs::create_dir_all(&root).unwrap();
     let config = storage_config(directory.path(), "config.json", &root);
@@ -4713,6 +4735,7 @@ fn start_pid(stdout: &str) -> i32 {
         .expect("numeric pid")
 }
 
+#[cfg(unix)]
 /// Liveness via `kill(pid, 0)`, ignoring a zombie that a non-reaping PID 1 has not collected.
 fn process_alive(pid: i32) -> bool {
     if unsafe { libc::kill(pid, 0) } != 0 {
@@ -4729,6 +4752,7 @@ fn process_alive(pid: i32) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn wait_for_process_exit(pid: i32, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -4740,9 +4764,10 @@ fn wait_for_process_exit(pid: i32, timeout: Duration) -> bool {
     !process_alive(pid)
 }
 
+#[cfg(unix)]
 #[test]
 fn start_reports_success_and_runs_in_the_background() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = start_config(directory.path());
     let stdout_path = directory.path().join("start.stdout");
     let stderr_path = directory.path().join("start.stderr");
@@ -4798,9 +4823,10 @@ fn start_reports_success_and_runs_in_the_background() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn start_without_config_loads_caddyfile_in_the_working_directory() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     start_caddyfile(directory.path());
     let stdout_path = directory.path().join("start.stdout");
     let stderr_path = directory.path().join("start.stderr");
@@ -4839,7 +4865,7 @@ fn start_without_config_loads_caddyfile_in_the_working_directory() {
 
 #[test]
 fn start_without_config_or_caddyfile_reports_child_failure() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let (code, stdout, stderr) = run_in(directory.path(), &["start"]);
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
@@ -4858,7 +4884,7 @@ fn start_without_config_or_caddyfile_reports_child_failure() {
 
 #[test]
 fn start_reports_child_failure_without_leaving_an_orphan() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let missing = directory.path().join("missing.json");
     let (code, stdout, stderr) = run_in(
         directory.path(),
@@ -4877,7 +4903,7 @@ fn start_reports_child_failure_without_leaving_an_orphan() {
 
 #[test]
 fn start_rejects_watch_and_pidfile_before_spawning() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     for (args, flag) in [
         (vec!["start", "--watch"], "--watch"),
         (vec!["start", "--pidfile", "caddy.pid"], "--pidfile"),
@@ -4893,9 +4919,10 @@ fn start_rejects_watch_and_pidfile_before_spawning() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn run_pingback_handshake_echoes_the_parent_token() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = start_config(directory.path());
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind pingback listener");
     let address = listener.local_addr().expect("pingback address");
@@ -4982,8 +5009,7 @@ impl FileServerProcess {
     ///
     /// A graceful shutdown flushes the buffered access-log sink; SIGKILL would not.
     fn terminate(&mut self) -> String {
-        // SAFETY: `child.id()` is this live child's pid; SIGTERM is a valid signal.
-        unsafe { libc::kill(self.child.id() as libc::c_int, libc::SIGTERM) };
+        request_graceful_stop(&mut self.child);
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if self
@@ -5145,7 +5171,7 @@ fn file_server_get_with_headers(
 
 #[test]
 fn file_server_serves_an_existing_file() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("site");
     std::fs::create_dir_all(&root).expect("create site root");
     std::fs::write(root.join("hello.txt"), "hello from file-server\n").expect("write file");
@@ -5166,7 +5192,7 @@ fn file_server_serves_an_existing_file() {
 
 #[test]
 fn file_server_returns_404_for_a_missing_file() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("site");
     std::fs::create_dir_all(&root).expect("create site root");
 
@@ -5177,7 +5203,7 @@ fn file_server_returns_404_for_a_missing_file() {
 
 #[test]
 fn file_server_browse_lists_a_directory() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("site");
     let sub = root.join("sub");
     std::fs::create_dir_all(&sub).expect("create sub directory");
@@ -5194,9 +5220,10 @@ fn file_server_browse_lists_a_directory() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn file_server_access_log_is_written_to_stderr() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("site");
     std::fs::create_dir_all(&root).expect("create site root");
     std::fs::write(root.join("hello.txt"), "hello\n").expect("write file");
@@ -5214,7 +5241,7 @@ fn file_server_access_log_is_written_to_stderr() {
 
 #[test]
 fn file_server_precompressed_serves_the_sidecar_with_its_encoding() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("site");
     std::fs::create_dir_all(&root).expect("create site root");
     std::fs::write(root.join("app.js"), "plain body").expect("write plain file");
@@ -5232,7 +5259,7 @@ fn file_server_precompressed_serves_the_sidecar_with_its_encoding() {
 
 #[test]
 fn file_server_templates_renders_the_served_page() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().join("site");
     std::fs::create_dir_all(&root).expect("create site root");
     std::fs::write(root.join("index.html"), "host={{.Host}}\n").expect("write template");
@@ -5245,7 +5272,7 @@ fn file_server_templates_renders_the_served_page() {
 
 #[test]
 fn file_server_rejects_domain_with_a_located_error_before_starting_a_listener() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
     let output = Command::new(binary())
@@ -5348,8 +5375,7 @@ impl ProxyProcess {
     ///
     /// A graceful shutdown flushes the buffered access-log sink; SIGKILL would not.
     fn terminate(&mut self) -> String {
-        // SAFETY: `child.id()` is this live child's pid; SIGTERM is a valid signal.
-        unsafe { libc::kill(self.child.id() as libc::c_int, libc::SIGTERM) };
+        request_graceful_stop(&mut self.child);
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if self
@@ -5614,7 +5640,7 @@ fn proxy_get(process: &ProxyProcess, port: u16, headers: &[(&str, &str)]) -> Htt
 
 #[test]
 fn reverse_proxy_forwards_to_a_local_upstream() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let upstream = spawn_upstream("proxied body");
     let (_server, port) = start_reverse_proxy(
         directory.path(),
@@ -5637,7 +5663,7 @@ fn reverse_proxy_forwards_to_a_local_upstream() {
 
 #[test]
 fn reverse_proxy_distributes_across_multiple_upstreams() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let alpha = spawn_upstream("alpha-body");
     let beta = spawn_upstream("beta-body");
     let (_server, port) = start_reverse_proxy(
@@ -5666,7 +5692,7 @@ fn reverse_proxy_distributes_across_multiple_upstreams() {
 
 #[test]
 fn reverse_proxy_sets_request_and_response_headers() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let upstream = spawn_upstream("headers");
     let (_server, port) = start_reverse_proxy(
         directory.path(),
@@ -5690,9 +5716,10 @@ fn reverse_proxy_sets_request_and_response_headers() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn reverse_proxy_access_log_is_written_to_stderr() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let upstream = spawn_upstream("logged");
     let (mut server, port) = start_reverse_proxy(
         directory.path(),
@@ -5796,7 +5823,7 @@ fn reverse_proxy_rejects_invalid_addresses() {
 
 #[test]
 fn reverse_proxy_https_without_internal_certs_provisions_a_local_certificate() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let data_dir = directory.path().join("data");
     let upstream = spawn_upstream("implicit tls upstream");
     let to = format!("127.0.0.1:{}", upstream.port);
@@ -5843,7 +5870,7 @@ fn reverse_proxy_https_without_internal_certs_provisions_a_local_certificate() {
 
 #[test]
 fn reverse_proxy_https_with_internal_certs_forces_the_internal_issuer_for_any_host() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let data_dir = directory.path().join("data");
     let upstream = spawn_upstream("internal cert upstream");
     let to = format!("127.0.0.1:{}", upstream.port);
@@ -5890,7 +5917,7 @@ fn reverse_proxy_disable_redirects_does_not_bind_the_http_port() {
             return;
         }
     }
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let data_dir = directory.path().join("data");
     let upstream = spawn_upstream("redirect upstream");
     let to = format!("127.0.0.1:{}", upstream.port);
@@ -5958,7 +5985,7 @@ fn reverse_proxy_rejects_unsupported_flags() {
 
 #[test]
 fn reverse_proxy_https_with_internal_certs_starts_and_provisions_the_ca() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let data_dir = directory.path().join("data");
     let upstream = spawn_upstream("tls upstream");
     let to = format!("127.0.0.1:{}", upstream.port);
@@ -6069,7 +6096,7 @@ fn unix_admin_request(socket: &std::path::Path, method: &str, target: &str) -> O
 #[cfg(unix)]
 #[test]
 fn reload_and_stop_reach_a_unix_socket_admin_endpoint() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = caddy_rs_test_support::private_tempdir();
     let socket = directory.path().join("admin.sock");
     let config = directory.path().join("config.json");
     let listen = format!("unix/{}", socket.display());
@@ -6181,7 +6208,7 @@ fn stop_orders_the_process_exit_after_the_shutdown() {
     use std::io::Write;
 
     const GRACE_PERIOD: Duration = Duration::from_millis(500);
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = caddy_rs_test_support::private_tempdir();
     let socket = directory.path().join("admin.sock");
     let config = directory.path().join("config.json");
     let listen = format!("unix/{}", socket.display());
@@ -6297,7 +6324,7 @@ fn stop_orders_the_process_exit_after_the_shutdown() {
 /// binding or uploading (ADR-0047 section 2; T-CORE-132 acceptance criterion 1).
 #[test]
 fn bind_fds_dry_run_prints_the_plan_and_exits() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("caddy.json");
     std::fs::write(
         &config,
@@ -6330,9 +6357,10 @@ fn bind_fds_dry_run_prints_the_plan_and_exits() {
 /// gone because the upload now exists, and the property worth keeping is the one below: a missing
 /// store is caught *before* any socket is taken, so a unit that forgot socket activation cannot
 /// leave orphaned bound ports behind.
+#[cfg(unix)]
 #[test]
 fn bind_fds_without_notify_socket_refuses_before_binding_anything() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("caddy.json");
     std::fs::write(
         &config,
@@ -6353,11 +6381,12 @@ fn bind_fds_without_notify_socket_refuses_before_binding_anything() {
     );
 }
 
+#[cfg(unix)]
 /// A UDP listener cannot be pre-bound, and the helper must say so naming the missing prerequisite
 /// rather than silently binding (DIV-0040, ADR-0047).
 #[test]
 fn bind_fds_refuses_a_udp_listener_naming_the_missing_prerequisite() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("caddy.json");
     std::fs::write(
         &config,
@@ -6366,7 +6395,7 @@ fn bind_fds_refuses_a_udp_listener_naming_the_missing_prerequisite() {
     .expect("write config");
 
     // Even WITH a store configured, UDP must be refused: the socket must not be bound.
-    let socket_dir = tempfile::tempdir().expect("socket dir");
+    let socket_dir = caddy_rs_test_support::private_tempdir();
     let socket_path = socket_dir.path().join("notify.sock");
     let _listener = std::os::unix::net::UnixDatagram::bind(&socket_path).expect("bind mock store");
 
@@ -6381,6 +6410,7 @@ fn bind_fds_refuses_a_udp_listener_naming_the_missing_prerequisite() {
     );
 }
 
+#[cfg(unix)]
 /// Read exactly one datagram from the mock fd store, returning its payload and any descriptors.
 ///
 /// The helper now sends two messages per listener (remove, then upload), so a test that read one
@@ -6427,6 +6457,7 @@ fn receive_one_datagram(store: &std::os::unix::net::UnixDatagram) -> (Vec<u8>, V
     (payload, descriptors)
 }
 
+#[cfg(unix)]
 /// The real upload path: with a mock store on a Unix datagram socket, the helper must bind the
 /// planned listener and deliver one descriptor carrying the plan's FD name.
 ///
@@ -6434,7 +6465,7 @@ fn receive_one_datagram(store: &std::os::unix::net::UnixDatagram) -> (Vec<u8>, V
 /// the unit level.
 #[test]
 fn bind_fds_uploads_a_bound_descriptor_named_after_the_plan() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("caddy.json");
     std::fs::write(
         &config,
@@ -6454,7 +6485,7 @@ fn bind_fds_uploads_a_bound_descriptor_named_after_the_plan() {
     )
     .expect("write config");
 
-    let socket_dir = tempfile::tempdir().expect("socket dir");
+    let socket_dir = caddy_rs_test_support::private_tempdir();
     let socket_path = socket_dir.path().join("notify.sock");
     let store = std::os::unix::net::UnixDatagram::bind(&socket_path).expect("bind mock store");
     store
@@ -6607,7 +6638,7 @@ fn bind_fds_uploads_a_bound_descriptor_named_after_the_plan() {
 /// configured listeners cannot collapse into one stored descriptor (ADR-0047 section 3).
 #[test]
 fn bind_fds_dry_run_keeps_distinct_wildcards_apart() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let config = directory.path().join("caddy.json");
     std::fs::write(
         &config,

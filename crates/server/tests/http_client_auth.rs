@@ -86,7 +86,8 @@ fn config_with_log(mode: &str, with_ca: bool, log_path: Option<&std::path::Path>
 async fn start(config: Config) -> (ServerRuntime, SocketAddr) {
     let store = Arc::new(GenerationStore::with_builtin_registry());
     store.load(config).expect("test config validates");
-    let mut runtime = ServerRuntime::new(Arc::clone(&store));
+    let mut runtime = ServerRuntime::new(Arc::clone(&store))
+        .with_data_root(caddy_rs_test_support::private_data_root());
     runtime.apply().await.expect("runtime applies");
     let address = runtime
         .listener_address("127.0.0.1:0")
@@ -152,7 +153,7 @@ async fn access_log_records_the_presented_client_certificate() {
     // Caddy's `request.tls` object carries `client_common_name`/`client_serial` from
     // `PeerCertificates[0]` (`modules/caddyhttp/marshalers.go:81-84`); caddy-rs used to leave both
     // absent even though the certificate reaches the request placeholders.
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let log_path = directory.path().join("access.log");
     let (mut runtime, address) =
         start(config_with_log("require_and_verify", true, Some(&log_path))).await;
@@ -241,7 +242,7 @@ async fn require_mode_exposes_unverified_certificate_fields() {
 /// (DIV-0085, T-TLS-083.)
 #[test]
 fn implicit_local_ca_authority_is_provisioned_for_client_auth_pools() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let runtime = runtime_with_data_root(directory.path());
     runtime
         .validate_provisioning()
@@ -283,7 +284,7 @@ fn implicit_local_ca_authority_is_provisioned_for_client_auth_pools() {
 #[test]
 fn validate_without_a_storage_root_provisions_the_implicit_local_ca() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let data_home = directory.path().join("data");
     // Pre-create Caddy's data directory so `resolve_server_data_dir` selects it deterministically:
     // a legacy `.caddy-rs` left in the package directory by another test binary is only preferred
@@ -335,7 +336,7 @@ fn validate_without_a_storage_root_provisions_the_implicit_local_ca() {
 /// when the tests run as root (a mode `0555` directory would still be writable for uid 0).
 #[test]
 fn unwritable_storage_root_fails_loudly_for_the_implicit_local_ca() {
-    let directory = tempfile::tempdir().expect("tempdir");
+    let directory = caddy_rs_test_support::private_tempdir();
     let not_a_directory = directory.path().join("storage-root-file");
     std::fs::write(&not_a_directory, b"not a directory").expect("write file");
     let error = runtime_with_data_root(&not_a_directory)
@@ -440,7 +441,7 @@ fn unverified_client_auth_mode_needs_acknowledgement_unless_stock_compat() {
         if stock_compat {
             value["stock_compat"] = serde_json::json!(true);
         }
-        let directory = tempfile::tempdir().expect("tempdir");
+        let directory = caddy_rs_test_support::private_tempdir();
         let store = Arc::new(GenerationStore::with_builtin_registry());
         store
             .load(Config::from_value(value).expect("config decodes"))

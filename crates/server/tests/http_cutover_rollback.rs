@@ -95,7 +95,8 @@ async fn invalid_reload_and_failed_apply_keep_old_generation_and_rollback_restor
     store
         .load(static_config("old"))
         .expect("generation A validates and loads");
-    let mut runtime = ServerRuntime::new(Arc::clone(&store));
+    let mut runtime = ServerRuntime::new(Arc::clone(&store))
+        .with_data_root(caddy_rs_test_support::private_data_root());
     runtime.apply().await.expect("generation A applies");
     let old_generation = runtime.status().generation_id.expect("A is active");
     let old_address = runtime
