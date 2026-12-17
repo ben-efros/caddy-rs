@@ -2253,8 +2253,8 @@ impl<S: UserStore> AuthnService<S> {
             tracing::warn!(%error, "running with Argon2 parameters below the OWASP minimum");
         }
         let secret = config.jwt_secret_source.resolve()?;
-        let encoding_key = EncodingKey::from_secret(&secret);
-        let decoding_key = DecodingKey::from_secret(&secret);
+        let encoding_key = EncodingKey::from_secret(&secret)?;
+        let decoding_key = DecodingKey::from_secret(&secret)?;
         // Fixed dummy secret: no account can authenticate against it, it exists only to spend the
         // same verification work on the unknown-username branch.
         let dummy_password_hash =
