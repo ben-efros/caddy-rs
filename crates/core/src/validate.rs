@@ -160,6 +160,22 @@ pub fn validate_config(config: &Config, registry: &ModuleRegistry) -> Result<Val
 /// listener reports the platform error at bind time.
 pub const UNIX_SOCKET_PATH_MAX: usize = 107;
 
+/// Windows has no Unix-domain socket listeners in this build: refuse the definition up front
+/// instead of letting it fail at bind time. A no-op on other platforms.
+fn reject_unix_socket_on_windows(listen: &str, path: &str) -> Result<()> {
+    if cfg!(windows) {
+        return Err(Error::invalid(
+            path.to_string(),
+            format!(
+                "Unix-domain sockets are not supported on Windows (`{listen}`); use a TCP \
+                 address such as `127.0.0.1:2019` instead"
+            ),
+        ));
+    }
+    let _ = (listen, path);
+    Ok(())
+}
+
 /// Validate the `admin.listen` address, applying the Unix socket rules to `unix/...` values.
 ///
 /// `unix//run/caddy-admin.sock` denotes the absolute path `/run/caddy-admin.sock` (the first
@@ -168,6 +184,7 @@ pub const UNIX_SOCKET_PATH_MAX: usize = 107;
 fn validate_admin_listen(listen: &str) -> Result<()> {
     let address = ListenAddr::parse_at(listen, "admin.listen")?;
     if address.network == Network::Unix {
+        reject_unix_socket_on_windows(listen, "admin.listen")?;
         validate_unix_socket_path(&address.address, "admin.listen")?;
     }
     Ok(())
@@ -1378,6 +1395,12 @@ impl Validator<'_> {
                             ));
                         }
                     }
+                }
+                if parsed.network == crate::Network::Unix {
+                    reject_unix_socket_on_windows(
+                        listen,
+                        &format!("{server_path}.listen[{index}]"),
+                    )?;
                 }
                 let listener_key = if parsed.network == crate::Network::Unix {
                     let normalized = crate::listen::normalized_unix_socket_path(&parsed.address);
@@ -2703,6 +2726,7 @@ mod tests {
         assert!(error.to_string().contains("already used by server `srv0`"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_duplicate_normalized_http_unix_listener_across_modes() {
         let config = Config::from_value(serde_json::json!({
@@ -2723,6 +2747,7 @@ mod tests {
         assert!(message.contains("normalized Unix socket path"), "{message}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_http_unix_listener_aliases_with_dot_components() {
         let config = Config::from_value(serde_json::json!({
@@ -2741,6 +2766,7 @@ mod tests {
         assert!(message.contains("/tmp/app.sock"), "{message}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_http_admin_cross_role_unix_collision() {
         let config = Config::from_value(serde_json::json!({
@@ -2760,6 +2786,7 @@ mod tests {
         assert!(message.contains("admin.listen"), "{message}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn allows_http_admin_cross_role_collision_when_admin_disabled() {
         let config = Config::from_value(serde_json::json!({
@@ -4292,6 +4319,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_relative_admin_unix_socket_path() {
         // `unix/run/caddy.sock` is the relative spelling; `unix//run/caddy.sock` would be the
@@ -4300,6 +4328,52 @@ mod tests {
         assert!(message.contains("admin.listen"), "{message}");
         assert!(message.contains("unix/caddy-admin.sock"), "{message}");
         assert!(message.contains("must be absolute"), "{message}");
+    }
+
+    /// Windows has no Unix-domain socket listeners, so `validate_config` refuses them up front
+    /// with a located error (rather than letting the bind fail later).
+    #[cfg(windows)]
+    #[test]
+    fn rejects_unix_socket_listeners_on_windows() {
+        let admin = Config::from_value(serde_json::json!({
+            "admin": { "listen": "unix//run/admin.sock" }
+        }))
+        .expect("model decodes");
+        let message = validate_config(&admin, &registry())
+            .expect_err("admin unix socket must fail on Windows")
+            .to_string();
+        assert!(message.contains("admin.listen"), "{message}");
+        assert!(message.contains("not supported on Windows"), "{message}");
+
+        let http = Config::from_value(serde_json::json!({
+            "apps": {"http": {"servers": {"srv0": {
+                "listen": [":8080", "unix//run/http.sock"],
+                "routes": []
+            }}}}
+        }))
+        .expect("model decodes");
+        let message = validate_config(&http, &registry())
+            .expect_err("http unix socket must fail on Windows")
+            .to_string();
+        assert!(
+            message.contains("apps.http.servers.srv0.listen[1]"),
+            "{message}"
+        );
+        assert!(message.contains("not supported on Windows"), "{message}");
+    }
+
+    /// TCP listeners are unaffected on every platform.
+    #[test]
+    fn tcp_listeners_still_validate_everywhere() {
+        let config = Config::from_value(serde_json::json!({
+            "admin": { "listen": "127.0.0.1:2019" },
+            "apps": {"http": {"servers": {"srv0": {
+                "listen": ["127.0.0.1:8080"],
+                "routes": []
+            }}}}
+        }))
+        .expect("model decodes");
+        validate_config(&config, &registry()).expect("tcp config is valid");
     }
 
     /// The valid-mode half needs `/run` to exist as a parent directory, which only holds on Unix.
@@ -4334,6 +4408,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_admin_unix_socket_path_with_missing_parent() {
         let message = admin_listen_error("unix//nonexistent-caddy-admin-dir/caddy-admin.sock");
@@ -4361,6 +4436,7 @@ mod tests {
         assert!(message.contains(&dir.display().to_string()), "{message}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_admin_unix_socket_path_over_sockaddr_un_limit() {
         let long = format!("unix//run/{}.sock", "a".repeat(UNIX_SOCKET_PATH_MAX));
@@ -4370,6 +4446,7 @@ mod tests {
         assert!(message.contains("107"), "{message}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn unix_socket_path_length_boundary_matches_sockaddr_un() {
         // The limit applies to the absolute path (after `unix/`), and `sun_path` must also hold
@@ -4393,6 +4470,7 @@ mod tests {
         assert!(message.contains("107-byte"), "{message}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_admin_unix_socket_path_with_null_byte() {
         let message = admin_listen_error("unix//run/caddy\0-admin.sock");
