@@ -881,6 +881,9 @@ impl Handler for FileServerHandler {
                     | Ok(Opened::NotRegular)
                     | Ok(Opened::Directory(_)) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    // Caddy ignores a failed stat on an index candidate; an index name that
+                    // cannot exist on Windows (for example `in*dex.html`) is simply skipped.
+                    Err(error) if is_invalid_name_error(&error) => {}
                     Err(error) => return Err(Error::Io(error)),
                 }
             }
@@ -2067,12 +2070,13 @@ impl HideMatcher {
     }
 }
 
-/// True for the Windows errors that mean "this name is not a valid path" (as opposed to missing
-/// or inaccessible): 123 `ERROR_INVALID_NAME` (`*`, `?`, `"`, `<`, `>`, `|`), 161
-/// `ERROR_BAD_PATHNAME`, 206 `ERROR_FILENAME_EXCED_RANGE`, 267 `ERROR_DIRECTORY`.
+/// True for the Windows error that means "this name is not a valid path" (as opposed to missing
+/// or inaccessible): 123 `ERROR_INVALID_NAME` (`*`, `?`, `"`, `<`, `>`, `|`, or an over-long
+/// component). Other path errors (161, 206, 267) are deliberately not mapped: they could not be
+/// provoked on the request path, and 267 can be a legitimate "not found".
 /// Always false elsewhere, where these requests fail as an ordinary not-found.
 fn is_invalid_name_error(error: &std::io::Error) -> bool {
-    cfg!(windows) && matches!(error.raw_os_error(), Some(123 | 161 | 206 | 267))
+    cfg!(windows) && matches!(error.raw_os_error(), Some(123))
 }
 
 fn forbidden() -> Outcome {
