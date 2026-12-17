@@ -843,6 +843,15 @@ impl Handler for FileServerHandler {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return self.not_found(request)
             }
+            // Caddy maps a stat failure that is neither "not found" nor "permission denied" to
+            // `fs.ErrInvalid` and answers 400 (`mapDirOpenError`, staticfiles.go). On Windows that
+            // is how a request name containing `*` or `?` fails (`ERROR_INVALID_NAME`).
+            Err(error) if is_invalid_name_error(&error) => {
+                return Ok(Outcome::Respond(Response::text(
+                    StatusCode::BAD_REQUEST,
+                    "400 Bad Request",
+                )))
+            }
             Err(error) => return Err(Error::Io(error)),
         };
         let mut implicit_index = false;
@@ -1278,8 +1287,13 @@ async fn path_contains_symlink(path: &Path, root: &Path) -> Result<bool> {
                     }
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // The path (or a parent) does not exist; keep checking ancestors.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || is_invalid_name_error(&error) =>
+            {
+                // The path (or a parent) does not exist, or (Windows) the name cannot exist at
+                // all, so it cannot be a link; keep checking ancestors. The open that follows
+                // reports the invalid name as a 400.
             }
             Err(error) => return Err(Error::Io(error)),
         }
@@ -2051,6 +2065,14 @@ impl HideMatcher {
             glob_match(pattern, &filename_abs, windows)
         })
     }
+}
+
+/// True for the Windows errors that mean "this name is not a valid path" (as opposed to missing
+/// or inaccessible): 123 `ERROR_INVALID_NAME` (`*`, `?`, `"`, `<`, `>`, `|`), 161
+/// `ERROR_BAD_PATHNAME`, 206 `ERROR_FILENAME_EXCED_RANGE`, 267 `ERROR_DIRECTORY`.
+/// Always false elsewhere, where these requests fail as an ordinary not-found.
+fn is_invalid_name_error(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(123 | 161 | 206 | 267))
 }
 
 fn forbidden() -> Outcome {

@@ -629,6 +629,35 @@ async fn serve_http_stat_errors() {
     }
 }
 
+/// Windows cannot name a file with `*`, `?`, `"`, `<`, `>` or `|`. Stock Caddy maps the resulting
+/// invalid-name stat error to `fs.ErrInvalid` and answers 400 (`mapDirOpenError`, staticfiles.go);
+/// anything that is not invalid-name (a plain miss) stays 404.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_invalid_name_request_is_a_bad_request() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_fixture_file(&dir.path().join("file.txt"), b"test");
+    std::fs::create_dir(dir.path().join("dir")).expect("mkdir");
+    let handler = handler_from_json(
+        dir.path(),
+        serde_json::json!({ "handler": "file_server", "root": dir.path() }),
+    );
+    for target in [
+        "a%2A", "a%3F", "a%3Cb", "a%3Eb", "a%7Cb", "a%22b", "dir/%2A",
+    ] {
+        let req = request(Method::GET, &format!("http://example.com/{target}"), &[]);
+        let Outcome::Respond(response) = handler.handle(req).await.expect("handled") else {
+            panic!("expected response")
+        };
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{target}");
+    }
+    let req = request(Method::GET, "http://example.com/missing.txt", &[]);
+    let Outcome::Respond(response) = handler.handle(req).await.expect("handled") else {
+        panic!("expected response")
+    };
+    assert_eq!(response.status, StatusCode::NOT_FOUND);
+}
+
 /// Test hidden precompressed sidecar in root (ported from staticfiles_hide_test.go)
 /// Note: caddy-rs precompressed sidecar selection happens before hide check
 #[tokio::test]
