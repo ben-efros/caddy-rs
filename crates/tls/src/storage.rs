@@ -710,13 +710,29 @@ pub(crate) fn serialize_certificate_metadata(
 /// port is stored in the same directory as under Caddy. It also keeps the name valid on Windows,
 /// where `:` is reserved and a directory called `localhost:14000-dir` cannot be created.
 ///
-/// This mirrors CertMagic's `ACMEIssuer.IssuerKey` and Caddy's `InternalIssuer.IssuerKey`.
+/// Beyond `:`, the remaining `KeyBuilder.Safe` substitutions are applied (` ` -> `_`, `+` ->
+/// `_plus_`, `*` -> `wildcard_`, `..` removed, any other character outside `[A-Za-z0-9_.-]` (CertMagic also keeps `@`, which this crate's
+/// issuer-directory rule does not allow)
+/// dropped), so the result is always a valid issuer directory component, including for an IPv6
+/// literal (`https://[::1]:14000/dir` -> `--1-14000-dir`).
+///
+/// Deliberate difference: CertMagic also lower-cases the key and parses the URL (dropping
+/// userinfo, query and fragment, and trimming a trailing `/`); this function does not, so an
+/// existing upper-case directory such as `acme.zerossl.com-v2-DV90` keeps its name.
 pub fn caddy_issuer_key(ca: &str) -> String {
     let key = match ca.find("://") {
         Some(scheme_end) => ca[scheme_end + 3..].replace('/', "-"),
         None => ca.to_string(),
     };
-    key.replace(':', "-")
+    key.trim()
+        .replace(' ', "_")
+        .replace('+', "_plus_")
+        .replace('*', "wildcard_")
+        .replace(':', "-")
+        .replace("..", "")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        .collect()
 }
 
 /// Convert a certificate name (possibly a wildcard) to CertMagic's filesystem-safe name.
@@ -1992,7 +2008,21 @@ mod tests {
             caddy_issuer_key("https://127.0.0.1:14000/directory"),
             "127.0.0.1-14000-directory"
         );
-        assert!(!caddy_issuer_key("https://[::1]:14000/dir").contains(':'));
+        assert_eq!(caddy_issuer_key("https://[::1]:14000/dir"), "--1-14000-dir");
+        // Every result is a valid issuer directory component.
+        for ca in [
+            "https://[::1]:14000/dir",
+            "https://u:p@host:1/dir?x=1#f",
+            "host\\x",
+            "host/dir+x",
+            "my ca",
+            "https://a/..",
+        ] {
+            let key = caddy_issuer_key(ca);
+            assert!(is_issuer_component(&key), "{ca} -> {key}");
+        }
+        assert_eq!(caddy_issuer_key("https://host/dir+x"), "host-dir_plus_x");
+        assert_eq!(caddy_issuer_key("my ca"), "my_ca");
         // Internal issuers use the CA ID unchanged.
         assert_eq!(caddy_issuer_key("local"), "local");
         assert_eq!(caddy_issuer_key("my-ca"), "my-ca");
