@@ -1,0 +1,45 @@
+[package]
+name = "caddy-rs-authgw"
+description = "Auth gateway foundations: signer keyring (ES256/RS256, kid, rotation) and JWKS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Crypto: audited RustCrypto crates only — no hand-rolled key math. `rsa` is already in the
+# lockfile via caddy-rs-tls (T-DEPS-014 audit gate); `p256`/`ecdsa`/`pkcs8`/`spki` are the
+# RustCrypto P-256 stack used for ES256. Feature sets are the minimum each surface needs:
+#   p256  ecdsa  -> ECDSA signing/verification types re-exported as `p256::ecdsa`
+#   p256  pkcs8  -> PKCS#8 (de)serialization of P-256 keys
+#   rsa   std/encoding/pkcs1v15 -> RSA PKCS#1 v1.5 (RS256) and PKCS#8 decode/encode; the
+#          `sha2` re-export (`rsa::sha2::Sha256`) supplies the digest-0.11 `Sha256` that
+#          `rsa::pkcs1v15::SigningKey` requires (same feature set caddy-rs-tls declares)
+#   ecdsa sha2   -> the `Signer<Sha256>` impl used for the ES256 digest
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "getrandom"] }
+ecdsa = { version = "0.17", features = ["sha2", "pkcs8"] }
+rsa = { version = "0.10", default-features = false, features = [
+    "std",
+    "encoding",
+    "pkcs1v15",
+] }
+# PKCS#8/spki traits used directly so both key stacks share one (de)serialization surface.
+pkcs8 = { version = "0.11", features = ["std", "alloc"] }
+spki = { version = "0.8", features = ["std", "alloc"] }
+# OS randomness for key generation and kid derivation. `rsa` 0.10 and the p256/ecdsa 0.14
+# stack both take their RNG bounds from `rand_core` 0.10, whose OS source is getrandom's
+# `SysRng` (the workspace `rand` 0.8 `OsRng` implements the older rand_core 0.6 traits).
+getrandom = { version = "0.4", features = ["sys_rng"] }
+# base64url (unpadded) for JWK parameter encoding; already in the lockfile via authn.
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# Key files are checked/created with a protected DACL on Windows, mirroring `caddy-rs-authn`.
+caddy-rs-fsperm = { path = "../fsperm" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
