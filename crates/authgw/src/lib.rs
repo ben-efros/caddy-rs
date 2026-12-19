@@ -14,6 +14,7 @@
 
 pub mod keyring;
 pub mod seam;
+pub mod session;
 pub mod store;
 pub mod store_file;
 pub mod store_memory;
@@ -21,6 +22,7 @@ pub mod webauthn_register;
 
 pub use keyring::{FileSignerKeyring, KeyAlg, KeyStatus, KeyringError, SignerKeyring, SigningKey};
 pub use seam::{SeamError, Signer, Verifier};
+pub use session::{CreateResult, SessionError, SessionManager};
 pub use webauthn_register::{
     RegisteredCredential, RegistrationCeremony, RegistrationError, RegistrationStartResult,
 };
