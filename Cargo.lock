@@ -475,6 +475,8 @@ dependencies = [
  "spki",
  "tempfile",
  "thiserror 2.0.21",
+ "url",
+ "uuid",
  "webauthn-rs",
 ]
 
