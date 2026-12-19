@@ -1332,7 +1332,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde-wincode",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tempfile",
  "tokio",
  "tokio-seqpacket",
