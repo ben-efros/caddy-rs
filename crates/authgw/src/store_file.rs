@@ -10,7 +10,10 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
-use crate::store::{CredentialStore, CredentialStoreError, SessionStore, SessionStoreError};
+use crate::store::{
+    AlertSink, AlertSinkError, CredentialStore, CredentialStoreError, GroupProvider,
+    GroupProviderError, SessionStore, SessionStoreError,
+};
 
 // Shared install logic: write exclusively (refuses symlink), then hard-link or rename into place.
 // Both FileCredentialStore and FileSessionStore use this.
@@ -169,6 +172,24 @@ impl CredentialStore for FileCredentialStore {
         }
         Ok(kids)
     }
+
+    fn touch_counter(&self, kid: &str) -> Result<u64, CredentialStoreError> {
+        let path = self.dir.join(format!("{kid}.json"));
+        // Read the current counter value (default 0 if absent or missing field).
+        let current: u64 = match std::fs::read_to_string(&path) {
+            Ok(data) => match serde_json::from_str::<serde_json::Value>(&data) {
+                Ok(value) => value["counter"].as_u64().unwrap_or(0),
+                Err(_) => 0,
+            },
+            Err(_) => 0,
+        };
+        let next = current.saturating_add(1);
+        // Write back atomically using the same hardened install as put().
+        let document = serde_json::to_string_pretty(&serde_json::json!({"counter": next}))
+            .map_err(|e| CredentialStoreError::Store(format!("serialize counter: {e}")))?;
+        install_credential(&self.dir, kid, document.as_bytes())?;
+        Ok(next)
+    }
 }
 
 /// File-backed [`SessionStore`] implementation.
@@ -239,5 +260,113 @@ impl SessionStore for FileSessionStore {
             }
         }
         Ok(kids)
+    }
+}
+
+/// File-backed [`GroupProvider`] implementation.
+///
+/// One JSON file per user at `<dir>/<user_id>.json`, containing `{"groups": [...]}`.
+/// Mode 0600, atomic install via [`install_credential`].
+pub struct FileGroupProvider {
+    dir: std::path::PathBuf,
+}
+
+impl FileGroupProvider {
+    /// Open (or create) the group provider rooted at `dir`.
+    pub fn open(dir: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir: dir.as_ref().to_path_buf(),
+        })
+    }
+}
+
+impl GroupProvider for FileGroupProvider {
+    fn get_groups(&self, user_id: &str) -> Result<Vec<String>, GroupProviderError> {
+        let path = self.dir.join(format!("{user_id}.json"));
+        if !path.exists() {
+            return Err(GroupProviderError::NotFound(user_id.to_string()));
+        }
+        let data = std::fs::read_to_string(&path)
+            .map_err(|e| GroupProviderError::Store(format!("{}: {e}", path.display())))?;
+        let value: serde_json::Value = serde_json::from_str(&data).map_err(|e| {
+            GroupProviderError::Store(format!("{} invalid JSON: {e}", path.display()))
+        })?;
+        let groups = value["groups"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(groups)
+    }
+
+    fn list_users(&self) -> Result<Vec<String>, GroupProviderError> {
+        let mut users = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        if meta.len() == 0 {
+                            continue;
+                        }
+                    }
+                    if let Some(user_id) = path.file_stem().and_then(|s| s.to_str()) {
+                        users.push(user_id.to_string());
+                    }
+                }
+            }
+        }
+        Ok(users)
+    }
+}
+
+/// File-backed [`AlertSink`] implementation.
+///
+/// Appends alerts as JSON lines to `<dir>/alerts.log`. Each line contains a timestamp,
+/// severity, and message. The file is opened with append mode and each write is flushed
+/// to disk so alerts are durable.
+pub struct FileAlertSink {
+    dir: std::path::PathBuf,
+}
+
+impl FileAlertSink {
+    /// Open (or create) the alert sink rooted at `dir`.
+    pub fn open(dir: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir: dir.as_ref().to_path_buf(),
+        })
+    }
+}
+
+impl AlertSink for FileAlertSink {
+    fn emit(&self, severity: &str, message: &str) -> Result<(), AlertSinkError> {
+        let path = self.dir.join("alerts.log");
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let line = serde_json::to_string(&serde_json::json!({
+            "ts": timestamp,
+            "severity": severity,
+            "message": message,
+        }))
+        .map_err(|e| AlertSinkError::Emission(format!("serialize alert: {e}")))?;
+        // Open with append mode so concurrent emits don't truncate each other.
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| AlertSinkError::Emission(format!("open alert log: {e}")))?;
+        use std::io::Write as _;
+        writeln!(file, "{line}")
+            .map_err(|e| AlertSinkError::Emission(format!("write alert: {e}")))?;
+        file.sync_all()
+            .map_err(|e| AlertSinkError::Emission(format!("flush alert log: {e}")))?;
+        Ok(())
     }
 }

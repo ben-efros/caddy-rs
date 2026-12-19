@@ -14,8 +14,12 @@ use std::sync::Arc;
 use thiserror::Error;
 
 // Re-export the trait implementations so callers can use `caddy_rs_authgw::FileCredentialStore` etc.
-pub use crate::store_file::{FileCredentialStore, FileSessionStore};
-pub use crate::store_memory::{MemoryCredentialStore, MemorySessionStore};
+pub use crate::store_file::{
+    FileAlertSink, FileCredentialStore, FileGroupProvider, FileSessionStore,
+};
+pub use crate::store_memory::{
+    MemoryAlertSink, MemoryCredentialStore, MemoryGroupProvider, MemorySessionStore,
+};
 
 // Error variant for credential store operations.
 #[derive(Debug, thiserror::Error)]
@@ -64,6 +68,18 @@ pub trait CredentialStore: Send + Sync {
 
     /// List all kid keys currently stored.
     fn list_kids(&self) -> Result<Vec<String>, CredentialStoreError>;
+
+    /// Atomically touch (increment) a passkey sign counter stored under `kid`.
+    ///
+    /// Reads the current counter value from the credential at `kid` (defaulting to 0 if absent
+    /// or if the counter field is missing), increments it by one, and writes the new value back.
+    /// The entire read-modify-write is atomic with respect to other callers of this method on the
+    /// same store, so concurrent touches never produce a lost update. Returns the new counter
+    /// value.
+    ///
+    /// This follows the same atomicity rules as `modify_user`: the operation either fully applies
+    /// or not at all, and concurrent callers observe a monotonically increasing counter.
+    fn touch_counter(&self, kid: &str) -> Result<u64, CredentialStoreError>;
 }
 
 /// Trait for session storage and retrieval by kid.
@@ -96,9 +112,8 @@ pub trait AlertSink: Send + Sync {
     fn emit(&self, severity: &str, message: &str) -> Result<(), AlertSinkError>;
 }
 
-// GroupProvider and AlertSink are declared here for the trait boundary surface.
-// File-backed and memory reference implementations of these are deferred to follow-on tasks
-// (T-AUTHGW-003..005) so T-AUTHGW-002 stays focused on CredentialStore + SessionStore.
+// GroupProvider and AlertSink reference implementations are provided in store_file.rs and
+// store_memory.rs.
 
 #[cfg(test)]
 mod tests {

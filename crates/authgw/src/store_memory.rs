@@ -7,7 +7,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use crate::store::{CredentialStore, CredentialStoreError, SessionStore, SessionStoreError};
+use crate::store::{
+    AlertSink, AlertSinkError, CredentialStore, CredentialStoreError, GroupProvider,
+    GroupProviderError, SessionStore, SessionStoreError,
+};
 
 /// Memory-backed [`CredentialStore`].
 pub struct MemoryCredentialStore {
@@ -60,6 +63,25 @@ impl CredentialStore for MemoryCredentialStore {
             .read()
             .map_err(|e| CredentialStoreError::Store(format!("poisoned: {e}")))?;
         Ok(guard.keys().cloned().collect())
+    }
+
+    fn touch_counter(&self, kid: &str) -> Result<u64, CredentialStoreError> {
+        // Read-modify-write under a single write lock so concurrent touches are serialized
+        // and never lose an update (modify_user-style atomicity).
+        let mut guard = self
+            .store
+            .write()
+            .map_err(|e| CredentialStoreError::Store(format!("poisoned: {e}")))?;
+        let current: u64 = guard
+            .get(kid)
+            .and_then(|v| v["counter"].as_u64())
+            .unwrap_or(0);
+        let next = current.saturating_add(1);
+        guard.insert(
+            kid.to_string(),
+            Arc::new(serde_json::json!({"counter": next})),
+        );
+        Ok(next)
     }
 }
 
@@ -114,5 +136,78 @@ impl SessionStore for MemorySessionStore {
             .read()
             .map_err(|e| SessionStoreError::Store(format!("poisoned: {e}")))?;
         Ok(guard.keys().cloned().collect())
+    }
+}
+
+/// Memory-backed [`GroupProvider`].
+///
+/// Groups are stored as `HashMap<String, Vec<String>>` under `RwLock`.
+pub struct MemoryGroupProvider {
+    store: RwLock<HashMap<String, Vec<String>>>,
+}
+
+impl Default for MemoryGroupProvider {
+    fn default() -> Self {
+        Self {
+            store: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl GroupProvider for MemoryGroupProvider {
+    fn get_groups(&self, user_id: &str) -> Result<Vec<String>, GroupProviderError> {
+        let guard = self
+            .store
+            .read()
+            .map_err(|e| GroupProviderError::Store(format!("poisoned: {e}")))?;
+        guard
+            .get(user_id)
+            .cloned()
+            .ok_or(GroupProviderError::NotFound(user_id.to_string()))
+    }
+
+    fn list_users(&self) -> Result<Vec<String>, GroupProviderError> {
+        let guard = self
+            .store
+            .read()
+            .map_err(|e| GroupProviderError::Store(format!("poisoned: {e}")))?;
+        Ok(guard.keys().cloned().collect())
+    }
+}
+
+/// Memory-backed [`AlertSink`].
+///
+/// Stores emitted alerts in a `Vec` under `RwLock`, useful for testing that alerts were emitted.
+pub struct MemoryAlertSink {
+    alerts: RwLock<Vec<(String, String)>>,
+}
+
+impl Default for MemoryAlertSink {
+    fn default() -> Self {
+        Self {
+            alerts: RwLock::new(Vec::new()),
+        }
+    }
+}
+
+impl AlertSink for MemoryAlertSink {
+    fn emit(&self, severity: &str, message: &str) -> Result<(), AlertSinkError> {
+        let mut guard = self
+            .alerts
+            .write()
+            .map_err(|e| AlertSinkError::Emission(format!("poisoned: {e}")))?;
+        guard.push((severity.to_string(), message.to_string()));
+        Ok(())
+    }
+}
+
+impl MemoryAlertSink {
+    /// Allow tests to inspect emitted alerts.
+    pub fn alerts(&self) -> Vec<(String, String)> {
+        self.alerts
+            .read()
+            .map_err(|_| AlertSinkError::Emission("poisoned".to_string()))
+            .unwrap()
+            .clone()
     }
 }
