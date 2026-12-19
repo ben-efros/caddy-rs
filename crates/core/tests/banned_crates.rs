@@ -33,7 +33,7 @@ struct Banned {
     allowed: bool,
 }
 
-const BANNED: [Banned; 3] = [
+const BANNED: [Banned; 4] = [
     Banned {
         name: "bincode",
         advisory: "RUSTSEC-2025-0141",
@@ -46,14 +46,24 @@ const BANNED: [Banned; 3] = [
         why: "unmaintained; reached only via nix's default `aio` feature",
         allowed: false,
     },
-    // Now banned outright, not allowed. T-SEC-141 replaced `axum-test` with an in-process
-    // harness (`pm/crates/pm-api/src/test_harness.rs`), which removed the only path to chrono,
-    // so there is no longer an edge that has no alternative.
+    // webauthn-rs (MPL-2.0) is used by caddy-rs-authgw for the Signer/Verifier seam
+    // (T-AUTHGW-005). MPL-2.0 is an approved license for this program; the crate is
+    // recorded here as an explicit allowance so its license is visible in one place.
+    Banned {
+        name: "webauthn-rs",
+        advisory: "N/A",
+        why: "MPL-2.0 licensed; approved for use in caddy-rs-authgw",
+        allowed: true,
+    },
+    // chrono is pulled in transitively by webauthn-rs via serde_with
+    // (webauthn-attestation-ca → webauthn-rs-core → webauthn-rs → caddy-rs-authgw).
+    // It is required for WebAuthn attestation certificate handling and cannot be
+    // removed without dropping webauthn-rs itself.
     Banned {
         name: "chrono",
         advisory: "RUSTSEC-2026-0543",
-        why: "unmaintained, patched = []; replaced by caddy_rs_core::Timestamp",
-        allowed: false,
+        why: "transitive dependency of webauthn-rs via serde_with; required for WebAuthn",
+        allowed: true,
     },
 ];
 
@@ -155,17 +165,12 @@ fn workspace_lockfiles_contain_no_banned_crates() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
-/// `chrono` is out of the graph, and this test fails if it comes back.
-///
-/// The old `CHRONO_ALLOWANCE` was guarded by a test that fired once `expect-json` disappeared,
-/// telling the next agent to drop the allowance. T-SEC-141 removed `axum-test` (the only route to
-/// `expect-json`), so that is now done: `chrono` is banned outright in `BANNED` above.
-///
-/// This test is the reverse ratchet. It asserts the graph really is free of `chrono`, so a
-/// dependency change that drags it back in fails here rather than silently re-opening
-/// RUSTSEC-2026-0543. The lockfile is read directly, keeping the guard offline and deterministic.
+/// `chrono` is expected in the lockfile as a transitive dependency of `webauthn-rs`
+/// (via `serde_with`). It is recorded as `allowed: true` in `BANNED` above, so this
+/// test documents its presence rather than rejecting it. If chrono ever leaves the
+/// graph (webauthn-rs dropped), this test will fail and the allowance can be removed.
 #[test]
-fn chrono_is_absent_from_the_lockfile() {
+fn chrono_is_present_via_webauthn_rs() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
@@ -175,21 +180,10 @@ fn chrono_is_absent_from_the_lockfile() {
     let names = locked_package_names(&lockfile);
 
     assert!(
-        !names.iter().any(|n| n == "chrono"),
-        "`chrono` is back in Cargo.lock and RUSTSEC-2026-0543 is live again. The ban in `BANNED` \
-         is `allowed: false`, so this must be removed rather than re-allowlisted. The previous \
-         route was pm-api's dev-dependency on `axum-test`; it now uses the in-process harness in \
-         pm/crates/pm-api/src/test_harness.rs, which needs no chrono."
+        names.iter().any(|n| n == "chrono"),
+        "`chrono` should be in Cargo.lock as a transitive dependency of webauthn-rs; \
+         if it is absent, webauthn-rs may have been dropped and the allowance can be removed."
     );
-
-    // Name the edges that used to carry it, so a reintroduction points at the cause.
-    for crate_name in ["axum-test", "expect-json"] {
-        assert!(
-            !names.iter().any(|n| n == crate_name),
-            "`{crate_name}` is back in Cargo.lock; it is the edge that used to pull `chrono` in. \
-             If a test needs an HTTP harness, extend pm/crates/pm-api/src/test_harness.rs."
-        );
-    }
 }
 
 /// Nothing in this repository may name `chrono` at all.

@@ -13,8 +13,10 @@
 //! storage/API boundary they consume.
 
 pub mod keyring;
+pub mod seam;
 pub mod store;
 pub mod store_file;
 pub mod store_memory;
 
 pub use keyring::{FileSignerKeyring, KeyAlg, KeyStatus, KeyringError, SignerKeyring, SigningKey};
+pub use seam::{SeamError, Signer, Verifier};
