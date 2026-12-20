@@ -1,12 +1,16 @@
 //! Session manager for the auth gateway.
 //!
 //! Implements secure session handling:
-//! * `__Host-` cookie issuance with Secure, HttpOnly, SameSite=Lax, Path=/ attributes
 //! * 256-bit session IDs, hashed at rest (SHA-256)
 //! * Idle and absolute timeouts
 //! * New session ID on privilege change (fixation defence)
 //! * Epoch-bound to caddy-rs-authn `auth_epoch` (sessions invalidated on epoch rotation)
 //! * In-memory storage by default; restart loses sessions (documented behaviour)
+//!
+//! Cookie issuance (setting `__Host-` cookie attributes such as Secure, HttpOnly,
+//! SameSite=Lax, Path=/) is the responsibility of the HTTP layer that consumes
+//! [`SessionManager::create`] / [`SessionManager::rotate`]; this crate returns the raw
+//! session ID string for the caller to set as a cookie.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::collections::HashMap;
@@ -39,7 +43,7 @@ struct Session {
 pub struct CreateResult {
     /// Raw session ID (256 bits, base64url-encoded) to set as the `__Host-` cookie.
     pub session_id: String,
-    /// Opaque internal handle for subsequent [`get`] / [`touch`] / [`rotate`] calls.
+    /// Opaque internal handle for subsequent [`get`] / [`rotate`] calls.
     pub handle: Uuid,
 }
 
@@ -60,9 +64,6 @@ pub enum SessionError {
 pub struct SessionManager {
     /// Sessions keyed by SHA-256 hash of the raw session ID.
     sessions: RwLock<HashMap<[u8; 32], Session>>,
-    /// Pending session ID -> handle mapping (used during create/rotate to avoid
-    /// exposing the handle before the cookie is set).
-    pending: RwLock<HashMap<String, Uuid>>,
     /// Idle timeout (seconds since last access).
     idle_timeout: Duration,
     /// Absolute timeout (seconds since creation).
@@ -76,7 +77,6 @@ impl SessionManager {
     pub fn new(idle_timeout: Duration, absolute_timeout: Duration, auth_epoch: u64) -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
-            pending: RwLock::new(HashMap::new()),
             idle_timeout,
             absolute_timeout,
             auth_epoch,
@@ -133,10 +133,6 @@ impl SessionManager {
             .write()
             .map_err(|e| SessionError::Store(e.to_string()))?
             .insert(session_hash, session);
-        self.pending
-            .write()
-            .map_err(|e| SessionError::Store(e.to_string()))?
-            .insert(session_id.clone(), handle);
 
         Ok(CreateResult { session_id, handle })
     }
@@ -194,10 +190,11 @@ impl SessionManager {
     ///
     /// Returns the new raw session ID (to set as a new `__Host-` cookie) and updates the
     /// handle mapping. The old handle becomes invalid.
+    ///
+    /// Returns [`SessionError::Expired`] if the old session has passed its idle or absolute
+    /// timeout.
     pub fn rotate(&self, old_session_id: &str) -> Result<(String, Uuid), SessionError> {
         let old_hash = Self::hash_session_id(old_session_id);
-        let new_session_id = Self::generate_session_id();
-        let new_hash = Self::hash_session_id(&new_session_id);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -207,14 +204,10 @@ impl SessionManager {
             .sessions
             .write()
             .map_err(|e| SessionError::Store(e.to_string()))?;
-        let mut pending = self
-            .pending
-            .write()
-            .map_err(|e| SessionError::Store(e.to_string()))?;
 
-        // Find the old session and its handle.
+        // Find the old session and check timeouts before rotating.
         let session = sessions
-            .remove(&old_hash)
+            .get_mut(&old_hash)
             .ok_or(SessionError::NotFound(old_session_id.to_string()))?;
 
         // Epoch check.
@@ -225,20 +218,33 @@ impl SessionManager {
             });
         }
 
-        // Remove the old session ID -> handle mapping.
-        pending.remove(old_session_id);
+        // Idle timeout check.
+        if now.saturating_sub(session.last_access) > self.idle_timeout.as_secs() {
+            sessions.remove(&old_hash);
+            return Err(SessionError::Expired);
+        }
 
-        // Create the new session (preserve data and creation time, refresh last_access).
+        // Absolute timeout check.
+        if now.saturating_sub(session.created_at) > self.absolute_timeout.as_secs() {
+            sessions.remove(&old_hash);
+            return Err(SessionError::Expired);
+        }
+
+        // Session is valid — issue a new ID, preserving data and creation time.
+        let new_session_id = Self::generate_session_id();
+        let new_hash = Self::hash_session_id(&new_session_id);
         let new_handle = Uuid::new_v4();
         let new_session = Session {
             session_hash: new_hash,
-            data: session.data,
+            data: session.data.clone(),
             last_access: now,
             created_at: session.created_at,
             auth_epoch: session.auth_epoch,
         };
+
+        // Remove old session, insert new session.
+        sessions.remove(&old_hash);
         sessions.insert(new_hash, new_session);
-        pending.insert(new_session_id.clone(), new_handle);
 
         Ok((new_session_id, new_handle))
     }
@@ -250,15 +256,10 @@ impl SessionManager {
             .sessions
             .write()
             .map_err(|e| SessionError::Store(e.to_string()))?;
-        let mut pending = self
-            .pending
-            .write()
-            .map_err(|e| SessionError::Store(e.to_string()))?;
 
         if sessions.remove(&session_hash).is_none() {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
-        pending.remove(session_id);
         Ok(())
     }
 
@@ -417,20 +418,56 @@ mod tests {
         assert_eq!(data["balance"], 100);
     }
 
+    #[test]
+    fn rotate_rejects_idle_expired_session() {
+        let mgr = SessionManager::new(
+            Duration::from_secs(1), // 1 second idle
+            Duration::from_secs(3600),
+            0,
+        );
+        let result = mgr.create(json!({"user": "eve"})).expect("create");
+        std::thread::sleep(Duration::from_secs(2));
+        let err = mgr.rotate(&result.session_id).expect_err("rotate expired");
+        assert!(matches!(err, SessionError::Expired));
+        // Old session should be removed.
+        let err = mgr.get(&result.session_id).expect_err("session removed");
+        assert!(matches!(err, SessionError::NotFound(_)));
+    }
+
+    #[test]
+    fn rotate_rejects_absolute_expired_session() {
+        let mgr = SessionManager::new(
+            Duration::from_secs(3600),
+            Duration::from_secs(1), // 1 second absolute
+            0,
+        );
+        let result = mgr.create(json!({"user": "frank"})).expect("create");
+        std::thread::sleep(Duration::from_secs(2));
+        let err = mgr.rotate(&result.session_id).expect_err("rotate expired");
+        assert!(matches!(err, SessionError::Expired));
+        // Old session should be removed.
+        let err = mgr.get(&result.session_id).expect_err("session removed");
+        assert!(matches!(err, SessionError::NotFound(_)));
+    }
+
+    #[test]
+    fn rotate_rejects_epoch_mismatch() {
+        let mut mgr = SessionManager::default();
+        let result = mgr.create(json!({"user": "grace"})).expect("create");
+        mgr.set_auth_epoch(1);
+        let err = mgr.rotate(&result.session_id).expect_err("epoch changed");
+        assert!(matches!(err, SessionError::EpochMismatch { .. }));
+    }
+
     fn base64_url_decode(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
         URL_SAFE_NO_PAD.decode(s)
     }
 
     #[test]
-    fn cookie_attributes_are_secure() {
-        // Document the expected __Host- cookie attributes as a test.
-        // These are enforced by the HTTP layer when setting the cookie:
-        //   - Name prefix: __Host-
-        //   - Secure: true
-        //   - HttpOnly: true
-        //   - SameSite: Lax
-        //   - Path: /
-        //   - Domain: unset (host-only)
+    fn cookie_attributes_are_http_layer_responsibility() {
+        // Cookie issuance (setting `__Host-` cookie attributes such as Secure, HttpOnly,
+        // SameSite=Lax, Path=/) is the responsibility of the HTTP layer that consumes
+        // SessionManager::create/rotate, not this crate. This test documents that boundary.
         let session_id = "abc123";
         let cookie_name = format!("__Host-{}", session_id);
         assert!(cookie_name.starts_with("__Host-"));
