@@ -67,7 +67,7 @@ const BANNED: [Banned; 4] = [
     },
 ];
 
-/// Why `chrono` was once tolerated, and how it left.
+/// Why `chrono` is present in the graph.
 ///
 /// Kept as a record because the reasoning explains the shape of the ban. `pm/crates/pm-api` used
 /// to test its axum router with `axum-test`, which depends on `expect-json`, which depends on
@@ -80,9 +80,12 @@ const BANNED: [Banned; 4] = [
 /// actually calls. With `axum-test` gone, `expect-json` and `chrono` left the lockfile, and
 /// `chrono` moved from `allowed: true` to `allowed: false` above.
 ///
-/// The narrow claims that justified the old allowance are still checked, and now hold for a
-/// stronger reason: there is no `chrono` in the graph at all, so it is trivially absent from
-/// `cargo tree --workspace -e normal` and nothing can name it in a manifest.
+/// `chrono` re-entered the graph as a transitive dependency of `webauthn-rs`
+/// (via `serde_with`), added in T-AUTHGW-005 for the WebAuthn Signer/Verifier seam.
+/// It is recorded as `allowed: true` above with that justification. If `webauthn-rs` is ever
+/// dropped, this allowance and the `chrono_is_present_via_webauthn_rs` test can be removed.
+
+/// Directories containing a `Cargo.lock` that is committed and gates a build or an audit.
 
 /// Directories containing a `Cargo.lock` that is committed and gates a build or an audit.
 fn lockfile_dirs() -> Vec<PathBuf> {

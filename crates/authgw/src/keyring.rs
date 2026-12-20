@@ -1038,7 +1038,7 @@ impl FileSignerKeyring {
     /// that read it as empty, so the extras are guaranteed to be duplicate installs; a second
     /// key file from any other source is left for the multi-active check in `load_or_init` to
     /// refuse fail-closed.
-    fn adopt_installed(&self, own_kid: &str) -> KeyringResult<()> {
+    fn adopt_installed(&self, _own_kid: &str) -> KeyringResult<()> {
         let mut last_error = None;
         for attempt in 0..KEY_READ_ATTEMPTS {
             if attempt > 0 {
