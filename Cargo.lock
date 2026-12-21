@@ -346,7 +346,9 @@ dependencies = [
 name = "caddy-rs-authgw"
 version = "0.1.0-trial.8"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
+ "caddy-rs-authn",
  "caddy-rs-fsperm",
  "ciborium",
  "ecdsa",
@@ -363,6 +365,7 @@ dependencies = [
  "spki",
  "tempfile",
  "thiserror",
+ "tokio",
  "url",
  "uuid",
 ]

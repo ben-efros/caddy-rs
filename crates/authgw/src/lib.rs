@@ -9,9 +9,16 @@
 //!   same hardened secret-file pattern `caddy-rs-authn` uses (symlink refusal, fstat mode check,
 //!   atomic hard-link install, fail-closed length check).
 //!
+//! * [`authenticator`] — [`Authenticator`](authenticator::Authenticator) trait plus
+//!   passkey (WebAuthn) and legacy (password + TOTP) implementations. A [`MethodChooser`](authenticator::MethodChooser)
+//!   selects the appropriate method based on user enrollment and policy.
+//!
 //! JWKS/discovery (T-AUTHGW-002) and the HTTP surface land in later stories; the keyring is the
 //! storage/API boundary they consume.
 
+pub mod authenticator;
+pub mod authenticator_legacy;
+pub mod authenticator_passkey;
 pub mod enrolment;
 pub mod keyring;
 pub mod seam;
@@ -21,6 +28,11 @@ pub mod store_memory;
 pub mod webauthn_assert;
 pub mod webauthn_register;
 
+pub use authenticator::{
+    AuthMethod, AuthParams, AuthenticatedUser, Authenticator, AuthenticatorError, MethodChooser,
+};
+pub use authenticator_legacy::LegacyAuthenticator;
+pub use authenticator_passkey::PasskeyAuthenticator;
 pub use enrolment::{
     CsrfToken, EnrolmentError, EnrolmentService, EnrolmentState, EnrolmentToken,
     EnrolmentTokenStore, TokenError,

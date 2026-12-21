@@ -39,6 +39,12 @@ getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 passkey-auth = { version = "0.3" }
 jsonwebtoken = { workspace = true }
 
+# Authn service for the legacy (password + TOTP) authentication wrapper.
+caddy-rs-authn = { workspace = true }
+
+# async-trait enables async methods in the object-safe Authenticator trait.
+async-trait = "0.1"
+
 # base64url (unpadded) for JWK parameter encoding; already in the lockfile via authn.
 base64 = { workspace = true }
 serde = { workspace = true }
@@ -57,3 +63,5 @@ tempfile = { workspace = true }
 ed25519-dalek = { version = "3", features = ["pkcs8"] }
 ciborium = "0.2"
 sha2 = { workspace = true }
+# Test-only: async runtime for authenticator tests.
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
