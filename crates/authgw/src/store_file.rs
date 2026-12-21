@@ -8,7 +8,7 @@
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::store::{
     AlertSink, AlertSinkError, CredentialStore, CredentialStoreError, GroupProvider,
@@ -107,8 +107,12 @@ pub(crate) fn install_credential(
 ///
 /// One JSON file per kid at `<dir>/<kid>.json`, mode 0600, written exclusively (symlink refusal)
 /// and installed atomically via `hard_link` (non-clobbering) or `rename` (atomic replace).
+///
+/// CAS operations are serialized with a per-store mutex so concurrent compare-and-swap on the
+/// same kid cannot interleave read and write.
 pub struct FileCredentialStore {
     dir: std::path::PathBuf,
+    lock: Mutex<()>,
 }
 
 impl FileCredentialStore {
@@ -117,6 +121,7 @@ impl FileCredentialStore {
         std::fs::create_dir_all(&dir)?;
         Ok(Self {
             dir: dir.as_ref().to_path_buf(),
+            lock: Mutex::new(()),
         })
     }
 }
@@ -189,6 +194,34 @@ impl CredentialStore for FileCredentialStore {
             .map_err(|e| CredentialStoreError::Store(format!("serialize counter: {e}")))?;
         install_credential(&self.dir, kid, document.as_bytes())?;
         Ok(next)
+    }
+
+    fn cas(&self, kid: &str, old: &serde_json::Value, new: serde_json::Value) -> Result<(), CredentialStoreError> {
+        // Per-store mutex serializes the read-compare-write so concurrent CAS operations
+        // on the same kid cannot interleave.
+        let _lock = self
+            .lock
+            .lock()
+            .map_err(|e| CredentialStoreError::Store(format!("poisoned: {e}")))?;
+        let path = self.dir.join(format!("{kid}.json"));
+        // Read the current value.
+        let current: serde_json::Value = match std::fs::read_to_string(&path) {
+            Ok(data) => serde_json::from_str(&data).map_err(|e| {
+                CredentialStoreError::Store(format!("{} invalid JSON: {e}", path.display()))
+            })?,
+            Err(_) => return Err(CredentialStoreError::NotFound(kid.to_string())),
+        };
+        if current != *old {
+            return Err(CredentialStoreError::Store(format!(
+                "CAS mismatch for kid {kid}: current value changed"
+            )));
+        }
+        // Write back atomically using the same hardened install as put().
+        let data = serde_json::to_string_pretty(&new).map_err(|e| {
+            CredentialStoreError::Store(format!("{} serialize: {e}", path.display()))
+        })?;
+        install_credential(&self.dir, kid, data.as_bytes())?;
+        Ok(())
     }
 }
 
@@ -368,5 +401,64 @@ impl AlertSink for FileAlertSink {
         file.sync_all()
             .map_err(|e| AlertSinkError::Emission(format!("flush alert log: {e}")))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    #[test]
+    fn cas_succeeds_when_current_matches() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = FileCredentialStore::open(dir.path()).expect("open store");
+        let kid = "cas-key";
+        store
+            .put(kid.to_string(), json!({"counter": 5}))
+            .expect("put credential");
+
+        let current = store.get(kid).expect("get credential");
+        assert_eq!(current["counter"].as_u64(), Some(5));
+
+        assert!(store.cas(kid, &current, json!({"counter": 6})).is_ok());
+        let updated = store.get(kid).expect("get updated credential");
+        assert_eq!(updated["counter"].as_u64(), Some(6));
+    }
+
+    #[test]
+    fn cas_fails_when_current_changed() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = FileCredentialStore::open(dir.path()).expect("open store");
+        let kid = "cas-key-2";
+        store
+            .put(kid.to_string(), json!({"counter": 5}))
+            .expect("put credential");
+
+        let old = store.get(kid).expect("get credential");
+        // Change the value out from under the CAS.
+        store
+            .put(kid.to_string(), json!({"counter": 9}))
+            .expect("put changed credential");
+
+        let err = store
+            .cas(kid, &old, json!({"counter": 6}))
+            .expect_err("CAS should fail");
+        assert!(matches!(err, CredentialStoreError::Store(_)));
+
+        // Value should still be 9, not 6.
+        let current = store.get(kid).expect("get credential");
+        assert_eq!(current["counter"].as_u64(), Some(9));
+    }
+
+    #[test]
+    fn cas_fails_for_missing_kid() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = FileCredentialStore::open(dir.path()).expect("open store");
+        let err = store
+            .cas("missing", &json!({"counter": 0}), json!({"counter": 1}))
+            .expect_err("CAS should fail for missing kid");
+        assert!(matches!(err, CredentialStoreError::NotFound(_)));
     }
 }

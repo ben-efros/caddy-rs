@@ -13,16 +13,9 @@ use crate::store::{
 };
 
 /// Memory-backed [`CredentialStore`].
+#[derive(Clone, Default)]
 pub struct MemoryCredentialStore {
-    store: RwLock<HashMap<String, Arc<serde_json::Value>>>,
-}
-
-impl Default for MemoryCredentialStore {
-    fn default() -> Self {
-        Self {
-            store: RwLock::new(HashMap::new()),
-        }
-    }
+    store: Arc<RwLock<HashMap<String, Arc<serde_json::Value>>>>,
 }
 
 impl CredentialStore for MemoryCredentialStore {
@@ -82,6 +75,25 @@ impl CredentialStore for MemoryCredentialStore {
             Arc::new(serde_json::json!({"counter": next})),
         );
         Ok(next)
+    }
+
+    fn cas(&self, kid: &str, old: &serde_json::Value, new: serde_json::Value) -> Result<(), CredentialStoreError> {
+        // Single write lock: read and conditional write happen atomically, so concurrent
+        // CAS operations on the same key are serialized and at most one succeeds.
+        let mut guard = self
+            .store
+            .write()
+            .map_err(|e| CredentialStoreError::Store(format!("poisoned: {e}")))?;
+        let current = guard
+            .get(kid)
+            .ok_or(CredentialStoreError::NotFound(kid.to_string()))?;
+        if **current != *old {
+            return Err(CredentialStoreError::Store(format!(
+                "CAS mismatch for kid {kid}: current value changed"
+            )));
+        }
+        guard.insert(kid.to_string(), Arc::new(new));
+        Ok(())
     }
 }
 
@@ -209,5 +221,97 @@ impl MemoryAlertSink {
             .map_err(|_| AlertSinkError::Emission("poisoned".to_string()))
             .unwrap()
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cas_succeeds_when_current_matches() {
+        let store = MemoryCredentialStore::default();
+        let kid = "cas-key";
+        store
+            .put(kid.to_string(), json!({"counter": 5}))
+            .expect("put credential");
+
+        let current = store.get(kid).expect("get credential");
+        assert_eq!(current["counter"].as_u64(), Some(5));
+
+        assert!(store.cas(kid, &current, json!({"counter": 6})).is_ok());
+        let updated = store.get(kid).expect("get updated credential");
+        assert_eq!(updated["counter"].as_u64(), Some(6));
+    }
+
+    #[test]
+    fn cas_fails_when_current_changed() {
+        let store = MemoryCredentialStore::default();
+        let kid = "cas-key-2";
+        store
+            .put(kid.to_string(), json!({"counter": 5}))
+            .expect("put credential");
+
+        let old = store.get(kid).expect("get credential");
+        // Change the value out from under the CAS.
+        store
+            .put(kid.to_string(), json!({"counter": 9}))
+            .expect("put changed credential");
+
+        let err = store
+            .cas(kid, &old, json!({"counter": 6}))
+            .expect_err("CAS should fail");
+        assert!(matches!(err, CredentialStoreError::Store(_)));
+
+        // Value should still be 9, not 6.
+        let current = store.get(kid).expect("get credential");
+        assert_eq!(current["counter"].as_u64(), Some(9));
+    }
+
+    #[test]
+    fn cas_fails_for_missing_kid() {
+        let store = MemoryCredentialStore::default();
+        let err = store
+            .cas("missing", &json!({"counter": 0}), json!({"counter": 1}))
+            .expect_err("CAS should fail for missing kid");
+        assert!(matches!(err, CredentialStoreError::NotFound(_)));
+    }
+
+    #[test]
+    fn cas_concurrent_updates_do_not_lose_updates() {
+        let store = MemoryCredentialStore::default();
+        let kid = "concurrent-cred";
+        store
+            .put(kid.to_string(), json!({"counter": 0}))
+            .expect("put credential");
+
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let store = store.clone();
+            let kid = kid.to_string();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..100 {
+                    loop {
+                        let doc = store.get(&kid).expect("get credential");
+                        let current: u64 = doc["counter"].as_u64().unwrap_or(0);
+                        let next = current + 1;
+                        match store.cas(&kid, doc.as_ref(), json!({"counter": next})) {
+                            Ok(()) => break,
+                            Err(_) => continue, // retry with fresh value
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_value = store.get(kid).expect("get final credential");
+        assert_eq!(
+            final_value["counter"].as_u64(),
+            Some(1000),
+            "all 1000 concurrent increments must be applied"
+        );
     }
 }

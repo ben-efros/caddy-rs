@@ -80,6 +80,15 @@ pub trait CredentialStore: Send + Sync {
     /// This follows the same atomicity rules as `modify_user`: the operation either fully applies
     /// or not at all, and concurrent callers observe a monotonically increasing counter.
     fn touch_counter(&self, kid: &str) -> Result<u64, CredentialStoreError>;
+
+    /// Atomically compare-and-swap a credential value.
+    ///
+    /// Replaces the current value at `kid` with `new` only if the current value equals `old`.
+    /// The read and write happen under a single store-side lock so concurrent CAS operations on
+    /// the same key are serialized: exactly one succeeds and the rest observe a mismatch and must
+    /// retry with the freshly-read value. Returns an error if `kid` does not exist or if the
+    /// current value differs from `old`.
+    fn cas(&self, kid: &str, old: &serde_json::Value, new: serde_json::Value) -> Result<(), CredentialStoreError>;
 }
 
 /// Trait for session storage and retrieval by kid.

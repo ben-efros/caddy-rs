@@ -27,7 +27,7 @@ use serde_json::json;
 use url::Url;
 use uuid::Uuid;
 
-use crate::store::CredentialStore;
+use crate::store::{CredentialStore, CredentialStoreError};
 
 /// One in-flight authentication ceremony: the challenge response to send to the client,
 /// paired with the server-side state that [`AssertionCeremony::finish`] needs to verify.
@@ -287,7 +287,7 @@ impl AssertionCeremony {
             .credential_store
             .get(&cred_id_b64)
             .map_err(|e| AssertionError::Store(e.to_string()))?;
-        let mut value: serde_json::Value = serde_json::from_value(doc.as_ref().clone())
+        let value: serde_json::Value = serde_json::from_value(doc.as_ref().clone())
             .map_err(|e| AssertionError::Serialize(e.to_string()))?;
         let cred_value = value
             .get("credential")
@@ -321,83 +321,98 @@ impl AssertionCeremony {
 
         let new_counter: u64 = outcome.new_counter as u64;
 
-        // Counter monotonicity check. Only advance the stored counter when new_counter
-        // exceeds the stored value; under Deny a regression rejects before the write,
-        // under Warn a regression is accepted but the stored counter is not rolled back.
-        // Atomicity: read-modify-write under lock; re-read after write to detect races
-        // with concurrent authentications of the same credential.
-        let previous_counter: u64 = value["counter"].as_u64().unwrap_or(0);
-        let stored_counter: u64;
+        // Counter monotonicity + persistence via CAS loop. The read-modify-write happens
+        // under a single store-side lock (`cas` holds the lock for both read and write), so
+        // concurrent `finish()` calls on the same credential are serialized: each retry
+        // re-reads the latest counter and recomputes, so a lower counter can never roll back
+        // a higher committed counter.
+        const MAX_CAS_ATTEMPTS: u32 = 10;
+        let mut attempts = 0u32;
+        let _persisted_counter = 'cas: loop {
+            let doc = self
+                .credential_store
+                .get(&cred_id_b64)
+                .map_err(|e| AssertionError::Store(e.to_string()))?;
+            let mut value: serde_json::Value =
+                serde_json::from_value(doc.as_ref().clone())
+                    .map_err(|e| AssertionError::Serialize(e.to_string()))?;
+            let previous_counter: u64 = value["counter"].as_u64().unwrap_or(0);
 
-        match new_counter.cmp(&previous_counter) {
-            std::cmp::Ordering::Less => {
-                // Counter regression — possible cloned authenticator.
-                match self.counter_policy {
-                    CounterPolicy::Deny => {
-                        return Err(AssertionError::CounterRegression {
-                            previous: previous_counter,
-                            current: new_counter,
-                        });
+            // Re-extract the stored credential from the latest state so backup-flag updates
+            // from concurrent ceremonies are not lost.
+            let cred_value = value
+                .get("credential")
+                .cloned()
+                .unwrap_or_else(|| serde_json::Value::Null);
+            let stored: PasskeyCredential = serde_json::from_value(cred_value)
+                .map_err(|e| AssertionError::Serialize(e.to_string()))?;
+
+            let next_counter = match new_counter.cmp(&previous_counter) {
+                std::cmp::Ordering::Less => {
+                    // Counter regression — possible cloned authenticator.
+                    match self.counter_policy {
+                        CounterPolicy::Deny => {
+                            return Err(AssertionError::CounterRegression {
+                                previous: previous_counter,
+                                current: new_counter,
+                            });
+                        }
+                        CounterPolicy::Warn => {
+                            eprintln!(
+                                "WARN: counter regression for credential {}: previous={}, current={} (possible cloned authenticator)",
+                                cred_id_b64, previous_counter, new_counter
+                            );
+                            // Persist max(counter) to avoid rolling the baseline backward.
+                            previous_counter
+                        }
                     }
-                    CounterPolicy::Warn => {
+                }
+                std::cmp::Ordering::Equal => {
+                    // Counter unchanged. If both are 0, this is a synced authenticator —
+                    // indeterminate, accept with warn-only. Otherwise, this is unusual but
+                    // not necessarily an attack (authenticator may not increment counter).
+                    if previous_counter == 0 && new_counter == 0 {
                         eprintln!(
-                            "WARN: counter regression for credential {}: previous={}, current={} (possible cloned authenticator)",
-                            cred_id_b64, previous_counter, new_counter
+                            "WARN: counter is 0 for both previous and current for credential {} (synced authenticator, counter indeterminate)",
+                            cred_id_b64
                         );
-                        // Persist max(counter) to avoid rolling the baseline backward.
-                        value["counter"] = json!(previous_counter);
-                        stored_counter = previous_counter;
                     }
+                    previous_counter
                 }
-            }
-            std::cmp::Ordering::Equal => {
-                // Counter unchanged. If both are 0, this is a synced authenticator —
-                // indeterminate, accept with warn-only. Otherwise, this is unusual but
-                // not necessarily an attack (authenticator may not increment counter).
-                if previous_counter == 0 && new_counter == 0 {
-                    eprintln!(
-                        "WARN: counter is 0 for both previous and current for credential {} (synced authenticator, counter indeterminate)",
-                        cred_id_b64
-                    );
+                std::cmp::Ordering::Greater => {
+                    // Normal case: counter increased.
+                    new_counter
                 }
-                value["counter"] = json!(previous_counter);
-                stored_counter = previous_counter;
-            }
-            std::cmp::Ordering::Greater => {
-                // Normal case: counter increased.
-                value["counter"] = json!(new_counter);
-                stored_counter = new_counter;
-            }
-        }
+            };
 
-        // Refresh the stored credential's backup flags from this assertion and persist.
-        let mut updated = stored.clone();
-        updated.counter = new_counter as u32;
-        updated.backup_eligible = Some(outcome.backup_eligible);
-        updated.backup_state = Some(outcome.backup_state);
-        value["credential"] =
-            serde_json::to_value(&updated).map_err(|e| AssertionError::Serialize(e.to_string()))?;
+            // Refresh the stored credential's backup flags from this assertion.
+            let mut updated = stored.clone();
+            updated.counter = next_counter as u32;
+            updated.backup_eligible = Some(outcome.backup_eligible);
+            updated.backup_state = Some(outcome.backup_state);
+            value["counter"] = json!(next_counter);
+            value["credential"] =
+                serde_json::to_value(&updated).map_err(|e| AssertionError::Serialize(e.to_string()))?;
 
-        // Persist the updated counter atomically: re-read after write to detect races
-        // with concurrent authentications of the same credential.
-        self.credential_store
-            .put(cred_id_b64.clone(), value.clone())
-            .map_err(|e| AssertionError::Store(e.to_string()))?;
-        let verify_doc = self
-            .credential_store
-            .get(&cred_id_b64)
-            .map_err(|e| AssertionError::Store(e.to_string()))?;
-        let persisted_counter: u64 =
-            serde_json::from_value::<serde_json::Value>(verify_doc.as_ref().clone())
-                .map_err(|e| AssertionError::Serialize(e.to_string()))?
-                .get("counter")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-        if persisted_counter != stored_counter {
-            return Err(AssertionError::Store(format!(
-                "counter persistence race: expected {stored_counter}, persisted {persisted_counter}"
-            )));
-        }
+            match self
+                .credential_store
+                .cas(&cred_id_b64, doc.as_ref(), value.clone())
+            {
+                Ok(()) => break 'cas next_counter,
+                Err(CredentialStoreError::Store(_)) => {
+                    // The store was modified concurrently; retry with the fresh value.
+                    attempts += 1;
+                    if attempts >= MAX_CAS_ATTEMPTS {
+                        return Err(AssertionError::Store(format!(
+                            "counter persistence CAS failed after {MAX_CAS_ATTEMPTS} attempts"
+                        )));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(AssertionError::Store(e.to_string())),
+            }
+        };
+        let _ = _persisted_counter;
 
         Ok(AssertionResult {
             credential_id: cred_id_b64,
@@ -1174,5 +1189,82 @@ mod tests {
         let doc = store.get(&cred_b64).expect("credential stored");
         let doc_val: serde_json::Value = serde_json::from_value(doc.as_ref().clone()).unwrap();
         assert_eq!(doc_val["counter"].as_u64(), Some(5));
+    }
+
+    #[test]
+    fn e2e_concurrent_authentication_counter_does_not_lose_updates() {
+        // Concurrent `finish()` calls on the same credential must not lose counter updates.
+        // The CAS loop in `finish()` serializes the read-modify-write so the final stored
+        // counter equals the maximum counter asserted by any thread.
+        let store = test_store();
+        let rp_origin = Url::parse(E2E_ORIGIN).unwrap();
+        let auth = E2eAuthenticator::new();
+
+        // Register a credential.
+        let reg_ceremony = RegistrationCeremony::new(E2E_RP_ID, &rp_origin, store.clone())
+            .expect("create registration ceremony");
+        let reg_result = reg_ceremony
+            .start("user1", "alice@example.com", "Alice")
+            .expect("start registration");
+        let challenge_b64 = reg_result
+            .challenge_response
+            .get("challenge")
+            .and_then(|c| c.as_str())
+            .expect("challenge in response");
+        let reg_response = auth.register_response_str(challenge_b64);
+        let registered = reg_ceremony
+            .finish(reg_result.handle, &reg_response)
+            .expect("registration");
+        let cred_b64 = registered.credential_id.clone();
+
+        const NUM_THREADS: u32 = 5;
+        const UPDATES_PER_THREAD: u32 = 20;
+        let expected_counter: u64 = (NUM_THREADS * UPDATES_PER_THREAD) as u64;
+
+        let mut handles = Vec::new();
+        for t in 0..NUM_THREADS {
+            let store = store.clone();
+            let rp_origin = rp_origin.clone();
+            handles.push(std::thread::spawn(move || {
+                let ceremony = AssertionCeremony::new(
+                    E2E_RP_ID,
+                    &rp_origin,
+                    store.clone(),
+                    CounterPolicy::Warn,
+                    false,
+                    false,
+                )
+                .expect("create ceremony");
+                for i in 0..UPDATES_PER_THREAD {
+                    let auth_result = ceremony.start().expect("start assertion");
+                    let auth_challenge_b64 = auth_result
+                        .challenge_response
+                        .get("challenge")
+                        .and_then(|c| c.as_str())
+                        .expect("challenge in response");
+                    // Each thread uses a unique, strictly increasing counter range so every
+                    // finish() call either advances the stored counter or (under Warn) is a
+                    // regression that preserves the max. No update is ever lost.
+                    let counter = (t * UPDATES_PER_THREAD + i + 1) as u32;
+                    let auth = E2eAuthenticator::new();
+                    let auth_response =
+                        auth.assert_response_str(auth_challenge_b64, counter);
+                    ceremony
+                        .finish(auth_result.handle, &auth_response)
+                        .expect("finish authentication");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
+
+        let doc = store.get(&cred_b64).expect("credential stored");
+        let doc_val: serde_json::Value = serde_json::from_value(doc.as_ref().clone()).unwrap();
+        assert_eq!(
+            doc_val["counter"].as_u64(),
+            Some(expected_counter),
+            "concurrent counter updates must not lose updates"
+        );
     }
 }
