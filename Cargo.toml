@@ -98,10 +98,10 @@ tempfile = "3.17"
 # Crypto and JWT (for authn crate)
 argon2 = { version = "0.6", features = ["password-hash"] }
 sha2 = "0.10.9"
-# WebAuthn (for authgw passkey registration/authentication). webauthn-rs is MPL-2.0;
-# see banned_crates.rs for the recorded allowance. jsonwebtoken is MIT and already
-# declared here for authn; authgw also uses it for its Signer/Verifier seam.
-webauthn-rs = { version = "0.6", default-features = false }
+# WebAuthn (for authgw passkey registration/authentication). passkey-auth 0.3 is a pure Rust
+# WebAuthn server library with no chrono dependency (webauthn-rs was MPL-2.0 and pulled in
+# chrono via serde_with, which is banned in this workspace by T-SEC-141 / RUSTSEC-2026-0543).
+passkey-auth = { version = "0.3" }
 # OS-sourced randomness for the ring::rand sites migrated by T-DEPS-014 phase 1. Pinned to the
 # version already in Cargo.lock (0.2.17, pulled in via rand's getrandom feature), so this adds no
 # new code to the graph.

@@ -31,10 +31,12 @@ spki = { version = "0.8", features = ["std", "alloc"] }
 # stack both take their RNG bounds from `rand_core` 0.10, whose OS source is getrandom's
 # `SysRng` (the workspace `rand` 0.8 `OsRng` implements the older rand_core 0.6 traits).
 getrandom = { version = "0.4", features = ["sys_rng"] }
-# Crypto and WebAuthn (for passkey registration/authentication). webauthn-rs is MPL-2.0;
-# see banned_crates.rs for the recorded allowance. jsonwebtoken is MIT and declared in the
-# workspace; it is used by the Signer/Verifier seam for JWT issuance/verification.
-webauthn-rs = { workspace = true }
+# Crypto and WebAuthn (for passkey registration/authentication). passkey-auth 0.3 is a pure
+# Rust WebAuthn server library with no chrono dependency (webauthn-rs was MPL-2.0 and pulled
+# in chrono via serde_with, which is banned in this workspace by T-SEC-141 / RUSTSEC-2026-0543).
+# jsonwebtoken is MIT and declared in the workspace; it is used by the Signer/Verifier seam for
+# JWT issuance/verification.
+passkey-auth = { version = "0.3" }
 jsonwebtoken = { workspace = true }
 
 # base64url (unpadded) for JWK parameter encoding; already in the lockfile via authn.

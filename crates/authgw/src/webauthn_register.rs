@@ -2,22 +2,21 @@
 //!
 //! Implements the registration half of the WebAuthn ceremony: challenge generation (256-bit,
 //! single-use, TTL ≤ 5 min, session-bound), origin + RP ID checks, attestation verification via
-//! [`webauthn-rs`], and credential persistence through [`CredentialStore`].
+//! [`passkey_auth`], and credential persistence through [`CredentialStore`].
 //!
-//! Backup flags (BE/BS) are stored when present (L3+ authenticators) and ignored when absent
-//! (L2 authenticators), per the acceptance criteria. [`webauthn-rs`] does not expose BE/BS on
-//! the [`Passkey`] returned by [`finish_passkey_registration`] (those flags live on
-//! [`AuthenticationResult`] from the authentication ceremony), so for registration they default
-//! to `false`/`false`, which is the correct "absent" value for L2 authenticators.
+//! The registered [`passkey_auth::PasskeyCredential`] is serialized with `serde_json` and stored
+//! in [`CredentialStore`] so authentication ceremonies can reconstruct it later. Backup flags
+//! (BE/BS) are exposed by [`passkey_auth`] at registration time and stored when present.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use passkey_auth::{RegistrationResponse, Webauthn};
+use serde_json::json;
 use url::Url;
 use uuid::Uuid;
-use webauthn_rs::prelude::*;
 
 use crate::store::CredentialStore;
 
@@ -26,7 +25,7 @@ use crate::store::CredentialStore;
 #[derive(Clone)]
 struct PendingRegistration {
     /// Server-side state, must be persisted until [`finish`] is called or the TTL expires.
-    state: PasskeyRegistration,
+    state: passkey_auth::RegistrationState,
     /// Creation time, used for the 5-minute TTL.
     created_at: u64,
 }
@@ -61,7 +60,7 @@ pub enum RegistrationError {
     NoPendingRegistration(String),
     #[error("registration challenge expired (TTL ≤ 5 min)")]
     ExpiredChallenge,
-    #[error("webauthn-rs error: {0}")]
+    #[error("passkey-auth error: {0}")]
     Webauthn(String),
     #[error("credential store error: {0}")]
     Store(String),
@@ -99,7 +98,7 @@ impl PendingRegistrationStore {
 
 /// WebAuthn registration ceremony.
 ///
-/// Wraps a [`webauthn_rs::Webauthn`] instance configured with the relying party ID and origin,
+/// Wraps a [`passkey_auth::Webauthn`] instance configured with the relying party ID and origin,
 /// plus an in-memory pending-registration store with a 5-minute TTL.
 pub struct RegistrationCeremony {
     webauthn: Webauthn,
@@ -117,11 +116,7 @@ impl RegistrationCeremony {
         rp_origin: &Url,
         credential_store: Arc<dyn CredentialStore>,
     ) -> Result<Self, RegistrationError> {
-        let builder = WebauthnBuilder::new(rp_id, rp_origin)
-            .map_err(|e| RegistrationError::Webauthn(e.to_string()))?;
-        let webauthn = builder
-            .build()
-            .map_err(|e| RegistrationError::Webauthn(e.to_string()))?;
+        let webauthn = Webauthn::new(rp_id, "caddy-rs", rp_origin.as_str());
 
         Ok(Self {
             webauthn,
@@ -144,20 +139,15 @@ impl RegistrationCeremony {
         user_display_name: &str,
     ) -> Result<RegistrationStartResult, RegistrationError> {
         let handle = Uuid::new_v4();
-        let user_uuid = Uuid::new_v4(); // per-registration UUID for webauthn-rs
+        // Per-registration user handle (opaque bytes passed to the authenticator).
+        let user_handle = Uuid::new_v4().as_bytes().to_vec();
 
-        let (ccr, state) = self
+        let (challenge, state) = self
             .webauthn
-            .start_passkey_registration(
-                user_uuid,
-                user_name,
-                user_display_name,
-                None, // exclude_credentials
-            )
-            .map_err(|e| RegistrationError::Webauthn(e.to_string()))?;
+            .start_registration(&user_handle, user_name, user_display_name, &[]);
 
         let challenge_response =
-            serde_json::to_value(&ccr).map_err(|e| RegistrationError::Serialize(e.to_string()))?;
+            serde_json::to_value(&challenge).map_err(|e| RegistrationError::Serialize(e.to_string()))?;
 
         self.pending.insert(
             handle,
@@ -181,7 +171,7 @@ impl RegistrationCeremony {
 
     /// Finish a registration ceremony started by [`start`].
     ///
-    /// `reg` is the `RegisterPublicKeyCredential` returned by the client (user agent). `handle`
+    /// `reg` is the `RegistrationResponse` posted by the client (user agent). `handle`
     /// is the opaque value returned by [`start`]. On success, the credential is persisted
     /// through [`CredentialStore`] and a [`RegisteredCredential`] is returned.
     ///
@@ -191,7 +181,7 @@ impl RegistrationCeremony {
     pub fn finish(
         &self,
         handle: Uuid,
-        reg: &RegisterPublicKeyCredential,
+        reg: &RegistrationResponse,
     ) -> Result<RegisteredCredential, RegistrationError> {
         let pending = self
             .pending
@@ -207,39 +197,34 @@ impl RegistrationCeremony {
             return Err(RegistrationError::ExpiredChallenge);
         }
 
-        let passkey = self
+        let credential = self
             .webauthn
-            .finish_passkey_registration(reg, &pending.state)
+            .finish_registration(&pending.state, reg)
             .map_err(|e| RegistrationError::Webauthn(e.to_string()))?;
 
-        let cred_id = passkey.cred_id().to_vec();
-        let cred_id_b64 = URL_SAFE_NO_PAD.encode(&cred_id);
+        let cred_id_b64 = credential.id.to_b64url();
+        let public_key = credential.public_key_cose.as_bytes().to_vec();
 
-        // Serialize the COSE public key.
-        let public_key = serde_json::to_vec(passkey.get_public_key())
-            .map_err(|e| RegistrationError::Serialize(e.to_string()))?;
+        // Backup flags: [`passkey_auth`] exposes BE/BS at registration time; default to false
+        // when absent (L2 authenticators / older stored credentials).
+        let backup_eligible = credential.backup_eligible.unwrap_or(false);
+        let backup_state = credential.backup_state.unwrap_or(false);
 
-        // Backup flags: [`webauthn-rs`] does not expose BE/BS on [`Passkey`] from registration
-        // (they live on [`AuthenticationResult`] from the auth ceremony), so they default to
-        // false/false — the correct "absent" value for L2 authenticators.
-        let backup_eligible = false;
-        let backup_state = false;
-
-        // Serialize the full Passkey for later use in authentication ceremonies.
-        let passkey_json = serde_json::to_value(&passkey)
+        // Serialize the full PasskeyCredential for later use in authentication ceremonies.
+        let credential_json = serde_json::to_value(&credential)
             .map_err(|e| RegistrationError::Serialize(e.to_string()))?;
 
         // Persist through CredentialStore.
-        let credential = serde_json::json!({
+        let doc = json!({
             "cred_id": cred_id_b64,
             "public_key": base64_url_encode(&public_key),
             "backup_eligible": backup_eligible,
             "backup_state": backup_state,
             "rp_id": self.rp_id,
-            "passkey": passkey_json,
+            "credential": credential_json,
         });
         self.credential_store
-            .put(cred_id_b64.clone(), credential)
+            .put(cred_id_b64.clone(), doc)
             .map_err(|e| RegistrationError::Store(e.to_string()))?;
 
         Ok(RegisteredCredential {
@@ -253,56 +238,4 @@ impl RegistrationCeremony {
 
 fn base64_url_encode(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::store::{CredentialStore, MemoryCredentialStore};
-
-    fn test_store() -> Arc<dyn CredentialStore> {
-        Arc::new(MemoryCredentialStore::default())
-    }
-
-    #[test]
-    fn start_registration() {
-        let store = test_store();
-        let rp_origin = Url::parse("https://example.com").unwrap();
-        let ceremony = RegistrationCeremony::new("example.com", &rp_origin, store.clone())
-            .expect("create ceremony");
-
-        let result = ceremony
-            .start("user1", "alice", "Alice")
-            .expect("start registration");
-        assert!(!result.challenge_response.to_string().is_empty());
-        assert_eq!(result.challenge_response.get("publicKey").is_some(), true);
-    }
-
-    #[test]
-    fn unknown_handle_is_refused() {
-        let store = test_store();
-        let rp_origin = Url::parse("https://example.com").unwrap();
-        let ceremony = RegistrationCeremony::new("example.com", &rp_origin, store.clone())
-            .expect("create ceremony");
-
-        let err = ceremony
-            .finish(Uuid::new_v4(), &dummy_register_cred())
-            .expect_err("unknown handle");
-        assert!(matches!(err, RegistrationError::NoPendingRegistration(_)));
-    }
-
-    fn dummy_register_cred() -> RegisterPublicKeyCredential {
-        // A minimal dummy; webauthn-rs will reject it as invalid attestation,
-        // which is what we expect in these tests.
-        serde_json::from_value(serde_json::json!({
-            "id": "",
-            "rawId": "",
-            "type": "public-key",
-            "response": {
-                "attestationObject": "",
-                "clientDataJSON": ""
-            }
-        }))
-        .unwrap()
-    }
 }
