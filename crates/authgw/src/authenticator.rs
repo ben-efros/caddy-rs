@@ -80,6 +80,12 @@ pub enum AuthenticatorError {
     /// Serialization error.
     #[error("serialization error: {0}")]
     Serialize(String),
+    /// Too many failed attempts; the caller must wait before retrying.
+    #[error("too many failed attempts; retry in {} seconds", .retry_after.as_secs())]
+    Throttle { retry_after: std::time::Duration },
+    /// The supplied TOTP code was already used or predates the newest accepted code.
+    #[error("TOTP code replay or impersonation attempt")]
+    TotpReplay,
     /// Internal authenticator error.
     #[error("internal error: {0}")]
     Internal(String),

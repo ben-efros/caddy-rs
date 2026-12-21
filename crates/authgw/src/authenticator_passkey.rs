@@ -47,8 +47,8 @@ impl PasskeyAuthenticator {
 
     /// Look up a user's registered credential IDs.
     ///
-    /// Returns the base64url-encoded credential IDs stored in the credential store.
-    fn credential_ids_for_user(&self, _username: &str) -> Result<Vec<String>, AuthenticatorError> {
+    /// Returns the base64url-encoded credential IDs stored in the credential store for `username`.
+    fn credential_ids_for_user(&self, username: &str) -> Result<Vec<String>, AuthenticatorError> {
         let kids = self
             .store
             .list_kids()
@@ -62,7 +62,9 @@ impl PasskeyAuthenticator {
                 .map_err(|e| AuthenticatorError::Internal(e.to_string()))?;
             let doc: Value = serde_json::from_value(doc.as_ref().clone())
                 .map_err(|e| AuthenticatorError::Serialize(e.to_string()))?;
-            if doc.get("cred_id").is_some() {
+            // Only return credentials belonging to this user. Older credentials without a
+            // user_name field (registered before this change) are not returned.
+            if doc.get("user_name").and_then(|v| v.as_str()) == Some(username) {
                 result.push(kid.clone());
             }
         }

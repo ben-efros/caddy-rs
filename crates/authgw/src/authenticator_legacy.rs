@@ -85,11 +85,9 @@ impl Authenticator for LegacyAuthenticator {
                                 AuthenticatorError::InvalidCredentials
                             }
                             caddy_rs_authn::AuthError::TooManyAttempts { retry_after } => {
-                                AuthenticatorError::Internal(format!(
-                                    "too many attempts; retry in {} seconds",
-                                    retry_after.as_secs()
-                                ))
+                                AuthenticatorError::Throttle { retry_after }
                             }
+                            caddy_rs_authn::AuthError::TotpReplay => AuthenticatorError::TotpReplay,
                             caddy_rs_authn::AuthError::UserNotFound => {
                                 AuthenticatorError::UserNotFound(username.clone())
                             }

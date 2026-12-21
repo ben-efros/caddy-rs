@@ -28,6 +28,9 @@ struct PendingRegistration {
     state: passkey_auth::RegistrationState,
     /// Creation time, used for the 5-minute TTL.
     created_at: u64,
+    /// The username this registration is for. Stored with the credential so authentication
+    /// can look up credentials belonging to a specific user.
+    user_name: String,
 }
 
 /// Result of [`RegistrationCeremony::start`]: the client-facing challenge plus a reference to
@@ -172,6 +175,7 @@ impl RegistrationCeremony {
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs(),
+                user_name: user_name.to_string(),
             },
         );
 
@@ -236,6 +240,7 @@ impl RegistrationCeremony {
             "backup_eligible": backup_eligible,
             "backup_state": backup_state,
             "rp_id": self.rp_id,
+            "user_name": pending.user_name,
             "credential": credential_json,
         });
         self.credential_store
