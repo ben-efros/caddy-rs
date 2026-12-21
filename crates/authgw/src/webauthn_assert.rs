@@ -333,9 +333,8 @@ impl AssertionCeremony {
                 .credential_store
                 .get(&cred_id_b64)
                 .map_err(|e| AssertionError::Store(e.to_string()))?;
-            let mut value: serde_json::Value =
-                serde_json::from_value(doc.as_ref().clone())
-                    .map_err(|e| AssertionError::Serialize(e.to_string()))?;
+            let mut value: serde_json::Value = serde_json::from_value(doc.as_ref().clone())
+                .map_err(|e| AssertionError::Serialize(e.to_string()))?;
             let previous_counter: u64 = value["counter"].as_u64().unwrap_or(0);
 
             // Re-extract the stored credential from the latest state so backup-flag updates
@@ -391,8 +390,8 @@ impl AssertionCeremony {
             updated.backup_eligible = Some(outcome.backup_eligible);
             updated.backup_state = Some(outcome.backup_state);
             value["counter"] = json!(next_counter);
-            value["credential"] =
-                serde_json::to_value(&updated).map_err(|e| AssertionError::Serialize(e.to_string()))?;
+            value["credential"] = serde_json::to_value(&updated)
+                .map_err(|e| AssertionError::Serialize(e.to_string()))?;
 
             match self
                 .credential_store
@@ -1247,8 +1246,7 @@ mod tests {
                     // regression that preserves the max. No update is ever lost.
                     let counter = (t * UPDATES_PER_THREAD + i + 1) as u32;
                     let auth = E2eAuthenticator::new();
-                    let auth_response =
-                        auth.assert_response_str(auth_challenge_b64, counter);
+                    let auth_response = auth.assert_response_str(auth_challenge_b64, counter);
                     ceremony
                         .finish(auth_result.handle, &auth_response)
                         .expect("finish authentication");

@@ -88,7 +88,12 @@ pub trait CredentialStore: Send + Sync {
     /// the same key are serialized: exactly one succeeds and the rest observe a mismatch and must
     /// retry with the freshly-read value. Returns an error if `kid` does not exist or if the
     /// current value differs from `old`.
-    fn cas(&self, kid: &str, old: &serde_json::Value, new: serde_json::Value) -> Result<(), CredentialStoreError>;
+    fn cas(
+        &self,
+        kid: &str,
+        old: &serde_json::Value,
+        new: serde_json::Value,
+    ) -> Result<(), CredentialStoreError>;
 }
 
 /// Trait for session storage and retrieval by kid.

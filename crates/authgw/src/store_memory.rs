@@ -77,7 +77,12 @@ impl CredentialStore for MemoryCredentialStore {
         Ok(next)
     }
 
-    fn cas(&self, kid: &str, old: &serde_json::Value, new: serde_json::Value) -> Result<(), CredentialStoreError> {
+    fn cas(
+        &self,
+        kid: &str,
+        old: &serde_json::Value,
+        new: serde_json::Value,
+    ) -> Result<(), CredentialStoreError> {
         // Single write lock: read and conditional write happen atomically, so concurrent
         // CAS operations on the same key are serialized and at most one succeeds.
         let mut guard = self

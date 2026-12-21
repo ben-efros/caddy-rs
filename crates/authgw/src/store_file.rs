@@ -196,7 +196,12 @@ impl CredentialStore for FileCredentialStore {
         Ok(next)
     }
 
-    fn cas(&self, kid: &str, old: &serde_json::Value, new: serde_json::Value) -> Result<(), CredentialStoreError> {
+    fn cas(
+        &self,
+        kid: &str,
+        old: &serde_json::Value,
+        new: serde_json::Value,
+    ) -> Result<(), CredentialStoreError> {
         // Per-store mutex serializes the read-compare-write so concurrent CAS operations
         // on the same kid cannot interleave.
         let _lock = self
