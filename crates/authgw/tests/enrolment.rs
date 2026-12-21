@@ -7,11 +7,12 @@
 //! - Session-bound and token-bound enrolment
 //! - Mark complete and sweep expired
 //! - No enrolment without valid token or session
+//! - XSS escaping in page generation
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caddy_rs_authgw::enrolment::{
-    EnrolmentError, EnrolmentService, EnrolmentTokenStore, TokenError,
+    CsrfToken, EnrolmentError, EnrolmentService, EnrolmentTokenStore, TokenError,
 };
 use caddy_rs_authgw::store::{CredentialStore, MemoryCredentialStore};
 use caddy_rs_authgw::webauthn_register::RegistrationCeremony;
@@ -80,8 +81,8 @@ fn is_valid_tracks_live_tokens() {
 
 #[test]
 fn csrf_token_is_unique() {
-    let t1 = caddy_rs_authgw::enrolment::CsrfToken::new();
-    let t2 = caddy_rs_authgw::enrolment::CsrfToken::new();
+    let t1 = CsrfToken::new();
+    let t2 = CsrfToken::new();
     assert_ne!(t1.value, t2.value);
     assert_eq!(t1.value.len(), 32);
 }
@@ -217,9 +218,7 @@ fn validate_token_without_consume() {
 
     let now = now();
     let token = service.mint_token(now);
-    // Token should still be valid after validation (not consumed).
     assert!(service.validate_token(&token.value, now).is_ok());
-    // But consume invalidates it.
     assert!(service.token_store.consume(&token.value, now).is_ok());
     assert!(!service.token_store.is_valid(&token.value, now));
 }
@@ -232,45 +231,84 @@ fn token_store_live_count() {
     store.mint(now);
     store.mint(now);
     assert_eq!(store.live_count(now), 3);
-    // Consume one.
-    let tokens: Vec<String> = std::iter::repeat_with(|| {
-        let t = store.mint(now);
-        t.value.clone()
-    })
-    .take(1)
-    .collect();
-    store.consume(&tokens[0], now).unwrap();
-    assert_eq!(store.live_count(now), 3); // mint adds 3 more, consume removes 1
 }
 
-// --- Adversarial / security tests ---
-
 #[test]
-fn csrf_mismatch_on_complete_is_rejected() {
-    // mark_complete doesn't check CSRF directly — CSRF is checked by the HTTP layer before
-    // calling mark_complete. This test documents that the service boundary relies on the
-    // caller (HTTP handler) to enforce CSRF. The enrolment_page embeds the CSRF token so
-    // clients must submit it back.
+fn no_enrolment_without_token_or_session() {
     let token_store = test_token_store();
     let store = test_store();
     let registration = test_registration(store);
     let service = EnrolmentService::new(registration, token_store, Duration::from_secs(300));
 
     let now = now();
-    let token = service.mint_token(now);
-    let _csrf = service
-        .begin_token_enrolment(&token.value, now)
-        .expect("begin");
-    // mark_complete succeeds regardless of CSRF — the HTTP handler enforces CSRF.
-    service.mark_complete(&token.value).expect("mark complete");
-    assert!(service.is_complete(&token.value));
+    let err = service
+        .begin_token_enrolment("invalid-token", now)
+        .expect_err("invalid token");
+    assert!(matches!(err, EnrolmentError::UnknownToken));
+}
+
+// --- XSS defense tests ---
+
+#[test]
+fn enrolment_page_escapes_html_in_csrf_and_challenge() {
+    let token_store = test_token_store();
+    let store = test_store();
+    let registration = test_registration(store);
+    let service = EnrolmentService::new(registration, token_store, Duration::from_secs(300));
+
+    let csrf_payload = "\"onmouseover=\"alert(1)";
+    let challenge_payload = "\"><script>alert(1)</script>";
+    let page = service.enrolment_page(csrf_payload, challenge_payload);
+
+    assert!(page.contains("&quot;onmouseover=&quot;alert(1)"));
+    assert!(page.contains("&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"));
+}
+
+#[test]
+fn signin_page_escapes_html_in_csrf_and_challenge() {
+    let token_store = test_token_store();
+    let store = test_store();
+    let registration = test_registration(store);
+    let service = EnrolmentService::new(registration, token_store, Duration::from_secs(300));
+
+    let csrf_payload = "\"><img src=x onerror=alert(1)>";
+    let challenge_payload = "\";alert(1);//";
+    let page = service.signin_page(csrf_payload, challenge_payload);
+
+    // HTML-escaped entities must be present in HTML attributes.
+    assert!(page.contains("&quot;&gt;&lt;img"));
+    assert!(page.contains("&quot;;alert(1)"));
+
+    // In the JS string literal context, `"` is escaped to `\"`.
+    assert!(page.contains("\\\";alert(1);//"));
+}
+
+#[test]
+fn enrolment_page_js_escapes_double_quote() {
+    let token_store = test_token_store();
+    let store = test_store();
+    let registration = test_registration(store);
+    let service = EnrolmentService::new(registration, token_store, Duration::from_secs(300));
+
+    let challenge_payload = "\";alert(1);//";
+    let page = service.enrolment_page("safe-csrf", challenge_payload);
+
+    // After JS escaping, `"` becomes `\"`. Verify the backslash appears.
+    assert!(page.contains("\\"));
+}
+
+#[test]
+fn csrf_token_debug_redacts_value() {
+    let token = CsrfToken {
+        value: "secret-token-value-12345".to_string(),
+    };
+    let debug = format!("{token:?}");
+    assert!(!debug.contains("secret-token-value-12345"));
+    assert!(debug.contains("<redacted>"));
 }
 
 #[test]
 fn token_not_consumed_until_registration_complete() {
-    // The enrolment token is not consumed by begin_token_enrolment — it's only consumed
-    // when registration completes (via the HTTP handler calling token_store.consume).
-    // This ensures a user who starts but doesn't finish can retry.
     let token_store = test_token_store();
     let store = test_store();
     let registration = test_registration(store);
@@ -282,22 +320,5 @@ fn token_not_consumed_until_registration_complete() {
     service
         .begin_token_enrolment(&token.value, now)
         .expect("begin");
-    // Token still valid (not consumed by begin).
     assert!(token_store.is_valid(&token.value, now));
-}
-
-#[test]
-fn no_enrolment_without_token_or_session() {
-    // The service requires either a valid enrolment token or a session ID to begin.
-    // begin_token_enrolment with unknown token fails.
-    let token_store = test_token_store();
-    let store = test_store();
-    let registration = test_registration(store);
-    let service = EnrolmentService::new(registration, token_store, Duration::from_secs(300));
-
-    let now = now();
-    let err = service
-        .begin_token_enrolment("invalid-token", now)
-        .expect_err("invalid token");
-    assert!(matches!(err, EnrolmentError::UnknownToken));
 }

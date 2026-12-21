@@ -134,14 +134,58 @@ impl EnrolmentTokenStore {
     }
 }
 
+/// Escape a string for safe placement inside an HTML attribute (double-quoted).
+///
+/// Replaces `&`, `<`, `>`, `"` with their HTML entities. This is a defense-in-depth measure:
+/// current callers pass server-generated hex CSRF tokens and base64url challenges (safe
+/// alphabets), but the escaping guarantees safety even if a future caller passes
+/// attacker-influenced input.
+fn html_attr_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Escape a string for safe placement inside a JavaScript string literal (double-quoted).
+///
+/// Replaces `\`, `"`, newline, and control characters with their JS escape sequences.
+/// Defense-in-depth: current callers pass safe alphabets, but escaping guarantees safety
+/// if attacker-influenced input reaches the page generator.
+fn js_string_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"), // Line Separator
+            '\u{2029}' => out.push_str("\\u2029"), // Paragraph Separator
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// CSRF protection token for enrolment and sign-in forms.
 ///
 /// A fresh random token is minted per session and must be presented on every state-changing
 /// POST. Manual `Debug` redacts the token value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CsrfToken {
     /// Token value (hex, 128 bits).
     pub value: String,
+}
+
+impl fmt::Debug for CsrfToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CsrfToken")
+            .field("value", &"<redacted>")
+            .finish()
+    }
 }
 
 impl CsrfToken {
@@ -382,80 +426,38 @@ impl EnrolmentService {
 
     /// Generate the HTML enrolment (register) page with embedded CSRF token.
     pub fn enrolment_page(&self, csrf: &str, challenge: &str) -> String {
-        format!(
-            r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Passkey Enrolment</title>
-<meta name="csrf-token" content="{csrf}">
-</head>
-<body>
-<h1>Passkey Enrolment</h1>
-<form id="enrolForm" method="POST" action="/_auth/enrol/complete">
-<input type="hidden" name="csrf" value="{csrf}">
-<input type="hidden" name="challenge" value="{challenge}">
-<button type="submit">Register Passkey</button>
-</form>
-<script>
-document.getElementById('enrolForm').onsubmit = async (e) => {{
-    e.preventDefault();
-    const challenge = new TextEncoder().encode("{challenge}");
-    const cred = await navigator.credentials.create({{ publicKey: {{
-        rp: {{ name: "caddy-rs", id: "example.com" }},
-        user: {{ id: new Uint8Array(16), name: "operator", displayName: "Operator" }},
-        challenge: Array.from(challenge).map(b => String.fromCharCode(b)).join(""),
-        pubKeyCredParams: [{{ type: "public-key", alg: -7 }}],
-        authenticatorSelection: {{ userVerification: "preferred" }},
-        timeout: 60000,
-        excludeCredentials: []
-    }} );
-    const form = new FormData(document.getElementById('enrolForm'));
-    form.set("response", JSON.stringify({{ id: cred.id, response: {{ clientDataJSON: btoa(cred.response.clientDataJSON), attestationObject: btoa(cred.response.attestationObject) }} );
-    fetch(document.getElementById('enrolForm').action, {{ method: "POST", body: form }});
-}};
-</script>
-</body>
-</html>"#
-        )
+        let csrf_attr = html_attr_escape(csrf);
+        let challenge_attr = html_attr_escape(challenge);
+        let challenge_js = js_string_escape(challenge);
+        let mut out = String::new();
+        out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Passkey Enrolment</title>\n<meta name=\"csrf-token\" content=\"");
+        out.push_str(&csrf_attr);
+        out.push_str("\">\n</head>\n<body>\n<h1>Passkey Enrolment</h1>\n<form id=\"enrolForm\" method=\"POST\" action=\"/_auth/enrol/complete\">\n<input type=\"hidden\" name=\"csrf\" value=\"");
+        out.push_str(&csrf_attr);
+        out.push_str("\">\n<input type=\"hidden\" name=\"challenge\" value=\"");
+        out.push_str(&challenge_attr);
+        out.push_str("\">\n<button type=\"submit\">Register Passkey</button>\n</form>\n<script>\ndocument.getElementById('enrolForm').onsubmit = async (e) => {\n    e.preventDefault();\n    const challenge = new TextEncoder().encode(\"");
+        out.push_str(&challenge_js);
+        out.push_str("\");\n    const cred = await navigator.credentials.create({ publicKey: {\n        rp: { name: \"caddy-rs\", id: \"example.com\" },\n        user: { id: new Uint8Array(16), name: \"operator\", displayName: \"Operator\" },\n        challenge: Array.from(challenge).map(b => String.fromCharCode(b)).join(\"\"),\n        pubKeyCredParams: [{ type: \"public-key\", alg: -7 }],\n        authenticatorSelection: { userVerification: \"preferred\" },\n        timeout: 60000,\n        excludeCredentials: []\n    } });\n    const form = new FormData(document.getElementById('enrolForm'));\n    form.set(\"response\", JSON.stringify({ id: cred.id, response: { clientDataJSON: btoa(cred.response.clientDataJSON), attestationObject: btoa(cred.response.attestationObject) } }));\n    fetch(document.getElementById('enrolForm').action, { method: \"POST\", body: form });\n};\n</script>\n</body>\n</html>");
+        out
     }
 
     /// Generate the HTML sign-in page with embedded CSRF token.
     pub fn signin_page(&self, csrf: &str, challenge: &str) -> String {
-        format!(
-            r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Passkey Sign-In</title>
-<meta name="csrf-token" content="{csrf}">
-</head>
-<body>
-<h1>Passkey Sign-In</h1>
-<form id="signinForm" method="POST" action="/_auth/signin/complete">
-<input type="hidden" name="csrf" value="{csrf}">
-<input type="hidden" name="challenge" value="{challenge}">
-<button type="submit">Sign In with Passkey</button>
-</form>
-<script>
-document.getElementById('signinForm').onsubmit = async (e) => {{
-    e.preventDefault();
-    const challenge = new TextEncoder().encode("{challenge}");
-    const cred = await navigator.credentials.get({{ publicKey: {{
-        rpId: "example.com",
-        challenge: Array.from(challenge).map(b => String.fromCharCode(b)).join(""),
-        allowCredentials: [],
-        userVerification: "preferred",
-        timeout: 60000
-    }} );
-    const form = new FormData(document.getElementById('signinForm'));
-    form.set("response", JSON.stringify({{ id: cred.id, response: {{ clientDataJSON: btoa(cred.response.clientDataJSON), authenticatorData: btoa(cred.response.authenticatorData), signature: btoa(cred.response.signature) }} );
-    fetch(document.getElementById('signinForm').action, {{ method: "POST", body: form }});
-}};
-</script>
-</body>
-</html>"#
-        )
+        let csrf_attr = html_attr_escape(csrf);
+        let challenge_attr = html_attr_escape(challenge);
+        let challenge_js = js_string_escape(challenge);
+        let mut out = String::new();
+        out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Passkey Sign-In</title>\n<meta name=\"csrf-token\" content=\"");
+        out.push_str(&csrf_attr);
+        out.push_str("\">\n</head>\n<body>\n<h1>Passkey Sign-In</h1>\n<form id=\"signinForm\" method=\"POST\" action=\"/_auth/signin/complete\">\n<input type=\"hidden\" name=\"csrf\" value=\"");
+        out.push_str(&csrf_attr);
+        out.push_str("\">\n<input type=\"hidden\" name=\"challenge\" value=\"");
+        out.push_str(&challenge_attr);
+        out.push_str("\">\n<button type=\"submit\">Sign In with Passkey</button>\n</form>\n<script>\ndocument.getElementById('signinForm').onsubmit = async (e) => {\n    e.preventDefault();\n    const challenge = new TextEncoder().encode(\"");
+        out.push_str(&challenge_js);
+        out.push_str("\");\n    const cred = await navigator.credentials.get({ publicKey: {\n        rpId: \"example.com\",\n        challenge: Array.from(challenge).map(b => String.fromCharCode(b)).join(\"\"),\n        allowCredentials: [],\n        userVerification: \"preferred\",\n        timeout: 60000\n    } });\n    const form = new FormData(document.getElementById('signinForm'));\n    form.set(\"response\", JSON.stringify({ id: cred.id, response: { clientDataJSON: btoa(cred.response.clientDataJSON), authenticatorData: btoa(cred.response.authenticatorData), signature: btoa(cred.response.signature) } }));\n    fetch(document.getElementById('signinForm').action, { method: \"POST\", body: form });\n};\n</script>\n</body>\n</html>");
+        out
     }
 
     /// Sweep expired enrolment sessions (TTL-based).
