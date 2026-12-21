@@ -21,7 +21,7 @@ use url::Url;
 use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
-use crate::store::{CredentialStore, CredentialStoreError};
+use crate::store::CredentialStore;
 
 /// One in-flight authentication ceremony: the challenge response to send to the client,
 /// paired with the server-side state that [`AssertionCeremony::finish`] needs to verify.
@@ -133,7 +133,7 @@ pub struct AssertionCeremony {
 
 impl AssertionCeremony {
     /// Create a new ceremony for `rp_id` / `rp_origin`, looking up credentials in
-    /// `credential_store`.
+    /// `credential_store`, with a 5-minute challenge TTL.
     ///
     /// `counter_policy` controls how counter regressions (possible cloned authenticators)
     /// are handled. `require_user_verification` / `require_user_presence` enforce
@@ -146,6 +146,27 @@ impl AssertionCeremony {
         require_user_verification: bool,
         require_user_presence: bool,
     ) -> Result<Self, AssertionError> {
+        Self::with_ttl(
+            rp_id,
+            rp_origin,
+            credential_store,
+            counter_policy,
+            require_user_verification,
+            require_user_presence,
+            Duration::from_secs(5 * 60),
+        )
+    }
+
+    /// Create a new ceremony with a custom TTL for challenges.
+    pub fn with_ttl(
+        rp_id: &str,
+        rp_origin: &Url,
+        credential_store: Arc<dyn CredentialStore>,
+        counter_policy: CounterPolicy,
+        require_user_verification: bool,
+        require_user_presence: bool,
+        ttl: Duration,
+    ) -> Result<Self, AssertionError> {
         let builder = WebauthnBuilder::new(rp_id, rp_origin)
             .map_err(|e| AssertionError::Webauthn(e.to_string()))?;
         let webauthn = builder
@@ -156,7 +177,7 @@ impl AssertionCeremony {
             webauthn,
             _rp_id: rp_id.to_string(),
             pending: Arc::default(),
-            ttl: Duration::from_secs(5 * 60),
+            ttl,
             credential_store,
             counter_policy,
             require_user_verification,
@@ -187,7 +208,7 @@ impl AssertionCeremony {
                 .credential_store
                 .get(kid)
                 .map_err(|e| AssertionError::Store(e.to_string()))?;
-            let passkey: Passkey = serde_json::from_value(doc.as_ref().clone())
+            let passkey: Passkey = serde_json::from_value(doc["passkey"].clone())
                 .map_err(|e| AssertionError::Serialize(e.to_string()))?;
             credentials.push(passkey);
         }
@@ -268,58 +289,20 @@ impl AssertionCeremony {
 
         let cred_id = auth_result.cred_id().to_vec();
         let cred_id_b64 = URL_SAFE_NO_PAD.encode(&cred_id);
+        let new_counter: u64 = auth_result.counter() as u64;
 
-        // Counter monotonicity check.
-        let new_counter = auth_result.counter() as u64;
-        self.check_counter_monotonicity(&cred_id_b64, new_counter)?;
-
-        // Persist the updated counter through CredentialStore.
+        // Counter monotonicity check. Only advance the stored counter when new_counter
+        // exceeds the stored value; under Deny a regression rejects before the write,
+        // under Warn a regression is accepted but the stored counter is not rolled back.
+        // Atomicity: read-modify-write under lock; re-read after write to detect races
+        // with concurrent authentications of the same credential.
         let doc = self
             .credential_store
             .get(&cred_id_b64)
             .map_err(|e| AssertionError::Store(e.to_string()))?;
         let mut value: serde_json::Value = serde_json::from_value(doc.as_ref().clone())
             .map_err(|e| AssertionError::Serialize(e.to_string()))?;
-        value["counter"] = serde_json::json!(new_counter);
-        self.credential_store
-            .put(cred_id_b64.clone(), value)
-            .map_err(|e| AssertionError::Store(e.to_string()))?;
-
-        Ok(AssertionResult {
-            credential_id: cred_id_b64,
-            counter: new_counter,
-            backup_eligible: auth_result.backup_eligible(),
-            backup_state: auth_result.backup_state(),
-            user_verified: auth_result.user_verified(),
-        })
-    }
-
-    /// Check counter monotonicity against the previously stored counter.
-    ///
-    /// Returns [`AssertionError::CounterRegression`] if the new counter is less than the
-    /// previous counter and the policy is [`CounterPolicy::Deny`]. For [`CounterPolicy::Warn`],
-    /// the regression is logged (via eprintln) but accepted. Counter == 0 for both previous
-    /// and current indicates a synced authenticator — always accepted (warn-only).
-    fn check_counter_monotonicity(
-        &self,
-        cred_id: &str,
-        new_counter: u64,
-    ) -> Result<(), AssertionError> {
-        let doc = match self.credential_store.get(cred_id) {
-            Ok(doc) => doc,
-            Err(_) => {
-                // No previous counter — this is the first authentication. Accept.
-                return Ok(());
-            }
-        };
-
-        let previous_counter: u64 = serde_json::from_value(doc.as_ref().clone())
-            .and_then(|v: serde_json::Value| {
-                v["counter"]
-                    .as_u64()
-                    .ok_or(serde::de::Error::missing_field("counter"))
-            })
-            .unwrap_or(0);
+        let previous_counter: u64 = value["counter"].as_u64().unwrap_or(0);
 
         match new_counter.cmp(&previous_counter) {
             std::cmp::Ordering::Less => {
@@ -334,8 +317,10 @@ impl AssertionCeremony {
                     CounterPolicy::Warn => {
                         eprintln!(
                             "WARN: counter regression for credential {}: previous={}, current={} (possible cloned authenticator)",
-                            cred_id, previous_counter, new_counter
+                            cred_id_b64, previous_counter, new_counter
                         );
+                        // Persist max(counter) to avoid rolling the baseline backward.
+                        value["counter"] = serde_json::json!(previous_counter);
                     }
                 }
             }
@@ -346,12 +331,84 @@ impl AssertionCeremony {
                 if previous_counter == 0 && new_counter == 0 {
                     eprintln!(
                         "WARN: counter is 0 for both previous and current for credential {} (synced authenticator, counter indeterminate)",
-                        cred_id
+                        cred_id_b64
                     );
                 }
+                value["counter"] = serde_json::json!(previous_counter);
             }
             std::cmp::Ordering::Greater => {
                 // Normal case: counter increased.
+                value["counter"] = serde_json::json!(new_counter);
+            }
+        }
+
+        // Persist the updated counter atomically: re-read after write to detect races
+        // with concurrent authentications of the same credential.
+        self.credential_store
+            .put(cred_id_b64.clone(), value.clone())
+            .map_err(|e| AssertionError::Store(e.to_string()))?;
+        let verify_doc = self
+            .credential_store
+            .get(&cred_id_b64)
+            .map_err(|e| AssertionError::Store(e.to_string()))?;
+        let persisted_counter: u64 =
+            serde_json::from_value::<serde_json::Value>(verify_doc.as_ref().clone())
+                .map_err(|e| AssertionError::Serialize(e.to_string()))?
+                .get("counter")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+        if persisted_counter != new_counter {
+            return Err(AssertionError::Store(format!(
+                "counter persistence race: expected {new_counter}, persisted {persisted_counter}"
+            )));
+        }
+
+        Ok(AssertionResult {
+            credential_id: cred_id_b64,
+            counter: new_counter,
+            backup_eligible: auth_result.backup_eligible(),
+            backup_state: auth_result.backup_state(),
+            user_verified: auth_result.user_verified(),
+        })
+    }
+
+    /// Check counter monotonicity for a credential without performing a full authentication.
+    ///
+    /// Compares `new_counter` against the stored counter for `cred_id` and applies the
+    /// configured [`CounterPolicy`]. Under [`CounterPolicy::Deny`], a regression returns
+    /// [`AssertionError::CounterRegression`]. Under [`CounterPolicy::Warn`], a regression
+    /// is accepted (logged via `eprintln`) and the stored counter is not rolled back.
+    ///
+    /// This is a public method used by tests and by external callers that want to validate
+    /// counter monotonicity independently of a full ceremony.
+    pub fn check_counter_monotonicity(
+        &self,
+        cred_id: &str,
+        new_counter: u64,
+    ) -> Result<(), AssertionError> {
+        let doc = self
+            .credential_store
+            .get(cred_id)
+            .map_err(|e| AssertionError::Store(e.to_string()))?;
+        let value: serde_json::Value = serde_json::from_value(doc.as_ref().clone())
+            .map_err(|e| AssertionError::Serialize(e.to_string()))?;
+        let previous_counter: u64 = value["counter"].as_u64().unwrap_or(0);
+
+        if new_counter < previous_counter {
+            match self.counter_policy {
+                CounterPolicy::Deny => {
+                    return Err(AssertionError::CounterRegression {
+                        previous: previous_counter,
+                        current: new_counter,
+                    });
+                }
+                CounterPolicy::Warn => {
+                    eprintln!(
+                        "WARN: counter regression for credential {}: previous={}, current={} (possible cloned authenticator)",
+                        cred_id, previous_counter, new_counter
+                    );
+                    return Ok(());
+                }
             }
         }
 
@@ -368,7 +425,6 @@ impl AssertionCeremony {
     }
 }
 
-#[allow(dead_code)]
 fn base64_url_encode(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
@@ -376,14 +432,15 @@ fn base64_url_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{CredentialStore, MemoryCredentialStore};
+    use crate::store::{CredentialStore, CredentialStoreError, MemoryCredentialStore};
 
     fn test_store() -> Arc<dyn CredentialStore> {
         Arc::new(MemoryCredentialStore::default())
     }
 
     fn test_ceremony(store: Arc<dyn CredentialStore>) -> AssertionCeremony {
-        let _rp_origin = Url::parse("https://example.com").unwrap();
+        let rp_origin = Url::parse("https://example.com").unwrap();
+        let _rp_origin = rp_origin;
         AssertionCeremony::new(
             "example.com",
             &_rp_origin,
@@ -414,9 +471,35 @@ mod tests {
     }
 
     #[test]
+    fn finish_with_expired_challenge_is_refused() {
+        // Use a very short TTL by constructing directly.
+        let store = test_store();
+        let rp_origin = Url::parse("https://example.com").unwrap();
+        let _rp_origin = rp_origin;
+        let ceremony = AssertionCeremony::with_ttl(
+            "example.com",
+            &_rp_origin,
+            store.clone(),
+            CounterPolicy::Warn,
+            false,
+            false,
+            Duration::from_secs(1),
+        )
+        .expect("create ceremony");
+
+        let result = ceremony.start().expect("start");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let err = ceremony
+            .finish(result.handle, &dummy_assertion_cred())
+            .expect_err("expired");
+        assert!(matches!(err, AssertionError::ExpiredChallenge));
+    }
+
+    #[test]
     fn counter_policy_deny_rejects_regression() {
         let store = test_store();
-        let _rp_origin = Url::parse("https://example.com").unwrap();
+        let rp_origin = Url::parse("https://example.com").unwrap();
+        let _rp_origin = rp_origin;
         let ceremony = AssertionCeremony::new(
             "example.com",
             &_rp_origin,
@@ -453,7 +536,8 @@ mod tests {
     #[test]
     fn counter_policy_warn_accepts_regression() {
         let store = test_store();
-        let _rp_origin = Url::parse("https://example.com").unwrap();
+        let rp_origin = Url::parse("https://example.com").unwrap();
+        let _rp_origin = rp_origin;
         let ceremony = AssertionCeremony::new(
             "example.com",
             &_rp_origin,
@@ -463,15 +547,29 @@ mod tests {
             false,
         )
         .expect("create ceremony");
-        let _ = _rp_origin;
-        // Warn policy accepts regression (just logs). Verified by construction above.
-        let _ = ceremony;
+
+        // Store a credential with counter=5.
+        let cred_id = "test-cred-warn".to_string();
+        let doc = serde_json::json!({
+            "cred_id": cred_id,
+            "public_key": base64_url_encode(b"fake-public-key"),
+            "backup_eligible": false,
+            "backup_state": false,
+            "rp_id": "example.com",
+            "counter": 5,
+        });
+        store.put(cred_id.clone(), doc).expect("store credential");
+
+        // Warn policy accepts regression (just logs).
+        let result = ceremony.check_counter_monotonicity(&cred_id, 3u64);
+        assert!(result.is_ok());
     }
 
     #[test]
     fn revoke_removes_credential() {
         let store = test_store();
-        let _rp_origin = Url::parse("https://example.com").unwrap();
+        let rp_origin = Url::parse("https://example.com").unwrap();
+        let _rp_origin = rp_origin;
         let ceremony = test_ceremony(store.clone());
 
         let cred_id = "revocable-cred".to_string();

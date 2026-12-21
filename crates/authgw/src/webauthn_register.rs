@@ -225,6 +225,10 @@ impl RegistrationCeremony {
         let backup_eligible = false;
         let backup_state = false;
 
+        // Serialize the full Passkey for later use in authentication ceremonies.
+        let passkey_json = serde_json::to_value(&passkey)
+            .map_err(|e| RegistrationError::Serialize(e.to_string()))?;
+
         // Persist through CredentialStore.
         let credential = serde_json::json!({
             "cred_id": cred_id_b64,
@@ -232,6 +236,7 @@ impl RegistrationCeremony {
             "backup_eligible": backup_eligible,
             "backup_state": backup_state,
             "rp_id": self.rp_id,
+            "passkey": passkey_json,
         });
         self.credential_store
             .put(cred_id_b64.clone(), credential)
