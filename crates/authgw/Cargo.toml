@@ -53,3 +53,7 @@ caddy-rs-fsperm = { path = "../fsperm" }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Test-only: synthetic authenticator for end-to-end WebAuthn ceremony tests.
+ed25519-dalek = { version = "3", features = ["pkcs8"] }
+ciborium = "0.2"
+sha2 = { workspace = true }

@@ -33,7 +33,7 @@ struct Banned {
     allowed: bool,
 }
 
-const BANNED: [Banned; 4] = [
+const BANNED: [Banned; 2] = [
     Banned {
         name: "bincode",
         advisory: "RUSTSEC-2025-0141",
@@ -46,43 +46,15 @@ const BANNED: [Banned; 4] = [
         why: "unmaintained; reached only via nix's default `aio` feature",
         allowed: false,
     },
-    // webauthn-rs (MPL-2.0) is used by caddy-rs-authgw for the Signer/Verifier seam
-    // (T-AUTHGW-005). MPL-2.0 is an approved license for this program; the crate is
-    // recorded here as an explicit allowance so its license is visible in one place.
-    Banned {
-        name: "webauthn-rs",
-        advisory: "N/A",
-        why: "MPL-2.0 licensed; approved for use in caddy-rs-authgw",
-        allowed: true,
-    },
-    // chrono is pulled in transitively by webauthn-rs via serde_with
-    // (webauthn-attestation-ca → webauthn-rs-core → webauthn-rs → caddy-rs-authgw).
-    // It is required for WebAuthn attestation certificate handling and cannot be
-    // removed without dropping webauthn-rs itself.
-    Banned {
-        name: "chrono",
-        advisory: "RUSTSEC-2026-0543",
-        why: "transitive dependency of webauthn-rs via serde_with; required for WebAuthn",
-        allowed: true,
-    },
 ];
 
-/// Why `chrono` was once tolerated, and how it left.
+/// T-SEC-141: `chrono` (RUSTSEC-2026-0543) is banned outright in this workspace.
+/// `webauthn-rs` was dropped precisely because it pulled `chrono` transitively via
+/// `serde_with`; `passkey-auth` (used by caddy-rs-authgw instead) has no chrono
+/// dependency. There is no allowance left for `chrono`: it must not appear in
+/// `Cargo.lock` nor be named as a direct dependency.
 ///
-/// Kept as a record because the reasoning explains the shape of the ban. `pm/crates/pm-api` used
-/// to test its axum router with `axum-test`, which depends on `expect-json`, which depends on
-/// `chrono`. `axum-test` does not feature-gate that edge, and every published `expect-json`
-/// depends on `chrono`, so no version bump could remove it.
-///
-/// T-SEC-141 took the route this comment used to name as the only remaining one: replacing
-/// `axum-test` in `pm-api`'s tests with a harness rewrite. `pm/crates/pm-api/src/test_harness.rs`
-/// drives the router through `tower::ServiceExt::oneshot` and covers the API surface the suite
-/// actually calls. With `axum-test` gone, `expect-json` and `chrono` left the lockfile, and
-/// `chrono` moved from `allowed: true` to `allowed: false` above.
-///
-/// The narrow claims that justified the old allowance are still checked, and now hold for a
-/// stronger reason: there is no `chrono` in the graph at all, so it is trivially absent from
-/// `cargo tree --workspace -e normal` and nothing can name it in a manifest.
+/// `caddy_rs_core::Timestamp` is the replacement for all time handling.
 
 /// Directories containing a `Cargo.lock` that is committed and gates a build or an audit.
 fn lockfile_dirs() -> Vec<PathBuf> {
@@ -163,27 +135,6 @@ fn workspace_lockfiles_contain_no_banned_crates() {
         "banned-crates guard checked no lockfiles -- the paths in lockfile_dirs() are wrong"
     );
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
-}
-
-/// `chrono` is expected in the lockfile as a transitive dependency of `webauthn-rs`
-/// (via `serde_with`). It is recorded as `allowed: true` in `BANNED` above, so this
-/// test documents its presence rather than rejecting it. If chrono ever leaves the
-/// graph (webauthn-rs dropped), this test will fail and the allowance can be removed.
-#[test]
-fn chrono_is_present_via_webauthn_rs() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("workspace root is two levels above crates/core")
-        .to_path_buf();
-    let lockfile = fs::read_to_string(root.join("Cargo.lock")).expect("workspace lockfile");
-    let names = locked_package_names(&lockfile);
-
-    assert!(
-        names.iter().any(|n| n == "chrono"),
-        "`chrono` should be in Cargo.lock as a transitive dependency of webauthn-rs; \
-         if it is absent, webauthn-rs may have been dropped and the allowance can be removed."
-    );
 }
 
 /// Nothing in this repository may name `chrono` at all.
@@ -283,8 +234,8 @@ fn audit_policy_does_not_ignore_the_banned_advisories() {
         eprintln!("banned-crates guard: no {}", audit_toml.display());
         return;
     };
-    // Every entry is delete-don't-ignore, and T-SEC-141 is what made that uniform: replacing
-    // `axum-test` removed the only route to `chrono`, so `chrono` moved to `allowed: false` and
+    // Every entry is delete-don't-ignore, and T-SEC-141 is what made that uniform: dropping
+    // `webauthn-rs` removed the only route to `chrono`, so `chrono` moved to `allowed: false` and
     // the `CHRONO_ALLOWANCE` special case went with it. For a crate banned OUTRIGHT an ignore
     // entry would re-admit it silently, so its advisory may never appear in the policy at all.
     //
