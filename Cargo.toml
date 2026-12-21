@@ -13,6 +13,7 @@ members = [
     "crates/cli",
     "crates/plug",
     "crates/authn",
+    "crates/authgw",
     "crates/config-tx",
     "crates/test-support",
     "crates/fsperm",
@@ -68,6 +69,7 @@ caddy-rs-server = { path = "crates/server", default-features = false }
 caddy-rs-plug = { path = "crates/plug", default-features = false }
 caddy-rs-auth = { path = "crates/auth", default-features = false }
 caddy-rs-authn = { path = "crates/authn", default-features = false }
+caddy-rs-authgw = { path = "crates/authgw", default-features = false }
 anyhow = "1.0.104"
 arc-swap = "1.7.1"
 async-trait = "0.1.92"
@@ -112,6 +114,7 @@ uuid = { version = "1.11", features = ["v4", "serde", "fast-rng"] }
 zeroize = "1.8"
 secrecy = "0.10"
 urlencoding = "2.1"
+passkey-auth = "0.3"
 
 [patch.crates-io]
 # The sandbox that authored this repository has a read-only crates.io cache and cannot download
