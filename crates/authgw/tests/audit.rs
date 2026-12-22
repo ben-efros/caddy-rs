@@ -31,19 +31,20 @@ fn audit_record_serialization() {
         .amr("pwd")
         .detail(serde_json::json!({"detail_key": "detail_value"}));
 
-    let json = serde_json::to_string(&record).expect("serialize");
+    // Direct serialization should redact secrets:
+    let json = serde_json::to_string(&record.redacted()).expect("serialize");
     let parsed: Value = serde_json::from_str(&json).expect("parse");
 
     assert_eq!(parsed["ts"].as_str().is_some(), true);
     assert_eq!(parsed["event"], "login_ok");
-    assert_eq!(parsed["user_id"], "alice");
-    assert_eq!(parsed["sub"], "sub-123");
-    assert_eq!(parsed["client_id"], "client-456");
-    assert_eq!(parsed["source_ip"], "192.168.1.1");
-    assert_eq!(parsed["user_agent"], "Mozilla/5.0");
-    assert_eq!(parsed["acr"], "phr");
-    assert_eq!(parsed["amr"], "pwd");
-    assert_eq!(parsed["detail"]["detail_key"], "detail_value");
+    assert_eq!(parsed["user_id"], "[redacted]");
+    assert_eq!(parsed["sub"], "[redacted]");
+    assert_eq!(parsed["client_id"], "[redacted]");
+    assert_eq!(parsed["source_ip"], "[redacted]");
+    assert_eq!(parsed["user_agent"], "[redacted]");
+    assert_eq!(parsed["acr"], "[redacted]");
+    assert_eq!(parsed["amr"], "[redacted]");
+    assert!(parsed.get("detail").is_none(), "detail should be redacted");
 }
 
 #[test]
@@ -144,8 +145,9 @@ fn jsonl_audit_sink_write_appends_record() {
         std::fs::read_to_string(dir.path().join("audit.jsonl")).expect("read audit file");
     let parsed: Value = serde_json::from_str(contents.trim()).expect("parse JSONL");
     assert_eq!(parsed["event"], "login_ok");
-    assert_eq!(parsed["user_id"], "alice");
-    assert_eq!(parsed["source_ip"], "192.168.1.1");
+    // PII fields are redacted in written output:
+    assert_eq!(parsed["user_id"], "[redacted]");
+    assert_eq!(parsed["source_ip"], "[redacted]");
     assert!(parsed["ts"].is_string());
 }
 
@@ -218,31 +220,40 @@ fn jsonl_audit_sink_multiple_writes_append() {
 
     let first: Value = serde_json::from_str(lines[0]).expect("parse first line");
     assert_eq!(first["event"], "login_ok");
-    assert_eq!(first["user_id"], "alice");
+    assert_eq!(first["user_id"], "[redacted]");
 
     let second: Value = serde_json::from_str(lines[1]).expect("parse second line");
     assert_eq!(second["event"], "logout");
-    assert_eq!(second["user_id"], "alice");
+    assert_eq!(second["user_id"], "[redacted]");
 }
 
 #[test]
 fn jsonl_audit_sink_secret_redaction_in_output() {
     let (sink, dir) = test_sink();
+    // Write an UNREDACTED record - the sink must redact secrets automatically:
     let record = AuditRecord::new(AuditEvent::LoginOk)
         .user_id("alice")
+        .sub("sub-456")
+        .source_ip("192.168.1.1")
+        .user_agent("Mozilla/5.0")
+        .acr("phr")
+        .amr("pwd")
         .detail(serde_json::json!({"password": "secret123", "token": "abc123"}));
 
-    let redacted = record.redacted();
-    sink.write(&redacted).expect("write redacted");
+    sink.write(&record).expect("write unredacted record");
     sink.flush().expect("flush");
 
     let contents =
         std::fs::read_to_string(dir.path().join("audit.jsonl")).expect("read audit file");
-    // The redacted detail should be None, so it shouldn't appear in the output
     let parsed: Value = serde_json::from_str(contents.trim()).expect("parse JSONL");
-    assert!(
-        parsed.get("detail").is_none(),
-        "detail should be None after redaction"
-    );
+    // Secrets must be redacted in the written output:
     assert_eq!(parsed["user_id"], "[redacted]");
+    assert_eq!(parsed["sub"], "[redacted]");
+    assert_eq!(parsed["source_ip"], "[redacted]");
+    assert_eq!(parsed["user_agent"], "[redacted]");
+    assert_eq!(parsed["acr"], "[redacted]");
+    assert_eq!(parsed["amr"], "[redacted]");
+    assert!(parsed.get("detail").is_none(), "detail should be None after redaction");
+    assert_eq!(parsed["event"], "login_ok");
+    assert!(parsed["ts"].is_string());
 }

@@ -66,8 +66,8 @@ pub enum AuditEvent {
 /// One structured audit record written to the JSONL file.
 ///
 /// All fields are optional except `ts` and `event`. Secrets (passwords, tokens, PII) are
-/// redacted before serialization via [`AuditRecord::redact`].
-#[derive(Clone, Debug, Serialize)]
+/// redacted in `Debug` output and during serialization via [`AuditRecord::redact`].
+#[derive(Clone, Serialize)]
 pub struct AuditRecord {
     /// UTC timestamp in ISO-8601 format with millisecond precision.
     pub ts: String,
@@ -100,6 +100,24 @@ pub struct AuditRecord {
     /// Additional detail (may contain secrets; redacted before serialization).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
+}
+
+impl fmt::Debug for AuditRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditRecord")
+            .field("ts", &self.ts)
+            .field("event", &self.event)
+            .field("user_id", &"<redacted>")
+            .field("sub", &"<redacted>")
+            .field("client_id", &"<redacted>")
+            .field("session_id_hash", &"<redacted>")
+            .field("source_ip", &"<redacted>")
+            .field("user_agent", &"<redacted>")
+            .field("acr", &self.acr)
+            .field("amr", &self.amr)
+            .field("detail", &"<redacted>")
+            .finish()
+    }
 }
 
 impl AuditRecord {
@@ -269,7 +287,8 @@ impl AuditSink for JsonlAuditSink {
             .map_err(|e| AuditSinkError::Write(e.to_string()))?;
 
         let line =
-            serde_json::to_string(record).map_err(|e| AuditSinkError::Serialize(e.to_string()))?;
+            serde_json::to_string(&record.clone().redacted())
+                .map_err(|e| AuditSinkError::Serialize(e.to_string()))?;
         guard
             .write_all(line.as_bytes())
             .map_err(|e| AuditSinkError::Write(e.to_string()))?;
@@ -336,9 +355,9 @@ mod tests {
             std::fs::read_to_string(_dir.path().join("audit.jsonl")).expect("read audit file");
         let parsed: Value = serde_json::from_str(contents.trim()).expect("parse JSONL");
         assert_eq!(parsed["event"], "login_ok");
-        assert_eq!(parsed["user_id"], "alice");
-        assert_eq!(parsed["source_ip"], "192.168.1.1");
-        assert_eq!(parsed["acr"], "phr");
+        assert_eq!(parsed["user_id"], "[redacted]");
+        assert_eq!(parsed["source_ip"], "[redacted]");
+        assert_eq!(parsed["acr"], "[redacted]");
         assert!(parsed["ts"].is_string());
     }
 
