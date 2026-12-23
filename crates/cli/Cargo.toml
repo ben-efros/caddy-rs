@@ -39,6 +39,7 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 caddy-rs-admin = { workspace = true, default-features = false }
+caddy-rs-authgw = { path = "../authgw" }
 caddy-rs-authn = { workspace = true, default-features = false }
 caddy-rs-config = { workspace = true, default-features = false }
 caddy-rs-core = { workspace = true, default-features = false }
