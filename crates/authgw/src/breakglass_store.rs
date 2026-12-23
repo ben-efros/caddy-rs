@@ -22,6 +22,8 @@
 //! * **Credential + audit probe.** [`BreakGlassStore::arm`] generates a Crockford-base32
 //!   credential; [`BreakGlassStore::arm_with_audit`] probes an [`AuditSink`] fail-closed
 //!   first (no credential in the probe record) so a broken audit path cannot arm the store.
+//!   [`BreakGlassStore::arm_credential_with_audit`] does the same for operator-supplied
+//!   credentials.
 //!
 //! Persistence rewrites the whole file via rename; the store keeps no append-mode handle.
 
@@ -262,6 +264,38 @@ impl BreakGlassStore {
         sink.write(&record)
             .map_err(|e| BreakGlassError::Audit(e.to_string()))?;
         self.arm(ttl, max_uses)
+    }
+
+    /// Arm the store with an operator-supplied credential code after probing an [`AuditSink`]
+    /// fail-closed.
+    ///
+    /// Writes a [`BreakGlassStart`](crate::audit::AuditEvent::BreakGlassStart) probe record
+    /// (`{"probe": true, "ttl_secs": N, "max_uses": N}` — no credential, it is a probe) and,
+    /// if the write fails, returns [`BreakGlassError::Audit`] **without arming**. A broken
+    /// audit path must not silently arm the store. The code must be non-empty; an empty code
+    /// is rejected with [`BreakGlassError::Open`]. Returns `()` — the caller already knows
+    /// the code (it supplied it).
+    pub fn arm_credential_with_audit(
+        &self,
+        code: &str,
+        sink: &dyn AuditSink,
+        ttl: Duration,
+        max_uses: u32,
+    ) -> Result<(), BreakGlassError> {
+        if code.is_empty() {
+            return Err(BreakGlassError::Open(
+                "arm with credential and audit: credential is empty".to_string(),
+            ));
+        }
+        let record = crate::audit::AuditRecord::new(crate::audit::AuditEvent::BreakGlassStart)
+            .detail(json!({
+                "probe": true,
+                "ttl_secs": ttl.as_secs(),
+                "max_uses": max_uses,
+            }));
+        sink.write(&record)
+            .map_err(|e| BreakGlassError::Audit(e.to_string()))?;
+        self.arm_with_credential(code, ttl, max_uses)
     }
 
     /// Shared arming body: lock EX, build the armed state, persist.
@@ -748,6 +782,67 @@ mod tests {
         assert!(!store.verify_credential(&code[..28]).expect("verify"));
         store.disarm().expect("disarm");
         assert!(!store.verify_credential(&code).expect("verify"));
+    }
+
+    #[test]
+    fn arm_credential_with_audit_stores_supplied_code() {
+        let (store, dir) = test_store("cred_audit");
+        let audit_path = dir.path().join("audit.jsonl");
+        let sink = crate::audit::JsonlAuditSink::open(&audit_path).expect("open audit sink");
+
+        store
+            .arm_credential_with_audit("MY-OP-SUPPLIED-CODE", &sink, Duration::from_secs(300), 7)
+            .expect("arm with audit");
+
+        // The supplied code is stored, not a generated one.
+        let state = store.state().expect("state");
+        assert!(state.armed);
+        assert_eq!(state.credential.as_deref(), Some("MY-OP-SUPPLIED-CODE"));
+        assert_eq!(state.max_uses, 7);
+        assert_eq!(state.uses_remaining, 7);
+
+        // The audit probe was written with probe metadata.
+        let contents = std::fs::read_to_string(&audit_path).expect("read audit file");
+        let parsed: serde_json::Value = serde_json::from_str(contents.trim()).expect("parse JSONL");
+        assert_eq!(parsed["event"], "break_glass_start");
+        assert_eq!(parsed["detail"]["probe"], true);
+        assert_eq!(parsed["detail"]["ttl_secs"], 300);
+        assert_eq!(parsed["detail"]["max_uses"], 7);
+        assert!(parsed["ts"].is_string());
+    }
+
+    #[test]
+    fn arm_credential_with_audit_fail_closed_on_audit_error() {
+        let (store, _dir) = test_store("cred_audit_fail");
+
+        // A sink whose write always fails → fail-closed: store must not be armed.
+        struct FailingSink;
+        impl crate::audit::AuditSink for FailingSink {
+            fn write(
+                &self,
+                _record: &crate::audit::AuditRecord,
+            ) -> Result<(), crate::audit::AuditSinkError> {
+                Err(crate::audit::AuditSinkError::Write(
+                    "simulated audit failure".to_string(),
+                ))
+            }
+        }
+
+        let sink = FailingSink;
+        match store.arm_credential_with_audit(
+            "MY-OP-SUPPLIED-CODE",
+            &sink,
+            Duration::from_secs(300),
+            7,
+        ) {
+            Err(BreakGlassError::Audit(_)) => {}
+            other => panic!("expected Audit error, got {other:?}"),
+        }
+
+        // Store must NOT be armed.
+        let state = store.state().expect("state");
+        assert!(!state.armed);
+        assert_eq!(state.credential, None);
     }
 
     #[test]

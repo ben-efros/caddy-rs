@@ -140,12 +140,18 @@ fn run_arm(args: ArmArgs) -> anyhow::Result<()> {
     let is_generated = args.code.is_none();
 
     let code = match (&args.code, &args.audit) {
-        // Operator-supplied code with audit: arm_with_audit (fail-closed probe).
+        // Operator-supplied code with audit: arm_credential_with_audit (fail-closed probe,
+        // stores the operator-supplied code — does not generate a new one).
         (Some(code), Some(audit_path)) => {
             let sink = JsonlAuditSink::open(audit_path)
                 .with_context(|| format!("opening audit log {}", audit_path.display()))?;
-            let c = store
-                .arm_with_audit(&sink, Duration::from_secs(args.ttl), args.max_uses)
+            store
+                .arm_credential_with_audit(
+                    code,
+                    &sink,
+                    Duration::from_secs(args.ttl),
+                    args.max_uses,
+                )
                 .with_context(|| {
                     format!(
                         "arming break-glass credential in {} (audit: {})",
@@ -155,7 +161,7 @@ fn run_arm(args: ArmArgs) -> anyhow::Result<()> {
                 })?;
             sink.flush()
                 .with_context(|| format!("flushing audit log {}", audit_path.display()))?;
-            c
+            code.clone()
         }
         // Operator-supplied code without audit: arm_with_credential (no probe).
         (Some(code), None) => {
