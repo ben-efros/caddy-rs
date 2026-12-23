@@ -13,6 +13,7 @@ members = [
     "crates/cli",
     "crates/plug",
     "crates/authn",
+    "crates/authgw",
     "crates/config-tx",
     "crates/test-support",
     "crates/fsperm",
@@ -112,6 +113,7 @@ uuid = { version = "1.11", features = ["v4", "serde", "fast-rng"] }
 zeroize = "1.8"
 secrecy = "0.10"
 urlencoding = "2.1"
+passkey-auth = "0.3"
 
 [patch.crates-io]
 # The sandbox that authored this repository has a read-only crates.io cache and cannot download

@@ -83,6 +83,7 @@
 //! files for root's home, not the user's; run it as the user who will use the shell.
 
 mod activation;
+mod authgw_breakglass;
 mod bind_fds;
 mod build_info;
 mod completion;
@@ -98,6 +99,8 @@ mod setup;
 mod setup_tls;
 mod signals;
 mod storage;
+
+use authgw_breakglass::AuthgwCommand;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -554,6 +557,11 @@ EXPERIMENTAL: May be changed or removed."
     Storage {
         #[command(subcommand)]
         command: Option<StorageCommand>,
+    },
+    /// Auth gateway operations.
+    Authgw {
+        #[command(subcommand)]
+        command: AuthgwCommand,
     },
 }
 
@@ -1545,6 +1553,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
             adapter,
             dry_run,
         } => run_trust(data_dir, &ca, config, adapter, dry_run).await?,
+        Command::Authgw { command } => command.run()?,
     }
     Ok(())
 }
