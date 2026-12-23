@@ -49,6 +49,7 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use tracing::{debug, warn};
 
 use crate::acme::{AcmeTransport, HttpMethod, HttpRequest, HttpResponse};
 use crate::dns::{
@@ -627,12 +628,29 @@ impl<T: AcmeTransport> DnsProvider for CloudflareProvider<T> {
     async fn find_zone(&self, fqdn: &str) -> DnsResult<String> {
         validate_record_name(fqdn)?;
         let fqdn = normalize_fqdn(fqdn);
-        Ok(self.zone_for_fqdn(&fqdn).await?.name)
+        tracing::debug!(
+            provider = %CLOUDFLARE_PROVIDER_NAME,
+            fqdn = %fqdn,
+            "cloudflare dns-01: finding zone"
+        );
+        let zone = self.zone_for_fqdn(&fqdn).await?;
+        tracing::debug!(
+            provider = %CLOUDFLARE_PROVIDER_NAME,
+            fqdn = %fqdn,
+            zone = %zone.name,
+            "cloudflare dns-01: zone found"
+        );
+        Ok(zone.name)
     }
 
     async fn create_txt(&self, fqdn: &str, value: &str) -> DnsResult<TxtRecord> {
         validate_record_name(fqdn)?;
         let fqdn = normalize_fqdn(fqdn);
+        tracing::debug!(
+            provider = %CLOUDFLARE_PROVIDER_NAME,
+            fqdn = %fqdn,
+            "cloudflare dns-01: creating TXT record"
+        );
         let zone = self.zone_for_fqdn(&fqdn).await?;
         let url = format!("{CLOUDFLARE_API_BASE}/zones/{}/dns_records", zone.id);
         let mut body = json!({
@@ -665,6 +683,11 @@ impl<T: AcmeTransport> DnsProvider for CloudflareProvider<T> {
                     .iter()
                     .any(|error| error.code == CLOUDFLARE_DUPLICATE_RECORD_CODE)
                 {
+                    tracing::warn!(
+                        provider = %CLOUDFLARE_PROVIDER_NAME,
+                        fqdn = %fqdn,
+                        "cloudflare dns-01: TXT record already exists"
+                    );
                     return Err(DnsError::RecordExists {
                         fqdn,
                         value: value.to_string(),
@@ -676,6 +699,13 @@ impl<T: AcmeTransport> DnsProvider for CloudflareProvider<T> {
                         "Cloudflare API response for `{url}` has no `result`"
                     ))
                 })?;
+                tracing::debug!(
+                    provider = %CLOUDFLARE_PROVIDER_NAME,
+                    fqdn = %fqdn,
+                    record_id = %record.id,
+                    zone = %zone.name,
+                    "cloudflare dns-01: TXT record created"
+                );
                 Ok(TxtRecord {
                     id: RecordId::new(record.id),
                     fqdn,
@@ -689,12 +719,24 @@ impl<T: AcmeTransport> DnsProvider for CloudflareProvider<T> {
     async fn delete_txt(&self, record: &TxtRecord) -> DnsResult<()> {
         validate_record_name(&record.fqdn)?;
         let zone = self.zone_by_name(&record.zone).await?;
+        tracing::debug!(
+            provider = %CLOUDFLARE_PROVIDER_NAME,
+            fqdn = %record.fqdn,
+            zone = %record.zone,
+            record_id = %record.id,
+            "cloudflare dns-01: deleting TXT record"
+        );
         self.delete_record(&zone, &record.id).await
     }
 
     async fn list_txt(&self, fqdn: &str) -> DnsResult<Vec<TxtRecord>> {
         validate_record_name(fqdn)?;
         let fqdn = normalize_fqdn(fqdn);
+        tracing::debug!(
+            provider = %CLOUDFLARE_PROVIDER_NAME,
+            fqdn = %fqdn,
+            "cloudflare dns-01: listing TXT records"
+        );
         let zone = self.zone_for_fqdn(&fqdn).await?;
         let mut records = Vec::new();
         let mut page = 1u32;
@@ -737,6 +779,12 @@ impl<T: AcmeTransport> DnsProvider for CloudflareProvider<T> {
             }
             page += 1;
         }
+        tracing::debug!(
+            provider = %CLOUDFLARE_PROVIDER_NAME,
+            fqdn = %fqdn,
+            count = records.len(),
+            "cloudflare dns-01: listed TXT records"
+        );
         Ok(records)
     }
 }

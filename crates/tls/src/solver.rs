@@ -29,6 +29,7 @@ use crate::acme::{Challenge, ChallengeType};
 use crate::dns::{DnsError, DnsProvider, TxtRecord};
 use crate::propagation::PropagationChecker;
 use crate::{Error, Result};
+use tracing::{debug, info, warn};
 
 /// Path prefix the ACME HTTP-01 challenge is served under (RFC 8555 §8.3).
 pub const HTTP01_PATH_PREFIX: &str = "/.well-known/acme-challenge/";
@@ -401,15 +402,42 @@ async fn wait_for_checker(
     interval: Duration,
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut checks: u64 = 0;
     loop {
-        if checker.txt_record_visible(fqdn, value).await? {
-            return Ok(());
+        checks += 1;
+        match checker.txt_record_visible(fqdn, value).await {
+            Ok(true) => {
+                tracing::debug!(
+                    fqdn = %fqdn,
+                    checks = checks,
+                    "dns-01: TXT record visible via DoH"
+                );
+                return Ok(());
+            }
+            Ok(false) => {
+                tracing::debug!(
+                    fqdn = %fqdn,
+                    checks = checks,
+                    "dns-01: TXT record not yet visible via DoH"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    fqdn = %fqdn,
+                    checks = checks,
+                    error = %error,
+                    "dns-01: DoH check failed"
+                );
+                return Err(error);
+            }
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return Err(Error::Dns(DnsError::PropagationTimeout {
                 fqdn: fqdn.to_string(),
                 timeout,
+                record_created: true,
+                checks_performed: checks,
             }));
         }
         tokio::time::sleep(interval.min(deadline - now)).await;
@@ -437,7 +465,18 @@ impl ChallengeSolver for Dns01Solver {
         let domain = self.record_domain_override.as_deref().unwrap_or(domain);
         let fqdn = dns01_record_name(domain);
         let value = dns01_txt_value(key_authorization);
+        tracing::debug!(
+            provider = %self.provider.name(),
+            fqdn = %fqdn,
+            "dns-01: creating TXT record"
+        );
         let record = self.provider.create_txt(&fqdn, &value).await?;
+        tracing::debug!(
+            provider = %self.provider.name(),
+            fqdn = %fqdn,
+            record_id = %record.id,
+            "dns-01: TXT record created"
+        );
         if !self.propagation_delay.is_zero() {
             tokio::time::sleep(self.propagation_delay).await;
         }
@@ -454,6 +493,13 @@ impl ChallengeSolver for Dns01Solver {
                 timeout,
                 interval,
             } => {
+                tracing::debug!(
+                    provider = %self.provider.name(),
+                    fqdn = %record.fqdn,
+                    timeout = ?timeout,
+                    interval = ?interval,
+                    "dns-01: waiting for propagation via DoH"
+                );
                 wait_for_checker(
                     checker.as_ref(),
                     &record.fqdn,
@@ -466,9 +512,20 @@ impl ChallengeSolver for Dns01Solver {
         };
         if let Err(error) = visible {
             // Do not leave a stale challenge record behind when propagation fails.
+            tracing::warn!(
+                provider = %self.provider.name(),
+                fqdn = %record.fqdn,
+                error = %error,
+                "dns-01: propagation failed, cleaning up TXT record"
+            );
             let _ = self.provider.delete_txt(&record).await;
             return Err(error);
         }
+        tracing::info!(
+            provider = %self.provider.name(),
+            fqdn = %record.fqdn,
+            "dns-01: challenge presented and propagated"
+        );
         Ok(ChallengeHandle::Dns01 { record })
     }
 

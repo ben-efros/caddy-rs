@@ -21,6 +21,7 @@
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use tracing::{debug, warn};
 
 use crate::acme::{AcmeTransport, HttpRequest};
 use crate::dns::DnsError;
@@ -82,11 +83,22 @@ impl<T: AcmeTransport> DohPropagationChecker<T> {
 impl<T: AcmeTransport> PropagationChecker for DohPropagationChecker<T> {
     async fn txt_record_visible(&self, fqdn: &str, value: &str) -> Result<bool> {
         let url = self.query_url(fqdn);
+        tracing::debug!(
+            fqdn = %fqdn,
+            endpoint = %self.endpoint,
+            "dns-01: querying DoH for TXT record"
+        );
         let response = self
             .transport
             .request(HttpRequest::get(url.clone()).with_header("Accept", "application/dns-json"))
             .await?;
         if !response.is_success() {
+            tracing::warn!(
+                fqdn = %fqdn,
+                endpoint = %self.endpoint,
+                status = response.status,
+                "dns-01: DoH query returned non-success HTTP status"
+            );
             return Err(Error::Dns(DnsError::Provider {
                 provider: "dns-over-https".to_string(),
                 message: format!(
@@ -96,6 +108,12 @@ impl<T: AcmeTransport> PropagationChecker for DohPropagationChecker<T> {
             }));
         }
         let answer: DohResponse = serde_json::from_slice(&response.body).map_err(|error| {
+            tracing::warn!(
+                fqdn = %fqdn,
+                endpoint = %self.endpoint,
+                error = %error,
+                "dns-01: invalid DoH response"
+            );
             Error::Dns(DnsError::Provider {
                 provider: "dns-over-https".to_string(),
                 message: format!(
@@ -106,17 +124,41 @@ impl<T: AcmeTransport> PropagationChecker for DohPropagationChecker<T> {
         })?;
         match answer.status {
             // NOERROR: inspect the answers.
-            0 => Ok(answer
-                .answers
-                .iter()
-                .filter(|entry| entry.record_type == DNS_TYPE_TXT)
-                .any(|entry| txt_data_matches(&entry.data, value))),
+            0 => {
+                let visible = answer
+                    .answers
+                    .iter()
+                    .filter(|entry| entry.record_type == DNS_TYPE_TXT)
+                    .any(|entry| txt_data_matches(&entry.data, value));
+                tracing::debug!(
+                    fqdn = %fqdn,
+                    visible = visible,
+                    answer_count = answer.answers.len(),
+                    "dns-01: DoH response received"
+                );
+                Ok(visible)
+            }
             // NXDOMAIN: the name does not exist yet; keep polling.
-            3 => Ok(false),
-            other => Err(Error::Dns(DnsError::Provider {
-                provider: "dns-over-https".to_string(),
-                message: format!("DNS-over-HTTPS query for `{fqdn}` returned DNS status {other}"),
-            })),
+            3 => {
+                tracing::debug!(
+                    fqdn = %fqdn,
+                    "dns-01: DoH returned NXDOMAIN (record not yet propagated)"
+                );
+                Ok(false)
+            }
+            other => {
+                tracing::warn!(
+                    fqdn = %fqdn,
+                    dns_status = other,
+                    "dns-01: DoH returned unexpected DNS status"
+                );
+                Err(Error::Dns(DnsError::Provider {
+                    provider: "dns-over-https".to_string(),
+                    message: format!(
+                        "DNS-over-HTTPS query for `{fqdn}` returned DNS status {other}"
+                    ),
+                }))
+            }
         }
     }
 }
