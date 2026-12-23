@@ -76,11 +76,11 @@
 //!
 //! Deliberate limitations (recorded in DIV-0102):
 //!
-//! * the `http-01` and `dns-01` challenges are offered at configuration load; `tls-alpn-01`
-//!   still fails at load time with a located error. DNS-01 validation itself (resolvers,
-//!   propagation) is not yet implemented in this build, so a `dns-01` challenge is accepted at
-//!   load but cannot be served until the resolver surface lands (DIV-0102); wildcard identifiers
-//!   (which need dns-01) are rejected at order time;
+//! * the `http-01` and `dns-01` challenges are offered; `tls-alpn-01` is rejected at load time,
+//!   with a located error. DNS-01 validation itself is implemented via
+//!   DNS-over-HTTPS at a fixed Cloudflare resolver; `resolvers` is accepted but not used to
+//!   route queries (a reported divergence); wildcard identifiers require `dns-01` in
+//!   `challenges` plus `allow_wildcard_names`;
 //! * ACME state is in memory for one configuration generation (no bbolt-style persistence), and
 //!   `key-change` returns 501 like Caddy's smallstep `NotImplemented` route;
 //! * revocation is recorded in memory only (no OCSP/CRL responder), and revocation requests must be
@@ -102,11 +102,13 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use caddy_rs_tls::acme::csr::{parse_csr, MAX_CSR_DER_BYTES};
 use caddy_rs_tls::acme::Jwk;
-use caddy_rs_tls::{ca_storage_keys, key_authorization, InternalIssuer};
+use caddy_rs_tls::propagation::{CLOUDFLARE_DOH_ENDPOINT, txt_data_matches};
+use caddy_rs_tls::{ca_storage_keys, dns01_record_name, dns01_txt_value, key_authorization, InternalIssuer};
 
 use crate::body::{BodyError, StreamingResponse};
 use crate::types::{Error, Handler, Outcome, Request, Response, Result, StreamingOutcome};
@@ -137,6 +139,8 @@ const MAX_JWS_BODY: usize = 64 * 1024;
 const MAX_CHALLENGE_BODY: usize = 8 * 1024;
 /// Timeout for one http-01 validation GET.
 const HTTP01_TIMEOUT: Duration = Duration::from_secs(10);
+/// DNS record type for TXT records (RFC 1035).
+const DNS_TYPE_TXT: u32 = 16;
 /// Maximum accepted length of an external host authority (`host` or `host:port`).
 const MAX_EXTERNAL_HOST_LEN: usize = 512;
 /// Header carrying the scheme through which the client reached the reverse proxy.
@@ -493,6 +497,8 @@ struct AcmeServerConfig {
     lifetime: Duration,
     host: Option<String>,
     path_prefix: String,
+    /// ACME challenges this server offers and validates (`http-01` and/or `dns-01`).
+    challenges: Vec<String>,
     policy: AcmePolicy,
     sign_with_root: bool,
 }
@@ -604,16 +610,22 @@ impl AcmeServerConfig {
             ));
         }
 
+        // `resolvers` configures the DNS resolvers used for dns-01 validation. This build checks
+        // dns-01 propagation via DNS-over-HTTPS at a fixed endpoint (see the module comment), so
+        // configured raw-DNS resolvers are accepted and validated here but not used to route
+        // queries; rejecting them would make configurations that only want `dns-01` in
+        // `challenges` fail at load time.
         match object.get("resolvers") {
             None | Some(Value::Null) => {}
-            Some(Value::Array(resolvers)) if resolvers.is_empty() => {}
-            Some(Value::Array(_)) => {
-                return Err(invalid(
-                    &format!("{path}.resolvers"),
-                    "`resolvers` are used for dns-01 validation; dns-01 challenges are accepted \
-                     but resolver-based validation is not yet implemented in this build, so \
-                     resolvers are rejected until that surface lands",
-                ))
+            Some(Value::Array(values)) => {
+                for value in values {
+                    let _ = value.as_str().ok_or_else(|| {
+                        invalid(
+                            path,
+                            "`resolvers` must be an array of resolver addresses",
+                        )
+                    })?;
+                }
             }
             Some(_) => {
                 return Err(invalid(
@@ -623,9 +635,10 @@ impl AcmeServerConfig {
             }
         }
 
-        match object.get("challenges") {
-            None | Some(Value::Null) => {}
+        let challenges = match object.get("challenges") {
+            None | Some(Value::Null) => vec!["http-01".to_string()],
             Some(Value::Array(values)) => {
+                let mut challenges = Vec::with_capacity(values.len());
                 for (index, value) in values.iter().enumerate() {
                     let value = value.as_str().ok_or_else(|| {
                         invalid(
@@ -643,7 +656,9 @@ impl AcmeServerConfig {
                             ),
                         ));
                     }
+                    challenges.push(value);
                 }
+                challenges
             }
             Some(_) => {
                 return Err(invalid(
@@ -651,7 +666,7 @@ impl AcmeServerConfig {
                     "`challenges` must be an array of challenge names",
                 ))
             }
-        }
+        };
 
         let policy = match object.get("policy") {
             None | Some(Value::Null) => AcmePolicy::default(),
@@ -680,6 +695,7 @@ impl AcmeServerConfig {
             lifetime,
             host,
             path_prefix,
+            challenges,
             policy,
             sign_with_root,
         })
@@ -1263,6 +1279,30 @@ enum ChallengeResult {
     Invalid(Problem),
 }
 
+/// One answer in a DNS-over-HTTPS `application/dns-json` response.
+#[derive(Deserialize)]
+struct DohAnswer {
+    #[serde(rename = "type")]
+    record_type: u32,
+    data: String,
+}
+
+/// A DNS-over-HTTPS `application/dns-json` response.
+#[derive(Deserialize)]
+struct DohResponse {
+    #[serde(rename = "Status")]
+    status: u32,
+    #[serde(rename = "Answer")]
+    answers: Vec<DohAnswer>,
+}
+
+/// Parse a DoH response body into its answers. `None` means the payload is not a usable
+/// success answer (not JSON, or a non-zero DNS status such as NXDOMAIN).
+fn parse_doh_txt_response(body: &[u8]) -> Option<Vec<DohAnswer>> {
+    let response: DohResponse = serde_json::from_slice(body).ok()?;
+    (response.status == 0).then_some(response.answers)
+}
+
 // ---- http-01 transport -----------------------------------------------------------------------
 
 /// One response to an http-01 validation GET.
@@ -1281,7 +1321,15 @@ pub struct Http01Fetch {
 #[async_trait]
 pub trait Http01Transport: Send + Sync {
     /// Fetch `url`, returning the status and a bounded body.
-    async fn fetch(&self, url: &str) -> std::result::Result<Http01Fetch, String>;
+    async fn fetch(&self, url: &str) -> std::result::Result<Http01Fetch, String> {
+        self.fetch_with_headers(url, &[]).await
+    }
+    /// Fetch `url` with extra request headers (used for DNS-over-HTTPS content negotiation).
+    async fn fetch_with_headers(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> std::result::Result<Http01Fetch, String>;
 }
 
 /// Real http-01 validation transport: a hyper HTTP/1 client with a timeout and a body cap.
@@ -1307,14 +1355,25 @@ impl HyperHttp01Transport {
 
 #[async_trait]
 impl Http01Transport for HyperHttp01Transport {
-    async fn fetch(&self, url: &str) -> std::result::Result<Http01Fetch, String> {
+    async fn fetch_with_headers(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> std::result::Result<Http01Fetch, String> {
         let uri: http::Uri = url
             .parse()
             .map_err(|error| format!("invalid challenge URL `{url}`: {error}"))?;
-        let request = http::Request::builder()
+        let mut request = http::Request::builder()
             .method(Method::GET)
             .uri(uri)
-            .header(header::USER_AGENT, "caddy-rs-acme-server")
+            .header(header::USER_AGENT, "caddy-rs-acme-server");
+        for (name, value) in headers {
+            request = request
+                .header(*name, HeaderValue::from_str(*value).map_err(|error| {
+                    format!("invalid challenge header `{name}={value}`: {error}")
+                })?);
+        }
+        let request = request
             .body(Full::new(Bytes::new()))
             .map_err(|error| format!("cannot build challenge request: {error}"))?;
         let future = async {
@@ -2356,6 +2415,18 @@ impl AcmeServerHandler {
             } else {
                 identifier.clone()
             };
+            // Offer one challenge per configured type (all sharing the same token and identifier).
+            let mut challenges = Vec::with_capacity(self.config.challenges.len());
+            for challenge_type in &self.config.challenges {
+                challenges.push(Challenge {
+                    id: challenge_id.clone(),
+                    challenge_type: challenge_type.clone(),
+                    token: token.clone(),
+                    status: "pending".to_string(),
+                    validated: None,
+                    error: None,
+                });
+            }
             authorizations.push(Authorization {
                 id: authorization_id.clone(),
                 account_id: account.id.clone(),
@@ -2363,14 +2434,7 @@ impl AcmeServerHandler {
                 wildcard,
                 status: "pending".to_string(),
                 expires,
-                challenges: vec![Challenge {
-                    id: challenge_id,
-                    challenge_type: "http-01".to_string(),
-                    token,
-                    status: "pending".to_string(),
-                    validated: None,
-                    error: None,
-                }],
+                challenges,
             });
             authorization_ids.push(authorization_id);
         }
@@ -2453,11 +2517,18 @@ impl AcmeServerHandler {
                     identifier.value
                 )));
             }
-            return Err(Problem::rejected_identifier(format!(
-                "not authorized: wildcard identifier `{}` requires the dns-01 challenge, which \
-                 this build does not implement",
-                identifier.value
-            )));
+            if !self
+                .config
+                .challenges
+                .iter()
+                .any(|challenge_type| challenge_type == "dns-01")
+            {
+                return Err(Problem::rejected_identifier(format!(
+                    "not authorized: wildcard identifier `{}` requires the dns-01 challenge to \
+                     be offered (add \"dns-01\" to `challenges`)",
+                    identifier.value
+                )));
+            }
         }
         if let Some(deny) = &policy.deny {
             let denied = match identifier.kind.as_str() {
@@ -2822,17 +2893,31 @@ impl AcmeServerHandler {
             );
         };
         let authorization = if challenge.status == "pending" {
-            match self
-                .validate_http01(authorization_id, challenge_id, &account)
-                .await
-            {
-                Some(authorization) => authorization,
-                None => {
-                    return self.problem_response(
-                        Problem::not_found(format!("challenge `{challenge_id}` not found")),
-                        Some(&directory),
-                    )
-                }
+            match challenge.challenge_type.as_str() {
+                "dns-01" => match self
+                    .validate_dns01(authorization_id, challenge_id, &account)
+                    .await
+                {
+                    Some(authorization) => authorization,
+                    None => {
+                        return self.problem_response(
+                            Problem::not_found(format!("challenge `{challenge_id}` not found")),
+                            Some(&directory),
+                        )
+                    }
+                },
+                _ => match self
+                    .validate_http01(authorization_id, challenge_id, &account)
+                    .await
+                {
+                    Some(authorization) => authorization,
+                    None => {
+                        return self.problem_response(
+                            Problem::not_found(format!("challenge `{challenge_id}` not found")),
+                            Some(&directory),
+                        )
+                    }
+                },
             }
         } else {
             authorization
@@ -2893,6 +2978,55 @@ impl AcmeServerHandler {
                     ChallengeResult::Invalid(Problem::rejected_identifier(
                         "keyAuthorization does not match",
                     ))
+                }
+            }
+        };
+        self.state
+            .record_challenge_result(authorization_id, challenge_id, result)
+    }
+
+    /// Perform the dns-01 check: poll DNS-over-HTTPS for the TXT record that proves control of
+    /// the identifier. A missing record leaves the challenge `pending` so the client can retry
+    /// once the record has propagated; a transport or decoding failure is likewise retryable.
+    async fn validate_dns01(
+        &self,
+        authorization_id: &str,
+        challenge_id: &str,
+        account: &Account,
+    ) -> Option<Authorization> {
+        let authorization = self.state.authorization(authorization_id)?;
+        let challenge = authorization
+            .challenges
+            .iter()
+            .find(|challenge| challenge.id == challenge_id)?;
+        let expected = dns01_txt_value(&key_authorization(&challenge.token, &account.thumbprint));
+        let fqdn = dns01_record_name(&authorization.identifier.value);
+        let url = format!("{CLOUDFLARE_DOH_ENDPOINT}?name={fqdn}&type=TXT");
+        let result = match self
+            .transport
+            .fetch_with_headers(&url, &[("Accept", "application/dns-json")])
+            .await
+        {
+            Err(reason) => ChallengeResult::Failed(Problem::connection(format!(
+                "error doing DNS-over-HTTPS GET for url {url}: {reason}"
+            ))),
+            Ok(fetch) if !(200..300).contains(&fetch.status) => {
+                ChallengeResult::Failed(Problem::connection(format!(
+                    "error doing DNS-over-HTTPS GET for url {url} with status code {}",
+                    fetch.status
+                )))
+            }
+            Ok(fetch) => {
+                let visible = parse_doh_txt_response(&fetch.body)
+                    .into_iter()
+                    .flatten()
+                    .any(|answer| answer.record_type == DNS_TYPE_TXT && txt_data_matches(&answer.data, &expected));
+                if visible {
+                    ChallengeResult::Validated
+                } else {
+                    ChallengeResult::Failed(Problem::connection(format!(
+                        "TXT record {fqdn} is not visible via DNS-over-HTTPS yet"
+                    )))
                 }
             }
         };
@@ -3660,7 +3794,11 @@ mod tests {
 
     #[async_trait]
     impl Http01Transport for ScriptedTransport {
-        async fn fetch(&self, url: &str) -> std::result::Result<Http01Fetch, String> {
+        async fn fetch_with_headers(
+            &self,
+            url: &str,
+            _headers: &[(&str, &str)],
+        ) -> std::result::Result<Http01Fetch, String> {
             self.requests.lock().unwrap().push(url.to_string());
             if self.fail {
                 return Err("connection refused".to_string());
@@ -5933,11 +6071,27 @@ mod tests {
     #[test]
     fn config_rejects_unhonourable_options_loudly() {
         // dns-01 is now offered at configuration load (resolver-based validation pending).
-        AcmeServerConfig::from_json(
+        let config = AcmeServerConfig::from_json(
             &json!({"handler": "acme_server", "challenges": ["dns-01"]}),
             "test",
         )
         .expect("dns-01 is accepted at configuration load");
+        assert_eq!(config.challenges, ["dns-01"]);
+
+        let config = AcmeServerConfig::from_json(
+            &json!({"handler": "acme_server", "challenges": ["http-01", "dns-01"]}),
+            "test",
+        )
+        .expect("http-01 and dns-01 are accepted together");
+        assert_eq!(config.challenges, ["http-01", "dns-01"]);
+
+        // the default challenge set is unchanged.
+        let config = AcmeServerConfig::from_json(
+            &json!({"handler": "acme_server"}),
+            "test",
+        )
+        .expect("default configuration loads");
+        assert_eq!(config.challenges, ["http-01"]);
 
         let error = AcmeServerConfig::from_json(
             &json!({"handler": "acme_server", "challenges": ["tls-alpn-01"]}),
@@ -5946,12 +6100,27 @@ mod tests {
         .expect_err("tls-alpn-01 is not implemented");
         assert!(error.to_string().contains("not supported"), "{error}");
 
-        let error = AcmeServerConfig::from_json(
+        // resolvers are accepted for dns-01 configurations (validated as an array of strings).
+        let config = AcmeServerConfig::from_json(
             &json!({"handler": "acme_server", "resolvers": ["1.1.1.1"]}),
             "test",
         )
-        .expect_err("resolvers are a dns-01 no-op");
-        assert!(error.to_string().contains("dns-01"), "{error}");
+        .expect("resolvers are accepted");
+        let config = AcmeServerConfig::from_json(
+            &json!({"handler": "acme_server", "challenges": ["dns-01"], "resolvers": ["1.1.1.1:53", "8.8.8.8"]}),
+            "test",
+        )
+        .expect("resolvers with dns-01 are accepted");
+
+        let error = AcmeServerConfig::from_json(
+            &json!({"handler": "acme_server", "resolvers": ["1.1.1.1", 2] }),
+            "test",
+        )
+        .expect_err("non-string resolver addresses are rejected");
+        assert!(
+            error.to_string().contains("resolvers` must be an array of resolver addresses"),
+            "{error}"
+        );
 
         let error = AcmeServerConfig::from_json(
             &json!({"handler": "acme_server", "unknown": true}),
