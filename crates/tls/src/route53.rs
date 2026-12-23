@@ -589,7 +589,9 @@ impl<T: AcmeTransport> DnsProvider for Route53Provider<T> {
             return Ok(());
         }
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut checks: u64 = 0;
         loop {
+            checks += 1;
             let status = self.change_status(&record.id.0).await?;
             if status.eq_ignore_ascii_case("INSYNC") {
                 return Ok(());
@@ -599,6 +601,8 @@ impl<T: AcmeTransport> DnsProvider for Route53Provider<T> {
                 return Err(DnsError::PropagationTimeout {
                     fqdn: record.fqdn.clone(),
                     timeout,
+                    record_created: true,
+                    checks_performed: checks,
                 });
             }
             tokio::time::sleep((deadline - now).min(Duration::from_secs(1))).await;

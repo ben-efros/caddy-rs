@@ -118,12 +118,16 @@ pub enum DnsError {
     },
 
     /// Propagation polling timed out.
-    #[error("timed out after {timeout:?} waiting for TXT record `{fqdn}` to propagate")]
+    #[error("timed out after {timeout:?} waiting for TXT record `{fqdn}` to propagate (record_created={record_created}, checks={checks_performed})")]
     PropagationTimeout {
         /// Record name.
         fqdn: String,
         /// Timeout that was exceeded.
         timeout: Duration,
+        /// Whether `create_txt` succeeded before the wait began.
+        record_created: bool,
+        /// Number of propagation checks performed before timeout.
+        checks_performed: u64,
     },
 
     /// The challenge/provider configuration is invalid.
@@ -207,8 +211,10 @@ pub trait DnsProvider: Send + Sync {
     async fn wait_for_propagation(&self, record: &TxtRecord, timeout: Duration) -> DnsResult<()> {
         let started = tokio::time::Instant::now();
         let deadline = started + timeout;
+        let mut checks: u64 = 0;
         loop {
             let records = self.list_txt(&record.fqdn).await?;
+            checks += 1;
             if records
                 .iter()
                 .any(|existing| existing.value == record.value)
@@ -220,6 +226,8 @@ pub trait DnsProvider: Send + Sync {
                 return Err(DnsError::PropagationTimeout {
                     fqdn: record.fqdn.clone(),
                     timeout,
+                    record_created: true,
+                    checks_performed: checks,
                 });
             }
             let remaining = deadline - now;
@@ -840,7 +848,7 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                DnsError::PropagationTimeout { fqdn, timeout }
+                DnsError::PropagationTimeout { fqdn, timeout, .. }
                     if fqdn == "_acme-challenge.example.com" && *timeout == Duration::from_millis(50)
             ),
             "unexpected error: {error:?}"
