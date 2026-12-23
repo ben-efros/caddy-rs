@@ -1340,6 +1340,30 @@ mod tests {
     }
 
     #[test]
+    fn renewal_window_accelerates_renewal_to_within_24h() {
+        // A one-hour window makes the certificate due one hour before expiry: with a 90-day
+        // lifetime that is day 89, i.e. rotation well within 24h of expiry. This is the
+        // accelerated-renewal acceptance path for T-RENEWAL-001 (JSON-only `renewal_window`,
+        // DIV-ACC-001).
+        let policy = RenewalPolicy::new()
+            .with_jitter(Duration::ZERO)
+            .with_renewal_window(Some(Duration::from_secs(3600)));
+        let start = at(1_000);
+        let certificate = ninety_day_certificate(&["example.com"], start);
+        // Due one hour before the 90-day expiry: not_after - 3600 s = start + 90*86400 - 3600 s.
+        assert_eq!(
+            policy.renewal_time(&certificate),
+            start + Duration::from_secs(90 * 86_400 - 3600)
+        );
+        // Sanity: the default (no window) would be due at two thirds (day 60), much earlier.
+        let nominal = RenewalPolicy::new().with_jitter(Duration::ZERO);
+        assert!(
+            policy.renewal_time(&certificate) > nominal.renewal_time(&certificate),
+            "an explicit window must move renewal later than the one-third default"
+        );
+    }
+
+    #[test]
     fn jitter_is_deterministic_and_bounded() {
         let policy = RenewalPolicy::new();
         let start = at(1_000);
