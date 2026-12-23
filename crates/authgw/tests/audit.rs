@@ -230,7 +230,8 @@ fn jsonl_audit_sink_multiple_writes_append() {
 #[test]
 fn jsonl_audit_sink_secret_redaction_in_output() {
     let (sink, dir) = test_sink();
-    // Write an UNREDACTED record - the sink must redact secrets automatically:
+    // Write an UNREDACTED record - the sink must redact PII fields automatically but
+    // preserves `detail` (callers are responsible for not placing secrets in `detail`):
     let record = AuditRecord::new(AuditEvent::LoginOk)
         .user_id("alice")
         .sub("sub-456")
@@ -238,7 +239,7 @@ fn jsonl_audit_sink_secret_redaction_in_output() {
         .user_agent("Mozilla/5.0")
         .acr("phr")
         .amr("pwd")
-        .detail(serde_json::json!({"password": "secret123", "token": "abc123"}));
+        .detail(serde_json::json!({"probe": true, "ttl_secs": 900, "max_uses": 5}));
 
     sink.write(&record).expect("write unredacted record");
     sink.flush().expect("flush");
@@ -246,17 +247,17 @@ fn jsonl_audit_sink_secret_redaction_in_output() {
     let contents =
         std::fs::read_to_string(dir.path().join("audit.jsonl")).expect("read audit file");
     let parsed: Value = serde_json::from_str(contents.trim()).expect("parse JSONL");
-    // Secrets must be redacted in the written output:
+    // PII fields must be redacted in the written output:
     assert_eq!(parsed["user_id"], "[redacted]");
     assert_eq!(parsed["sub"], "[redacted]");
     assert_eq!(parsed["source_ip"], "[redacted]");
     assert_eq!(parsed["user_agent"], "[redacted]");
     assert_eq!(parsed["acr"], "[redacted]");
     assert_eq!(parsed["amr"], "[redacted]");
-    assert!(
-        parsed.get("detail").is_none(),
-        "detail should be None after redaction"
-    );
+    // detail is preserved (not cleared):
+    assert_eq!(parsed["detail"]["probe"], true);
+    assert_eq!(parsed["detail"]["ttl_secs"], 900);
+    assert_eq!(parsed["detail"]["max_uses"], 5);
     assert_eq!(parsed["event"], "login_ok");
     assert!(parsed["ts"].is_string());
 }

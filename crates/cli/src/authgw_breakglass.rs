@@ -121,6 +121,10 @@ pub fn run(cmd: BreakGlassCommand) -> anyhow::Result<()> {
 }
 
 /// `authgw breakglass arm`: generate or accept a credential, then print it once.
+///
+/// `--audit` always uses the fail-closed `arm_with_audit` path so the `BreakGlassStart`
+/// probe is written even for operator-supplied credentials (`--code`). `--code` without
+/// `--audit` uses `arm_with_credential` (no probe needed — no audit sink was requested).
 fn run_arm(args: ArmArgs) -> anyhow::Result<()> {
     if args.ttl == 0 {
         bail!(
@@ -131,18 +135,39 @@ fn run_arm(args: ArmArgs) -> anyhow::Result<()> {
 
     let store = open_store(&args.state)?;
 
-    // Resolve the code. An operator-supplied `--code` skips generation entirely, so the
-    // non-TTY refusal below only guards *generated* codes.
-    let generated: Option<String> = match args.code.as_deref() {
-        Some(code) => {
+    // `--code` is moved in the match below; remember whether it was generated so we can
+    // skip the scrollback warning for operator-supplied credentials.
+    let is_generated = args.code.is_none();
+
+    let code = match (&args.code, &args.audit) {
+        // Operator-supplied code with audit: arm_with_audit (fail-closed probe).
+        (Some(code), Some(audit_path)) => {
+            let sink = JsonlAuditSink::open(audit_path)
+                .with_context(|| format!("opening audit log {}", audit_path.display()))?;
+            let c = store
+                .arm_with_audit(&sink, Duration::from_secs(args.ttl), args.max_uses)
+                .with_context(|| {
+                    format!(
+                        "arming break-glass credential in {} (audit: {})",
+                        args.state.display(),
+                        audit_path.display()
+                    )
+                })?;
+            sink.flush()
+                .with_context(|| format!("flushing audit log {}", audit_path.display()))?;
+            c
+        }
+        // Operator-supplied code without audit: arm_with_credential (no probe).
+        (Some(code), None) => {
             store
                 .arm_with_credential(code, Duration::from_secs(args.ttl), args.max_uses)
                 .with_context(|| {
                     format!("arming break-glass credential in {}", args.state.display())
                 })?;
-            None
+            code.clone()
         }
-        None => {
+        // Generated code with audit: arm_with_audit (fail-closed probe).
+        (None, Some(audit_path)) => {
             // Generated code goes to stdout: refuse a non-TTY stdout unless --force.
             if !args.force && !stdout_is_tty() {
                 bail!(
@@ -152,42 +177,46 @@ fn run_arm(args: ArmArgs) -> anyhow::Result<()> {
                     args.state.display()
                 );
             }
-            let code = match args.audit.as_deref() {
-                Some(audit_path) => {
-                    let sink = JsonlAuditSink::open(audit_path)
-                        .with_context(|| format!("opening audit log {}", audit_path.display()))?;
-                    let code = store
-                        .arm_with_audit(&sink, Duration::from_secs(args.ttl), args.max_uses)
-                        .with_context(|| {
-                            format!(
-                                "arming break-glass credential in {} (audit: {})",
-                                args.state.display(),
-                                audit_path.display()
-                            )
-                        })?;
-                    sink.flush()
-                        .with_context(|| format!("flushing audit log {}", audit_path.display()))?;
-                    code
-                }
-                None => store
-                    .arm(Duration::from_secs(args.ttl), args.max_uses)
-                    .with_context(|| {
-                        format!("arming break-glass credential in {}", args.state.display())
-                    })?,
-            };
-            Some(code)
+            let sink = JsonlAuditSink::open(audit_path)
+                .with_context(|| format!("opening audit log {}", audit_path.display()))?;
+            let c = store
+                .arm_with_audit(&sink, Duration::from_secs(args.ttl), args.max_uses)
+                .with_context(|| {
+                    format!(
+                        "arming break-glass credential in {} (audit: {})",
+                        args.state.display(),
+                        audit_path.display()
+                    )
+                })?;
+            sink.flush()
+                .with_context(|| format!("flushing audit log {}", audit_path.display()))?;
+            c
+        }
+        // Generated code without audit: arm.
+        (None, None) => {
+            // Generated code goes to stdout: refuse a non-TTY stdout unless --force.
+            if !args.force && !stdout_is_tty() {
+                bail!(
+                    "generated break-glass code would be written to a non-TTY stdout; \
+                     re-run with --force to allow, or pipe to a file you control \
+                     (state file: {})",
+                    args.state.display()
+                );
+            }
+            store
+                .arm(Duration::from_secs(args.ttl), args.max_uses)
+                .with_context(|| {
+                    format!("arming break-glass credential in {}", args.state.display())
+                })?
         }
     };
+
+    println!("Break-glass code: {code}");
 
     let state = store
         .state()
         .with_context(|| format!("reading break-glass state from {}", args.state.display()))?;
 
-    // Print the code exactly once. With an operator-supplied code we print what was given;
-    // with a generated code we print the store's return value.
-    let had_generated = generated.is_some();
-    let code = generated.unwrap_or_else(|| args.code.expect("code checked above"));
-    println!("Break-glass code: {code}");
     println!(
         "expires: {} ({})",
         state.expires_at,
@@ -195,7 +224,9 @@ fn run_arm(args: ArmArgs) -> anyhow::Result<()> {
     );
     println!("max_uses: {}", state.max_uses);
 
-    if had_generated && stdout_is_tty() {
+    // Only print the scrollback warning for generated codes (operator-supplied codes are
+    // already known to the operator).
+    if is_generated && stdout_is_tty() {
         eprintln!(
             "warning: the code is now in your terminal scrollback and shell history of \
              this session; consider `clear` after noting it"

@@ -97,7 +97,8 @@ pub struct AuditRecord {
     /// Authentication Methods References.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amr: Option<String>,
-    /// Additional detail (may contain secrets; redacted before serialization).
+    /// Additional detail (structured metadata; callers must not place secrets here —
+    /// `detail` is preserved during serialization, only PII fields are redacted).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
 }
@@ -200,6 +201,10 @@ impl AuditRecord {
     }
 
     /// Return a copy with all potentially sensitive fields redacted.
+    ///
+    /// `detail` is cleared because it may contain secrets. Use [`redact_pii`](Self::redact_pii)
+    /// for JSONL serialization where `detail` may hold non-secret probe metadata that must
+    /// survive (e.g. the break-glass arm probe).
     pub fn redacted(mut self) -> Self {
         self.user_id = self.user_id.as_deref().map(|_| "[redacted]".to_string());
         self.sub = self.sub.as_deref().map(|_| "[redacted]".to_string());
@@ -214,6 +219,29 @@ impl AuditRecord {
         self.amr = self.amr.as_deref().map(|_| "[redacted]".to_string());
         self.detail = None;
         self
+    }
+
+    /// Return a copy with PII fields redacted but `detail` preserved.
+    ///
+    /// `detail` may contain non-secret probe metadata (e.g. `{"probe": true, "ttl_secs": N,
+    /// "max_uses": N}` for the break-glass arm probe) that must survive serialization. Callers
+    /// that put secrets in `detail` are responsible for redacting them before setting the
+    /// field.
+    pub fn redact_pii(&self) -> Self {
+        let mut s = self.clone();
+        s.user_id = s.user_id.as_deref().map(|_| "[redacted]".to_string());
+        s.sub = s.sub.as_deref().map(|_| "[redacted]".to_string());
+        s.client_id = s.client_id.as_deref().map(|_| "[redacted]".to_string());
+        s.session_id_hash = s
+            .session_id_hash
+            .as_deref()
+            .map(|_| "[redacted]".to_string());
+        s.source_ip = s.source_ip.as_deref().map(|_| "[redacted]".to_string());
+        s.user_agent = s.user_agent.as_deref().map(|_| "[redacted]".to_string());
+        s.acr = s.acr.as_deref().map(|_| "[redacted]".to_string());
+        s.amr = s.amr.as_deref().map(|_| "[redacted]".to_string());
+        // detail is intentionally preserved.
+        s
     }
 }
 
@@ -286,7 +314,7 @@ impl AuditSink for JsonlAuditSink {
             .lock()
             .map_err(|e| AuditSinkError::Write(e.to_string()))?;
 
-        let line = serde_json::to_string(&record.clone().redacted())
+        let line = serde_json::to_string(&record.redact_pii())
             .map_err(|e| AuditSinkError::Serialize(e.to_string()))?;
         guard
             .write_all(line.as_bytes())
@@ -345,7 +373,8 @@ mod tests {
         let record = AuditRecord::new(AuditEvent::LoginOk)
             .user_id("alice")
             .source_ip("192.168.1.1")
-            .acr("phr");
+            .acr("phr")
+            .detail(serde_json::json!({"probe": true, "ttl_secs": 900, "max_uses": 5}));
 
         sink.write(&record).expect("write audit record");
         sink.flush().expect("flush audit sink");
@@ -357,6 +386,10 @@ mod tests {
         assert_eq!(parsed["user_id"], "[redacted]");
         assert_eq!(parsed["source_ip"], "[redacted]");
         assert_eq!(parsed["acr"], "[redacted]");
+        // detail must survive serialization (not cleared by redaction).
+        assert_eq!(parsed["detail"]["probe"], true);
+        assert_eq!(parsed["detail"]["ttl_secs"], 900);
+        assert_eq!(parsed["detail"]["max_uses"], 5);
         assert!(parsed["ts"].is_string());
     }
 
