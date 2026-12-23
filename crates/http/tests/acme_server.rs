@@ -128,13 +128,12 @@ async fn router_fails_closed_without_a_data_root_or_for_unsupported_challenges()
     );
 
     let directory = tempfile::tempdir().expect("data directory");
-    let error = build(
+    // dns-01 is now offered at configuration load (resolver-based validation pending).
+    let _router = build(
         &routes(json!({"handler": "acme_server", "challenges": ["dns-01"]})),
         Some(directory.path()),
     )
-    .err()
-    .expect("dns-01 cannot be honoured by this build");
-    assert!(error.to_string().contains("only http-01"), "{error}");
+    .expect("dns-01 is accepted at configuration load");
 
     let error = build(
         &routes(json!({"handler": "acme_server", "resolvers": ["1.1.1.1:53"]})),

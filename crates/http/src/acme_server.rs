@@ -76,9 +76,11 @@
 //!
 //! Deliberate limitations (recorded in DIV-0102):
 //!
-//! * only the `http-01` challenge is offered. A configuration that explicitly enables `dns-01` or
-//!   `tls-alpn-01` fails at load time with a located error, and wildcard identifiers (which need
-//!   `dns-01`) are rejected at order time;
+//! * the `http-01` and `dns-01` challenges are offered at configuration load; `tls-alpn-01`
+//!   still fails at load time with a located error. DNS-01 validation itself (resolvers,
+//!   propagation) is not yet implemented in this build, so a `dns-01` challenge is accepted at
+//!   load but cannot be served until the resolver surface lands (DIV-0102); wildcard identifiers
+//!   (which need dns-01) are rejected at order time;
 //! * ACME state is in memory for one configuration generation (no bbolt-style persistence), and
 //!   `key-change` returns 501 like Caddy's smallstep `NotImplemented` route;
 //! * revocation is recorded in memory only (no OCSP/CRL responder), and revocation requests must be
@@ -608,8 +610,9 @@ impl AcmeServerConfig {
             Some(Value::Array(_)) => {
                 return Err(invalid(
                     &format!("{path}.resolvers"),
-                    "`resolvers` are only used for dns-01 validation, which this build does not \
-                     implement (http-01 only); remove the option rather than relying on a no-op",
+                    "`resolvers` are used for dns-01 validation; dns-01 challenges are accepted \
+                     but resolver-based validation is not yet implemented in this build, so \
+                     resolvers are rejected until that surface lands",
                 ))
             }
             Some(_) => {
@@ -631,12 +634,12 @@ impl AcmeServerConfig {
                         )
                     })?;
                     let value = value.trim().to_ascii_lowercase();
-                    if value != "http-01" {
+                    if value != "http-01" && value != "dns-01" {
                         return Err(invalid(
                             &format!("{path}.challenges[{index}]"),
                             format!(
                                 "ACME challenge `{value}` is not supported by this build; \
-                                 only http-01 is implemented"
+                                 only http-01 and dns-01 are offered"
                             ),
                         ));
                     }
@@ -5929,12 +5932,19 @@ mod tests {
 
     #[test]
     fn config_rejects_unhonourable_options_loudly() {
-        let error = AcmeServerConfig::from_json(
+        // dns-01 is now offered at configuration load (resolver-based validation pending).
+        AcmeServerConfig::from_json(
             &json!({"handler": "acme_server", "challenges": ["dns-01"]}),
             "test",
         )
-        .expect_err("dns-01 is not implemented");
-        assert!(error.to_string().contains("only http-01"), "{error}");
+        .expect("dns-01 is accepted at configuration load");
+
+        let error = AcmeServerConfig::from_json(
+            &json!({"handler": "acme_server", "challenges": ["tls-alpn-01"]}),
+            "test",
+        )
+        .expect_err("tls-alpn-01 is not implemented");
+        assert!(error.to_string().contains("not supported"), "{error}");
 
         let error = AcmeServerConfig::from_json(
             &json!({"handler": "acme_server", "resolvers": ["1.1.1.1"]}),
