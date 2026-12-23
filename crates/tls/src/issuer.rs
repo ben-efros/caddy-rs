@@ -1232,6 +1232,42 @@ mod tests {
             Some(std::time::Duration::from_secs(3600))
         );
     }
+
+    #[test]
+    fn acme_config_accepts_custom_ca_directory() {
+        // ZeroSSL staging directory URL — non-LE, proves `ca` is configurable,
+        // not Let's Encrypt-hardcoded (T-CA-001).
+        let zero_ssl = "https://acme.zerossl.com/v2/DV90";
+        let config = AcmeIssuerConfig::from_json(&json!({
+            "module": "acme",
+            "ca": zero_ssl,
+        }))
+        .expect("decode custom ca");
+        assert_eq!(config.ca, zero_ssl);
+
+        // The storage key is derived from the directory URL, so a non-LE CA gets
+        // its own key namespace rather than sharing the LE one.
+        let key = caddy_issuer_key(zero_ssl);
+        assert!(
+            key.starts_with("acme.zerossl.com"),
+            "unexpected issuer key: {key}"
+        );
+        assert_ne!(key, "acme-v02.api.letsencrypt.org-directory");
+
+        // Buypass directory URL is also accepted (same interface, different CA).
+        let buypass = "https://api.buypass.com/acme/directory";
+        let config = AcmeIssuerConfig::from_json(&json!({
+            "module": "acme",
+            "ca": buypass,
+        }))
+        .expect("decode buypass ca");
+        assert_eq!(config.ca, buypass);
+
+        // Default remains Let's Encrypt.
+        let default =
+            AcmeIssuerConfig::from_json(&json!({"module": "acme"})).expect("decode default");
+        assert_eq!(default.ca, "https://acme-v02.api.letsencrypt.org/directory");
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
