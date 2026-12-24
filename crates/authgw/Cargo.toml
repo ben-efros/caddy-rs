@@ -31,7 +31,8 @@ spki = { version = "0.8", features = ["std", "alloc"] }
 # stack both take their RNG bounds from `rand_core` 0.10, whose OS source is getrandom's
 # `SysRng` (the workspace `rand` 0.8 `OsRng` implements the older rand_core 0.6 traits).
 getrandom = { version = "0.4", features = ["std", "sys_rng"] }
-# sha2: SHA-256 for hashing session IDs at rest (SessionManager, T-AUTHGW-010).
+# sha2: SHA-256 for hashing session IDs at rest (SessionManager, T-AUTHGW-010) and for
+# federated OIDC claim/nonce hashing (T-AUTHGW-020).
 sha2 = { workspace = true }
 # Crypto and WebAuthn (for passkey registration/authentication). passkey-auth 0.3 is a pure
 # Rust WebAuthn server library with no chrono dependency (webauthn-rs was MPL-2.0 and pulled
@@ -64,10 +65,17 @@ caddy-rs-fsperm = { path = "../fsperm" }
 # degrades to a no-op shim on non-unix. libc 0.2 is already in the lockfile via caddy-rs-cli.
 libc = "0.2"
 
+# Async DNS for the SystemResolver public-IP gate (`tokio::net::lookup_host`);
+# dev-dependencies below carry the superset feature set for tests.
+tokio = { version = "1.53.1", features = ["net"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 # Test-only: synthetic authenticator for end-to-end WebAuthn ceremony tests.
 ed25519-dalek = { version = "3", features = ["pkcs8"] }
 ciborium = "0.2"
 # Test-only: async runtime for authenticator tests.
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { version = "1.53.1", features = [
+    "net", "rt-multi-thread", "macros", "time", "sync", "io-util", "fs", "process", "signal",
+]
+}
