@@ -31,6 +31,8 @@ spki = { version = "0.8", features = ["std", "alloc"] }
 # stack both take their RNG bounds from `rand_core` 0.10, whose OS source is getrandom's
 # `SysRng` (the workspace `rand` 0.8 `OsRng` implements the older rand_core 0.6 traits).
 getrandom = { version = "0.4", features = ["std", "sys_rng"] }
+# sha2: SHA-256 for hashing session IDs at rest (SessionManager, T-AUTHGW-010).
+sha2 = { workspace = true }
 # Crypto and WebAuthn (for passkey registration/authentication). passkey-auth 0.3 is a pure
 # Rust WebAuthn server library with no chrono dependency (webauthn-rs was MPL-2.0 and pulled
 # in chrono via serde_with, which is banned in this workspace by T-SEC-141 / RUSTSEC-2026-0543).
@@ -67,6 +69,5 @@ tempfile = { workspace = true }
 # Test-only: synthetic authenticator for end-to-end WebAuthn ceremony tests.
 ed25519-dalek = { version = "3", features = ["pkcs8"] }
 ciborium = "0.2"
-sha2 = { workspace = true }
 # Test-only: async runtime for authenticator tests.
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "time", "sync"] }

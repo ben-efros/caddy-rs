@@ -17,6 +17,7 @@ members = [
     "crates/config-tx",
     "crates/test-support",
     "crates/fsperm",
+    "crates/authgw",
     # Vendored ecdysis 1.1.1 (T-OPS-106 API-compat shim). A workspace member so its
     # golden-bytes wire test runs under `cargo test --workspace` and the audit gate's
     # `cargo audit --file Cargo.lock` sees it in the same lockfile.
@@ -40,7 +41,7 @@ members = [
 [workspace.package]
 version = "0.1.0-trial.8"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/example/caddy-rs"
 authors = ["caddy-rs contributors"]
@@ -98,6 +99,10 @@ tempfile = "3.17"
 # Crypto and JWT (for authn crate)
 argon2 = { version = "0.6", features = ["password-hash"] }
 sha2 = "0.10.9"
+# WebAuthn (for authgw passkey registration/authentication). webauthn-rs is MPL-2.0;
+# see banned_crates.rs for the recorded allowance. jsonwebtoken is MIT and already
+# declared here for authn; authgw also uses it for its Signer/Verifier seam.
+webauthn-rs = { version = "0.6", default-features = false }
 # OS-sourced randomness for the ring::rand sites migrated by T-DEPS-014 phase 1. Pinned to the
 # version already in Cargo.lock (0.2.17, pulled in via rand's getrandom feature), so this adds no
 # new code to the graph.
