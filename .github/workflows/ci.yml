@@ -5,6 +5,37 @@ on:
     branches: [master]
   pull_request:
 
+permissions:
+  contents: read
+
+# ⚠️ CI/CD CONTRACT: This workflow gates the caddy-rs implementation repository.
+# Every push to master and every pull request runs CI to validate formatting, testing,
+# and building. Changes that land on master must have an approved review in the program
+# repository's merge desk (docs/AGENT-WORKFLOW.md).
+#
+# Failure modes are intentional and documented:
+# - fmt failures: cargo fmt --all --check must pass; pre-push guard prevents pushing
+#   formatting-diff commits to main
+# - test failures: cargo test --workspace must pass; flaky tests are tracked as defects
+# - merge gate: program-landing commits need reviews/<task>.json with status=approved
+#
+# The workflow is structured into one job:
+#   test: format, test, and build the caddy-rs workspace
+
+# The `pm` job that used to live here is deliberately gone (T-PMW-061).
+#
+# It set its cargo commands to run inside pm/, but pm/ is not a workspace root: pm/Cargo.toml
+# is a comment-only virtual manifest by design, and pm's crates are members of the
+# ROOT workspace (see ../Cargo.toml, entries "pm/crates/pm-*"). Since T-REL-020 (4b412047bd97)
+# made that true, every command with cwd=pm fails before compiling anything:
+#
+#   error: failed to parse manifest at `pm/Cargo.toml`
+#   Caused by: manifest is missing either a `[package]` or a `[workspace]`
+#
+# The job was also redundant: the workspace-root `test` job above runs `cargo test --workspace`,
+# and `cargo metadata` from the root resolves all 12 caddy-rs-pm-* crates, so their tests, format
+# and release build already run there. Re-adding a pm-directory job would restore only the
+# failure. If pm ever needs its own job, give it a real [workspace] manifest first.
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -20,19 +51,4 @@ jobs:
         run: cargo test --workspace
       - name: Build release
         run: cargo build --workspace --release
-
-  # The `pm` job that used to live here is deliberately gone (T-PMW-061).
-  #
-  # It set its cargo commands to run inside pm/, but pm/ is not a workspace root: pm/Cargo.toml
-  # is a comment-only virtual manifest by design, and pm's crates are members of the
-  # ROOT workspace (see ../Cargo.toml, entries "pm/crates/pm-*"). Since T-REL-020 (4b412047bd97)
-  # made that true, every command with cwd=pm fails before compiling anything:
-  #
-  #   error: failed to parse manifest at `pm/Cargo.toml`
-  #   Caused by: manifest is missing either a `[package]` or a `[workspace]`
-  #
-  # The job was also redundant: the workspace-root `test` job above runs `cargo test --workspace`,
-  # and `cargo metadata` from the root resolves all 12 caddy-rs-pm-* crates, so their tests, format
-  # and release build already run there. Re-adding a pm-directory job would restore only the
-  # failure. If pm ever needs its own job, give it a real [workspace] manifest first.
 

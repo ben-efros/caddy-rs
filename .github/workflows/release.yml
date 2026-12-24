@@ -5,6 +5,24 @@ name: release
 # binary (`caddy-rs`) and the proxy-manager sidecar (`caddy-rs-pm`), the licence and notice
 # files, and a matching line in SHA256SUMS. The two workspaces are built in the same job so a
 # release can never ship a sidecar that does not match the data plane it drives.
+#
+# ⚠️ CI/CD CONTRACT: Tagged releases are gated by the merge desk via
+# scripts/merge-task.sh. Every landing that creates a tag must have a corresponding
+# reviews/<task>.json with status=approved. See docs/AGENT-WORKFLOW.md for the full
+# review/merge process. The release step runs tools/release/test_release_tools.py and
+# tools/release/sbom.py --check which must all pass.
+#
+# Failure modes are intentional and documented:
+# - SBOM mismatch: tools/release/sbom.py --check compares Cargo.lock against docs/operations/SBOM.json
+# - Reproducibility failure: tools/release/reproducible.py --check builds twice and compares
+# - Release tooling test failure: tools/release/test_release_tools.py must pass on every tag
+# - Sidecar hash non-determinism: caddy-rs-pm builds across runs must agree (or gate changed)
+# - T-REL-020 regression: nested workspace pm/ builds are impossible; root workspace -p flag is required
+#
+# The workflow is structured into two jobs:
+#   build: builds distributable binaries for all target platforms (matrix strategy)
+#   release: publishes the GitHub release with artifacts (needs build)
+
 on:
   push:
     tags: ["v*"]

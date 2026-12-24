@@ -10,6 +10,29 @@ on:
 permissions:
   contents: read
 
+# ⚠️ CI/CD CONTRACT: Security gate validates the committed lockfile against the vendored
+# advisory database. No network access is required (--no-fetch, --no-yanked). The verdict
+# depends only on the committed lockfile, policy (.cargo/audit.toml), and database
+# (.cargo/advisory-db). Changes to any of these require a reviewed commit.
+#
+# Failure modes are intentional and documented:
+# - Yanked-crate status NOT covered: `--no-yanked` disables yank detection; a separate task
+#   would be needed to re-enable it with a vendored index snapshot
+# - 440 spurious yanked errors masked the one real finding before T-CHrono-gate fix
+# - `--no-fetch` stops network access; crates.io index is NOT available offline
+# - `--deny warnings` still gates on vulnerabilities, unmaintained, unsound advisories
+# - Refreshing the database is a reviewed commit, not an ambient CI side effect
+#
+# The advisory database is vendored at a pinned commit (.cargo/advisory-db, provenance in
+# .cargo/advisory-db/SNAPSHOT) and `--no-fetch` stops cargo-audit from reaching for the
+# network, so the verdict depends only on the committed lockfile, the committed policy and
+# the committed database. Before T-CI-002 the job cloned RustSec at run time, which meant an
+# upstream advisory added overnight could fail (or clear) this gate with no change here.
+# Refreshing the database is a reviewed commit, not an ambient CI side effect.
+#
+# The workflow is structured into one job:
+#   audit: RustSec advisory check against vendored database
+
 concurrency:
   group: security-${{ github.ref }}
   cancel-in-progress: true
