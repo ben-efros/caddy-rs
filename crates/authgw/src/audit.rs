@@ -61,6 +61,11 @@ pub enum AuditEvent {
     Logout,
     /// Policy denial.
     PolicyDeny,
+    /// CSRF rejection on a cookie-authenticated form POST (T-AUTHGW-011). The record's
+    /// `detail` carries the request path and the located reason (`missing`, `mismatch`,
+    /// or `unknown_session`); the `session_id_hash` field names the session the token
+    /// was checked against.
+    CsrfReject,
 }
 
 /// One structured audit record written to the JSONL file.
