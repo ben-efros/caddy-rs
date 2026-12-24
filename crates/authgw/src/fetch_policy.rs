@@ -87,7 +87,12 @@ pub trait UpstreamHttp: Send + Sync {
 
     /// POST `body` to `url` with the given content type, without following
     /// redirects. Used for the OIDC token endpoint.
-    async fn post(&self, url: &Url, content_type: &str, body: &[u8]) -> Result<FetchResponse, FetchError>;
+    async fn post(
+        &self,
+        url: &Url,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<FetchResponse, FetchError>;
 }
 
 /// Resolves upstream hostnames to addresses for the public-IP gate.
@@ -110,7 +115,9 @@ impl HostResolver for SystemResolver {
             .map(|sa| sa.ip())
             .collect();
         if addrs.is_empty() {
-            return Err(FetchError::Unresolved { host: host.to_string() });
+            return Err(FetchError::Unresolved {
+                host: host.to_string(),
+            });
         }
         Ok(addrs)
     }
@@ -147,7 +154,9 @@ pub struct ManualClock {
 impl ManualClock {
     /// Create a clock starting at `start`.
     pub fn new(start: Duration) -> Self {
-        Self { now: Arc::new(Mutex::new(start)) }
+        Self {
+            now: Arc::new(Mutex::new(start)),
+        }
     }
 
     /// Advance the clock by `delta`.
@@ -234,10 +243,13 @@ impl FetchCache {
 
     /// Insert (or replace) `key` with `body` stamped at `now`.
     pub fn put(&self, key: &str, body: Vec<u8>, now: Duration) {
-        self.entries
-            .lock()
-            .expect("cache lock")
-            .insert(key.to_string(), CacheEntry { body, inserted_at: now });
+        self.entries.lock().expect("cache lock").insert(
+            key.to_string(),
+            CacheEntry {
+                body,
+                inserted_at: now,
+            },
+        );
     }
 
     /// Record one refetch against `key` and report whether the cap allows it.
@@ -278,7 +290,13 @@ impl<B: UpstreamHttp> PolicyFetch<B> {
         resolver: Box<dyn HostResolver>,
         clock: Box<dyn TimeSource>,
     ) -> Self {
-        Self { policy, backend, resolver, cache: FetchCache::new(), clock }
+        Self {
+            policy,
+            backend,
+            resolver,
+            cache: FetchCache::new(),
+            clock,
+        }
     }
 
     /// The policy in effect.
@@ -324,11 +342,16 @@ impl<B: UpstreamHttp> PolicyFetch<B> {
         }
         let addrs = self.resolver.resolve(host).await?;
         if addrs.is_empty() {
-            return Err(FetchError::Unresolved { host: host.to_string() });
+            return Err(FetchError::Unresolved {
+                host: host.to_string(),
+            });
         }
         for ip in addrs {
             if !is_public_ip(ip) {
-                return Err(FetchError::NonPublicIp { host: host.to_string(), ip });
+                return Err(FetchError::NonPublicIp {
+                    host: host.to_string(),
+                    ip,
+                });
             }
         }
         Ok(())
@@ -348,7 +371,10 @@ impl<B: UpstreamHttp> PolicyFetch<B> {
     /// Force a refetch of `url` under `key`, subject to the refetch cap.
     /// Used on JWKS kid miss.
     pub async fn refetch(&self, key: &str, url: &Url) -> Result<Vec<u8>, FetchError> {
-        if !self.cache.note_refetch(key, self.policy.max_refetches_per_key) {
+        if !self
+            .cache
+            .note_refetch(key, self.policy.max_refetches_per_key)
+        {
             return Err(FetchError::RefetchCap {
                 key: key.to_string(),
                 max: self.policy.max_refetches_per_key,
@@ -383,7 +409,12 @@ impl<B: UpstreamHttp> PolicyFetch<B> {
 
     /// POST `body` to `url` (token endpoint) through the gate. POSTs are not
     /// cached; redirects are still rejected.
-    pub async fn post(&self, url: &Url, content_type: &str, body: &[u8]) -> Result<Vec<u8>, FetchError> {
+    pub async fn post(
+        &self,
+        url: &Url,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<Vec<u8>, FetchError> {
         self.gate_url(url).await?;
         let resp = self.backend.post(url, content_type, body).await?;
         if (300..400).contains(&resp.status) {
@@ -444,7 +475,9 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
             let embedded_v4 = o[..10].iter().all(|b| *b == 0)
                 && ((o[10] == 0xff && o[11] == 0xff) || o[..12].iter().all(|b| *b == 0));
             if embedded_v4 {
-                return is_public_ip(IpAddr::V4(std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15])));
+                return is_public_ip(IpAddr::V4(std::net::Ipv4Addr::new(
+                    o[12], o[13], o[14], o[15],
+                )));
             }
             // fc00::/7 unique-local
             (o[0] & 0xfe) != 0xfc
@@ -468,7 +501,12 @@ mod tests {
 
     #[test]
     fn public_ips_allowed() {
-        for s in ["8.8.8.8", "1.1.1.1", "93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"] {
+        for s in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:2800:220:1:248:1893:25c8:1946",
+        ] {
             assert!(is_public_ip(ip(s)), "{s} should be public");
         }
     }
@@ -528,7 +566,12 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| FetchError::Transport("no canned response".into()))
         }
-        async fn post(&self, _url: &Url, _ct: &str, _body: &[u8]) -> Result<FetchResponse, FetchError> {
+        async fn post(
+            &self,
+            _url: &Url,
+            _ct: &str,
+            _body: &[u8],
+        ) -> Result<FetchResponse, FetchError> {
             Err(FetchError::Transport("post unused".into()))
         }
     }
@@ -537,7 +580,9 @@ mod tests {
         fn with(url: &str, resp: FetchResponse) -> Self {
             let mut m = HashMap::new();
             m.insert(url.to_string(), resp);
-            Self { responses: Mutex::new(m) }
+            Self {
+                responses: Mutex::new(m),
+            }
         }
     }
 
@@ -551,7 +596,10 @@ mod tests {
         }
     }
 
-    fn gate_with(resolver_addrs: Vec<IpAddr>, backend: CannedBackend) -> PolicyFetch<CannedBackend> {
+    fn gate_with(
+        resolver_addrs: Vec<IpAddr>,
+        backend: CannedBackend,
+    ) -> PolicyFetch<CannedBackend> {
         PolicyFetch::new(
             FetchPolicy::default(),
             backend,
@@ -566,7 +614,11 @@ mod tests {
             vec![ip("127.0.0.1")],
             CannedBackend::with(
                 "https://idp.example.com/jwks",
-                FetchResponse { status: 200, location: None, body: b"{}".to_vec() },
+                FetchResponse {
+                    status: 200,
+                    location: None,
+                    body: b"{}".to_vec(),
+                },
             ),
         );
         let url = Url::parse("https://idp.example.com/jwks").unwrap();
@@ -580,7 +632,11 @@ mod tests {
             vec![ip("8.8.8.8")],
             CannedBackend::with(
                 "https://192.168.4.7/jwks",
-                FetchResponse { status: 200, location: None, body: b"{}".to_vec() },
+                FetchResponse {
+                    status: 200,
+                    location: None,
+                    body: b"{}".to_vec(),
+                },
             ),
         );
         let url = Url::parse("https://192.168.4.7/jwks").unwrap();
@@ -614,7 +670,11 @@ mod tests {
             policy,
             CannedBackend::with(
                 "https://idp.example.com/.well-known/openid-configuration",
-                FetchResponse { status: 200, location: None, body: b"{\"issuer\":\"x\"}".to_vec() },
+                FetchResponse {
+                    status: 200,
+                    location: None,
+                    body: b"{\"issuer\":\"x\"}".to_vec(),
+                },
             ),
             Box::new(FixedResolver(vec![ip("8.8.8.8")])),
             Box::new(clock.clone()),
@@ -628,7 +688,10 @@ mod tests {
         // Beyond TTL: entry expires; backend still has the canned answer, so a
         // refetch succeeds and re-stamps the entry.
         clock.advance(Duration::from_secs(51));
-        let third = gate.fetch("discovery", &url).await.expect("refetch after ttl");
+        let third = gate
+            .fetch("discovery", &url)
+            .await
+            .expect("refetch after ttl");
         assert_eq!(third, first);
     }
 
@@ -642,7 +705,11 @@ mod tests {
             policy,
             CannedBackend::with(
                 "https://idp.example.com/jwks",
-                FetchResponse { status: 200, location: None, body: b"{}".to_vec() },
+                FetchResponse {
+                    status: 200,
+                    location: None,
+                    body: b"{}".to_vec(),
+                },
             ),
             Box::new(FixedResolver(vec![ip("8.8.8.8")])),
             Box::new(clock),
