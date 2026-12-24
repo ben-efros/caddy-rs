@@ -839,12 +839,20 @@ fn from_selection_policy_inner(
     let object = selection_policy.as_object().ok_or_else(|| {
         BalancerError::Invalid(format!("{path}: `selection_policy` must be an object"))
     })?;
-    let policy = object
+    let locator = object
         .get("policy")
         .and_then(serde_json::Value::as_str)
+        .or_else(|| object.get("id").and_then(serde_json::Value::as_str))
         .ok_or_else(|| {
             BalancerError::Invalid(format!("{path}.selection_policy: missing `policy`"))
         })?;
+    // DIV-0172: this build additionally accepts the registered module id as a locator — as an
+    // `id` field or as a namespaced `policy` value — alongside Caddy's bare inline key. Strip the
+    // namespace prefix to the bare name the `match` arms select on; a value from any other
+    // namespace keeps its full form and fails loudly in the `other` arm.
+    let policy = locator
+        .strip_prefix("http.reverse_proxy.selection_policies.")
+        .unwrap_or(locator);
     let random_fallback = || -> Box<dyn Balancer> { Box::new(Random::new()) };
     let parse_fallback = |field: &str| -> Result<Box<dyn Balancer>, BalancerError> {
         match object.get(field) {
@@ -1630,6 +1638,78 @@ mod tests {
             from_selection_policy(Some(&value), "handler").unwrap_or_else(|error| {
                 panic!("registered policy `{name}` rejected by runtime: {error}")
             });
+        }
+    }
+
+    /// DIV-0172: every registered selection policy is addressable in all three locator forms —
+    /// Caddy's bare inline key, the namespaced inline value, and an `id` field naming the module
+    /// — and a locator from another namespace (or an unknown id) still fails loudly.
+    #[test]
+    fn selection_policy_module_ids_resolve_as_locators() {
+        const PREFIX: &str = "http.reverse_proxy.selection_policies.";
+        let names = [
+            "round_robin",
+            "first",
+            "least_conn",
+            "random",
+            "random_choose",
+            "cookie",
+            "weighted_round_robin",
+            "ip_hash",
+            "client_ip_hash",
+            "uri_hash",
+            "header",
+            "query",
+        ];
+        let registry = caddy_rs_core::ModuleRegistry::builtin();
+        for name in names {
+            // `header` and `query` require their option fields and `weighted_round_robin` takes
+            // weights; every form carries the same options so only the locator varies.
+            let options: serde_json::Value = match name {
+                "header" => serde_json::json!({"field": "Host"}),
+                "query" => serde_json::json!({"key": "user"}),
+                "weighted_round_robin" => serde_json::json!({"weights": [1]}),
+                _ => serde_json::json!({}),
+            };
+            let module = registry
+                .resolve_reverse_proxy_selection_policy(name)
+                .unwrap_or_else(|| {
+                    panic!("selection policy `{name}` is not registered as a module")
+                });
+            assert_eq!(module.id, format!("{PREFIX}{name}"));
+
+            let mut bare = serde_json::json!({"policy": name});
+            let mut namespaced = serde_json::json!({"policy": format!("{PREFIX}{name}")});
+            let mut by_id = serde_json::json!({"id": format!("{PREFIX}{name}")});
+            for object in [&mut bare, &mut namespaced, &mut by_id] {
+                let map = object.as_object_mut().unwrap();
+                for (key, value) in options.as_object().unwrap() {
+                    map.insert(key.clone(), value.clone());
+                }
+            }
+
+            from_selection_policy(Some(&bare), "handler")
+                .unwrap_or_else(|error| panic!("bare inline key `{name}` rejected: {error}"));
+            from_selection_policy(Some(&namespaced), "handler").unwrap_or_else(|error| {
+                panic!("namespaced inline value `{PREFIX}{name}` rejected: {error}")
+            });
+            from_selection_policy(Some(&by_id), "handler")
+                .unwrap_or_else(|error| panic!("`id` locator `{PREFIX}{name}` rejected: {error}"));
+        }
+
+        // Loud failures: unknown ids and locators from the wrong namespace fail instead of
+        // silently resolving to some default policy.
+        let rejects = [
+            serde_json::json!({"id": format!("{PREFIX}nope")}),
+            serde_json::json!({"policy": format!("{PREFIX}nope")}),
+            serde_json::json!({"policy": "http.reverse_proxy.upstreams.srv"}),
+            serde_json::json!({"id": "http.reverse_proxy.upstreams.srv"}),
+        ];
+        for value in rejects {
+            assert!(
+                from_selection_policy(Some(&value), "handler").is_err(),
+                "unknown locator {value} should fail loudly"
+            );
         }
     }
 }

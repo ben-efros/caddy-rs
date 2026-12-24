@@ -1692,10 +1692,17 @@ impl Validator<'_> {
                                 "reverse_proxy `selection_policy` must be a JSON object",
                             )
                         })?;
-                        let policy = selection_policy
+                        // DIV-0172: the registered module id is accepted as a locator in
+                        // addition to Caddy's bare inline key — as an `id` field or a namespaced
+                        // `policy` value — so normalize to the bare json key before resolving.
+                        let locator = selection_policy
                             .get("policy")
                             .and_then(Value::as_str)
+                            .or_else(|| selection_policy.get("id").and_then(Value::as_str))
                             .unwrap_or("random");
+                        let policy = locator
+                            .strip_prefix("http.reverse_proxy.selection_policies.")
+                            .unwrap_or(locator);
                         if self
                             .registry
                             .resolve_reverse_proxy_selection_policy(policy)
@@ -1703,7 +1710,7 @@ impl Validator<'_> {
                         {
                             return Err(self.registry.unknown_module(
                                 ModuleKind::ReverseProxySelectionPolicy,
-                                policy,
+                                locator,
                                 format!("{path}.load_balancing.selection_policy.policy"),
                             ));
                         }
@@ -1726,18 +1733,36 @@ impl Validator<'_> {
                         single => vec![(single.clone(), format!("{path}.dynamic_upstreams"))],
                     };
                     for (entry, source_path) in sources {
-                        let source = entry.as_object().and_then(|object| object.get("source"));
-                        match source {
-                            Some(Value::String(name)) => {
-                                if self.registry.resolve_reverse_proxy_upstream(name).is_none() {
-                                    return Err(self.registry.unknown_module(
-                                        ModuleKind::ReverseProxyUpstream,
-                                        name.as_str(),
-                                        format!("{source_path}.source"),
-                                    ));
-                                }
+                        // DIV-0172: the registered module id is accepted as a locator in
+                        // addition to Caddy's bare inline key — as an `id` field or a namespaced
+                        // `source` value — so normalize to the bare json key before resolving.
+                        let locator = entry.as_object().and_then(|object| {
+                            object
+                                .get("source")
+                                .and_then(Value::as_str)
+                                .map(|name| ("source", name))
+                                .or_else(|| {
+                                    object
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .map(|name| ("id", name))
+                                })
+                        });
+                        if let Some((field, name)) = locator {
+                            let resolved = name
+                                .strip_prefix("http.reverse_proxy.upstreams.")
+                                .unwrap_or(name);
+                            if self
+                                .registry
+                                .resolve_reverse_proxy_upstream(resolved)
+                                .is_none()
+                            {
+                                return Err(self.registry.unknown_module(
+                                    ModuleKind::ReverseProxyUpstream,
+                                    name,
+                                    format!("{source_path}.{field}"),
+                                ));
                             }
-                            _ => {}
                         }
                     }
                 }
