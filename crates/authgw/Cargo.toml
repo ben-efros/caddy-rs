@@ -65,6 +65,10 @@ caddy-rs-fsperm = { path = "../fsperm" }
 # degrades to a no-op shim on non-unix. libc 0.2 is already in the lockfile via caddy-rs-cli.
 libc = "0.2"
 
+# Async DNS for the SystemResolver public-IP gate (`tokio::net::lookup_host`);
+# dev-dependencies below carry the superset feature set for tests.
+tokio = { version = "1.53.1", features = ["net"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 # Test-only: synthetic authenticator for end-to-end WebAuthn ceremony tests.

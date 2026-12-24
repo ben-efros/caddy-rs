@@ -354,8 +354,8 @@ impl<B: UpstreamHttp> OidcClient<B> {
     ) -> Self {
         let gate = PolicyFetch::new(policy, backend, resolver, Box::new(ArcClock(Arc::clone(&clock))));
         Self {
-            config,
             source_id: config.issuer.clone(),
+            config,
             gate,
             clock,
             discovery: Mutex::new(None),
@@ -421,7 +421,7 @@ impl<B: UpstreamHttp> OidcClient<B> {
             .gate
             .post(&url, "application/x-www-form-urlencoded", body.as_bytes())
             .await?;
-        let parsed: serde_json::Value = serde_json::from_slice(&resp.body)
+        let parsed: serde_json::Value = serde_json::from_slice(&resp)
             .map_err(|e| FederatedError::TokenExchange { status: 200, body: format!("malformed: {e}") })?;
         if parsed.get("error").is_some() {
             return Err(FederatedError::TokenExchange {
@@ -465,7 +465,7 @@ impl<B: UpstreamHttp> OidcClient<B> {
     }
 
     /// Build a jsonwebtoken decoding key from a JWK.
-    fn decoding_key(jwk: &Jwk) -> Result<jsonwebtoken::DecodingKey<'static>, FederatedError> {
+    fn decoding_key(jwk: &Jwk) -> Result<jsonwebtoken::DecodingKey, FederatedError> {
         match jwk.kty.as_str() {
             "RSA" => {
                 let (n, e) = (jwk.n.as_deref(), jwk.e.as_deref());
@@ -495,7 +495,8 @@ impl<B: UpstreamHttp> OidcClient<B> {
             "RS512" => Some(jsonwebtoken::Algorithm::RS512),
             "ES256" => Some(jsonwebtoken::Algorithm::ES256),
             "ES384" => Some(jsonwebtoken::Algorithm::ES384),
-            "ES512" => Some(jsonwebtoken::Algorithm::ES512),
+            // jsonwebtoken 12 has no ES512 variant; ES512 algs fall through to
+            // `UnsupportedAlg` via the None arm.
             _ => None,
         }
     }
@@ -508,7 +509,7 @@ impl<B: UpstreamHttp> OidcClient<B> {
         expected_nonce: &str,
     ) -> Result<serde_json::Value, FederatedError> {
         let (header_b64, payload, sig) = split_jwt(id_token)?;
-        let header: serde_json::Value = b64json(header_b64).map_err(FederatedError::BadHeader)?;
+        let header: serde_json::Value = b64json(header_b64)?;
         let alg = header
             .get("alg")
             .and_then(|v| v.as_str())

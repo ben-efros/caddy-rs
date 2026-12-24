@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -137,16 +137,17 @@ impl TimeSource for SystemTimeSource {
     }
 }
 
-/// Manually driven clock for tests.
-#[derive(Debug, Default)]
+/// Manually driven clock for tests. `Clone` shares the same clock so a test
+/// can keep a handle after boxing one into a `PolicyFetch`.
+#[derive(Debug, Default, Clone)]
 pub struct ManualClock {
-    now: Mutex<Duration>,
+    now: Arc<Mutex<Duration>>,
 }
 
 impl ManualClock {
     /// Create a clock starting at `start`.
     pub fn new(start: Duration) -> Self {
-        Self { now: Mutex::new(start) }
+        Self { now: Arc::new(Mutex::new(start)) }
     }
 
     /// Advance the clock by `delta`.
@@ -353,8 +354,11 @@ impl<B: UpstreamHttp> PolicyFetch<B> {
                 max: self.policy.max_refetches_per_key,
             });
         }
+        // The refetch budget is deliberately NOT reset on success: the cap
+        // bounds total refetches per key (e.g. JWKS on kid miss), not
+        // consecutive failures. A successful refetch refreshes the cached
+        // document, so a kid that misses again would otherwise loop forever.
         let body = self.fetch_uncached(key, url).await?;
-        self.cache.reset_refetches(key);
         Ok(body)
     }
 
@@ -414,8 +418,8 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 && !v4.is_link_local()
                 && !v4.is_multicast()
                 && !v4.is_broadcast()
-                // 100.64/10 CGNAT
-                && !(o[0] == 100 && (16..=31).contains(&o[1]))
+                // 100.64/10 CGNAT (second octet 64..=127)
+                && !(o[0] == 100 && (64..=127).contains(&o[1]))
                 // 192.0.0.0/24 IETF protocol assignments + 192.0.2/24 TEST-NET-1
                 && !(o[0] == 192 && o[1] == 0 && o[2] == 0)
                 && !(o[0] == 192 && o[1] == 0 && o[2] == 2)
@@ -429,6 +433,12 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             let o = v6.octets();
+            // :: (unspecified) and ::1 (loopback) are judged before the
+            // embedded-v4 branch below: ::1 would otherwise recurse as
+            // 0.0.0.1, which is neither loopback nor private in IPv4 terms.
+            if v6.is_unspecified() || v6.is_loopback() {
+                return false;
+            }
             // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d):
             // judge the embedded v4 address.
             let embedded_v4 = o[..10].iter().all(|b| *b == 0)
@@ -436,10 +446,8 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
             if embedded_v4 {
                 return is_public_ip(IpAddr::V4(std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15])));
             }
-            !v6.is_unspecified()
-                && !v6.is_loopback()
-                // fc00::/7 unique-local
-                && !(o[0] & 0xfe == 0xfc)
+            // fc00::/7 unique-local
+            (o[0] & 0xfe) != 0xfc
                 // fe80::/10 link-local
                 && !(o[0] == 0xfe && (o[1] & 0xc0) == 0x80)
                 // 2001:db8::/32 documentation
@@ -563,7 +571,7 @@ mod tests {
         );
         let url = Url::parse("https://idp.example.com/jwks").unwrap();
         let err = gate.fetch("jwks", &url).await.unwrap_err();
-        assert!(matches!(err, FetchError::NonPublicIp { ip, .. } if ip == ip("127.0.0.1")));
+        assert!(matches!(err, FetchError::NonPublicIp { ip: addr, .. } if addr == ip("127.0.0.1")));
     }
 
     #[tokio::test]
@@ -609,7 +617,7 @@ mod tests {
                 FetchResponse { status: 200, location: None, body: b"{\"issuer\":\"x\"}".to_vec() },
             ),
             Box::new(FixedResolver(vec![ip("8.8.8.8")])),
-            Box::new(clock),
+            Box::new(clock.clone()),
         );
         let url = Url::parse("https://idp.example.com/.well-known/openid-configuration").unwrap();
         let first = gate.fetch("discovery", &url).await.expect("first fetch");
