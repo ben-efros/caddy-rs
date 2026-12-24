@@ -100,7 +100,9 @@ impl UpstreamHttp for FixtureIdP {
         if url.as_str() == JWKS_URL {
             return Ok(ok(self.jwks.lock().expect("jwks lock").clone()));
         }
-        Err(FetchError::Transport(format!("fixture: no route for GET {url}")))
+        Err(FetchError::Transport(format!(
+            "fixture: no route for GET {url}"
+        )))
     }
 
     async fn post(
@@ -122,7 +124,9 @@ impl UpstreamHttp for FixtureIdP {
                 .expect("fixture: token response not injected");
             return Ok(ok(token));
         }
-        Err(FetchError::Transport(format!("fixture: no route for POST {url}")))
+        Err(FetchError::Transport(format!(
+            "fixture: no route for POST {url}"
+        )))
     }
 }
 
@@ -147,7 +151,11 @@ impl UpstreamHttp for FixtureBackend {
 struct FixtureBackend(Arc<FixtureIdP>);
 
 fn ok(body: String) -> FetchResponse {
-    FetchResponse { status: 200, location: None, body: body.into_bytes() }
+    FetchResponse {
+        status: 200,
+        location: None,
+        body: body.into_bytes(),
+    }
 }
 
 fn discovery_body() -> String {
@@ -210,7 +218,10 @@ fn jwks_body(kid: &str, n: &str, e: &str) -> String {
 }
 
 fn sign_id_token(keys: &FixtureKeys, nonce: &str, amr: &[&str], acr: Option<&str>) -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock").as_secs();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_secs();
     let mut claims = serde_json::json!({
         "iss": ISSUER,
         "aud": CLIENT_ID,
@@ -255,7 +266,11 @@ fn s256(verifier: &str) -> String {
 // Client assembly
 // ---------------------------------------------------------------------------
 
-fn client(fixture: &Arc<FixtureIdP>, clock: ManualClock, addrs: Vec<IpAddr>) -> OidcClient<FixtureBackend> {
+fn client(
+    fixture: &Arc<FixtureIdP>,
+    clock: ManualClock,
+    addrs: Vec<IpAddr>,
+) -> OidcClient<FixtureBackend> {
     let clock: Arc<dyn TimeSource> = Arc::new(clock);
     OidcClient::new(
         OidcConfig {
@@ -275,7 +290,11 @@ fn public_addrs() -> Vec<IpAddr> {
 }
 
 fn public_client(fixture: &Arc<FixtureIdP>) -> OidcClient<FixtureBackend> {
-    client(&fixture, ManualClock::new(Duration::from_secs(CLOCK_START)), public_addrs())
+    client(
+        &fixture,
+        ManualClock::new(Duration::from_secs(CLOCK_START)),
+        public_addrs(),
+    )
 }
 
 fn ok_response(req: &AuthorizationRequest) -> AuthorizationResponse {
@@ -288,7 +307,9 @@ fn ok_response(req: &AuthorizationRequest) -> AuthorizationResponse {
 }
 
 fn query(url: &Url, key: &str) -> Option<String> {
-    url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned())
+    url.query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -314,8 +335,14 @@ async fn begin_mints_pkce_authorization_url() {
     assert_eq!(query(&url, "scope").as_deref(), Some("openid"));
     assert_eq!(query(&url, "state").as_deref(), Some(req.state.as_str()));
     assert_eq!(query(&url, "nonce").as_deref(), Some(req.nonce.as_str()));
-    assert_eq!(query(&url, "code_challenge").as_deref(), Some(s256(&req.pkce_verifier).as_str()));
-    assert_eq!(query(&url, "code_challenge_method").as_deref(), Some("S256"));
+    assert_eq!(
+        query(&url, "code_challenge").as_deref(),
+        Some(s256(&req.pkce_verifier).as_str())
+    );
+    assert_eq!(
+        query(&url, "code_challenge_method").as_deref(),
+        Some("S256")
+    );
     // State/nonce/verifier are distinct 32-byte random values.
     assert_ne!(req.state, req.nonce);
     assert_ne!(req.state, req.pkce_verifier);
@@ -331,8 +358,7 @@ async fn happy_path_round_trip() {
     let id_token = sign_id_token(&keys, &req.nonce, &["pwd", "swk", "mfa"], Some("2"));
     fixture.set_token(&token_body(&id_token));
 
-    let identity: FederatedIdentity =
-        client.complete(ok_response(&req)).await.expect("complete");
+    let identity: FederatedIdentity = client.complete(ok_response(&req)).await.expect("complete");
 
     assert_eq!(identity.subject, SUBJECT);
     assert_eq!(identity.issuer, ISSUER);
@@ -344,7 +370,10 @@ async fn happy_path_round_trip() {
 
     // Discovery is cached across begin+complete: exactly one discovery GET.
     let hits = fixture.hits();
-    let discoveries = hits.iter().filter(|h| h.starts_with("GET https://idp.example.com/.well-known/openid-configuration")).count();
+    let discoveries = hits
+        .iter()
+        .filter(|h| h.starts_with("GET https://idp.example.com/.well-known/openid-configuration"))
+        .count();
     assert_eq!(discoveries, 1, "hits: {hits:?}");
     assert!(hits.iter().any(|h| h == &format!("POST {TOKEN_URL}")));
     assert!(hits.iter().any(|h| h == &format!("GET {JWKS_URL}")));
@@ -380,8 +409,14 @@ async fn state_is_single_use() {
     let id_token = sign_id_token(&keys, &req.nonce, &["pwd"], None);
     fixture.set_token(&token_body(&id_token));
 
-    client.complete(ok_response(&req)).await.expect("first complete");
-    let err = client.complete(ok_response(&req)).await.expect_err("replayed state");
+    client
+        .complete(ok_response(&req))
+        .await
+        .expect("first complete");
+    let err = client
+        .complete(ok_response(&req))
+        .await
+        .expect_err("replayed state");
     assert!(matches!(err, FederatedError::UnknownState { .. }));
 }
 
@@ -395,7 +430,10 @@ async fn state_expires_after_ttl() {
     let req = client.begin(REDIRECT_URI).await.expect("begin");
     clock.advance(Duration::from_secs(601)); // PENDING_TTL is 600s.
 
-    let err = client.complete(ok_response(&req)).await.expect_err("expired state");
+    let err = client
+        .complete(ok_response(&req))
+        .await
+        .expect_err("expired state");
     match err {
         FederatedError::StateExpired { state } => assert_eq!(state, req.state),
         other => panic!("expected StateExpired, got {other:?}"),
@@ -412,7 +450,10 @@ async fn wrong_nonce_rejected() {
     let id_token = sign_id_token(&keys, "wrong-nonce", &["pwd"], None);
     fixture.set_token(&token_body(&id_token));
 
-    let err = client.complete(ok_response(&req)).await.expect_err("wrong nonce");
+    let err = client
+        .complete(ok_response(&req))
+        .await
+        .expect_err("wrong nonce");
     assert!(matches!(err, FederatedError::NonceMismatch));
 }
 
@@ -510,7 +551,10 @@ async fn token_endpoint_error_rejected() {
     let req = client.begin(REDIRECT_URI).await.expect("begin");
     fixture.set_token(r#"{"error":"invalid_grant","error_description":"expired code"}"#);
 
-    let err = client.complete(ok_response(&req)).await.expect_err("token error");
+    let err = client
+        .complete(ok_response(&req))
+        .await
+        .expect_err("token error");
     match err {
         FederatedError::TokenExchange { status, body } => {
             assert_eq!(status, 200);
@@ -529,7 +573,10 @@ async fn missing_id_token_rejected() {
     let req = client.begin(REDIRECT_URI).await.expect("begin");
     fixture.set_token(r#"{"access_token":"at","token_type":"Bearer"}"#);
 
-    let err = client.complete(ok_response(&req)).await.expect_err("no id_token");
+    let err = client
+        .complete(ok_response(&req))
+        .await
+        .expect_err("no id_token");
     assert!(matches!(err, FederatedError::MissingIdToken));
 }
 
@@ -556,8 +603,11 @@ async fn private_ip_fetch_blocked() {
     let fixture = Arc::new(FixtureIdP::new(jwks_body(KID, &keys.n_b64, &keys.e_b64)));
     // Resolver answers with the loopback address: the SSRF gate must fire
     // before the transport is touched.
-    let client =
-        client(&fixture, ManualClock::new(Duration::from_secs(CLOCK_START)), loopback());
+    let client = client(
+        &fixture,
+        ManualClock::new(Duration::from_secs(CLOCK_START)),
+        loopback(),
+    );
 
     let err = client.begin(REDIRECT_URI).await.expect_err("private ip");
     match err {
@@ -578,11 +628,10 @@ async fn custom_mapper_applied() {
     let keys = generate_keys();
     let fixture = Arc::new(FixtureIdP::new(jwks_body(KID, &keys.n_b64, &keys.e_b64)));
     let client = public_client(&fixture);
-    let client = client
-        .with_mapper(IdentityMapper::new(
-            HashMap::from([("pwd".to_string(), "pw".to_string())]),
-            HashMap::from([("2".to_string(), "high".to_string())]),
-        ));
+    let client = client.with_mapper(IdentityMapper::new(
+        HashMap::from([("pwd".to_string(), "pw".to_string())]),
+        HashMap::from([("2".to_string(), "high".to_string())]),
+    ));
 
     let req = client.begin(REDIRECT_URI).await.expect("begin");
     let id_token = sign_id_token(&keys, &req.nonce, &["pwd", "mfa"], Some("2"));
@@ -599,19 +648,30 @@ async fn unknown_kid_refetches_then_fails() {
     // JWKS serves only a different kid: the gate refetches once under the cap
     // and then reports KeyNotFound.
     let keys = generate_keys();
-    let fixture = Arc::new(FixtureIdP::new(jwks_body("other-kid", &keys.n_b64, &keys.e_b64)));
+    let fixture = Arc::new(FixtureIdP::new(jwks_body(
+        "other-kid",
+        &keys.n_b64,
+        &keys.e_b64,
+    )));
     let client = public_client(&fixture);
 
     let req = client.begin(REDIRECT_URI).await.expect("begin");
     let id_token = sign_id_token(&keys, &req.nonce, &["pwd"], None);
     fixture.set_token(&token_body(&id_token));
 
-    let err = client.complete(ok_response(&req)).await.expect_err("unknown kid");
+    let err = client
+        .complete(ok_response(&req))
+        .await
+        .expect_err("unknown kid");
     match err {
         FederatedError::KeyNotFound(kid) => assert_eq!(kid, KID),
         other => panic!("expected KeyNotFound, got {other:?}"),
     }
     // One initial fetch + one capped refetch.
-    let jwks_hits = fixture.hits().iter().filter(|h| h.starts_with(&format!("GET {JWKS_URL}"))).count();
+    let jwks_hits = fixture
+        .hits()
+        .iter()
+        .filter(|h| h.starts_with(&format!("GET {JWKS_URL}")))
+        .count();
     assert_eq!(jwks_hits, 2);
 }
