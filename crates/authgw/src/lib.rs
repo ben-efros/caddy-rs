@@ -17,6 +17,13 @@
 //!   [`BreakGlassState`](breakglass_store::BreakGlassState), a single-file, exclusive-lock,
 //!   break-glass credential store with arm/disarm, TTL, max-uses, and atomic rename persistence.
 //!
+//! * [`csrf`] — [`SynchronizerTokens`](csrf::SynchronizerTokens) and
+//!   [`CsrfEnforcer`](csrf::CsrfEnforcer), synchronizer-token CSRF protection for the
+//!   cookie-authenticated form endpoints (enrolment, sign-in POST, break-glass form):
+//!   256-bit tokens bound to the session-ID hash, constant-time comparison, 403 +
+//!   `CsrfReject` audit on rejection, and `SameSite=Lax` session-cookie attributes as
+//!   defence in depth (T-AUTHGW-011).
+//!
 //! JWKS/discovery (T-AUTHGW-002) and the HTTP surface land in later stories; the keyring is the
 //! storage/API boundary they consume.
 
@@ -25,6 +32,7 @@ pub mod authenticator;
 pub mod authenticator_legacy;
 pub mod authenticator_passkey;
 pub mod breakglass_store;
+pub mod csrf;
 pub mod enrolment;
 pub mod keyring;
 pub mod seam;
@@ -42,6 +50,10 @@ pub use authenticator::{
 pub use authenticator_legacy::LegacyAuthenticator;
 pub use authenticator_passkey::PasskeyAuthenticator;
 pub use breakglass_store::{BreakGlassError, BreakGlassState, BreakGlassStore};
+pub use csrf::{
+    requires_csrf, session_cookie_header, CsrfEnforcementError, CsrfEnforcer, CsrfError,
+    CsrfRejectReason, CsrfTokenValue, SynchronizerTokens, SESSION_COOKIE_NAME,
+};
 pub use enrolment::{
     CsrfToken, EnrolmentError, EnrolmentService, EnrolmentState, EnrolmentToken,
     EnrolmentTokenStore, TokenError,
