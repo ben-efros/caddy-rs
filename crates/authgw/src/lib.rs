@@ -21,6 +21,7 @@
 //! storage/API boundary they consume.
 
 pub mod audit;
+pub mod fetch_policy;
 pub mod authenticator;
 pub mod authenticator_legacy;
 pub mod authenticator_passkey;
@@ -33,6 +34,8 @@ pub mod store_file;
 pub mod store_memory;
 pub mod webauthn_assert;
 pub mod webauthn_register;
+
+pub mod federated;
 
 pub use audit::{AuditEvent, AuditRecord, AuditSink, JsonlAuditSink};
 pub use authenticator::{
