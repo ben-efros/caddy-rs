@@ -33,16 +33,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use getrandom::{fill, SysRng};
 use base64::Engine;
+use getrandom::{fill, SysRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
 
 use crate::fetch_policy::{
-    FetchError, FetchPolicy, FetchResponse, HostResolver, PolicyFetch, SystemTimeSource, TimeSource,
-    UpstreamHttp,
+    FetchError, FetchPolicy, FetchResponse, HostResolver, PolicyFetch, SystemTimeSource,
+    TimeSource, UpstreamHttp,
 };
 
 /// How long a pending authorization record (state) lives before it is
@@ -182,7 +182,10 @@ pub trait FederatedSource: Send + Sync {
     async fn begin(&self, redirect_uri: &str) -> Result<AuthorizationRequest, Self::Error>;
 
     /// Complete a ceremony from the upstream authorization response.
-    async fn complete(&self, response: AuthorizationResponse) -> Result<FederatedIdentity, Self::Error>;
+    async fn complete(
+        &self,
+        response: AuthorizationResponse,
+    ) -> Result<FederatedIdentity, Self::Error>;
 }
 
 /// Configuration for [`OidcClient`].
@@ -289,7 +292,10 @@ impl IdentityMapper {
 
     /// Normalize one upstream `amr` value (unknown values pass through).
     pub fn map_amr(&self, value: &str) -> String {
-        self.amr.get(value).cloned().unwrap_or_else(|| value.to_string())
+        self.amr
+            .get(value)
+            .cloned()
+            .unwrap_or_else(|| value.to_string())
     }
 
     /// Normalize the whole upstream `amr` claim.
@@ -299,7 +305,10 @@ impl IdentityMapper {
 
     /// Normalize one upstream `acr` value (unknown values pass through).
     pub fn map_acr(&self, value: &str) -> String {
-        self.acr.get(value).cloned().unwrap_or_else(|| value.to_string())
+        self.acr
+            .get(value)
+            .cloned()
+            .unwrap_or_else(|| value.to_string())
     }
 }
 
@@ -352,7 +361,12 @@ impl<B: UpstreamHttp> OidcClient<B> {
         resolver: Box<dyn HostResolver>,
         clock: Arc<dyn TimeSource>,
     ) -> Self {
-        let gate = PolicyFetch::new(policy, backend, resolver, Box::new(ArcClock(Arc::clone(&clock))));
+        let gate = PolicyFetch::new(
+            policy,
+            backend,
+            resolver,
+            Box::new(ArcClock(Arc::clone(&clock))),
+        );
         Self {
             source_id: config.issuer.clone(),
             config,
@@ -421,8 +435,11 @@ impl<B: UpstreamHttp> OidcClient<B> {
             .gate
             .post(&url, "application/x-www-form-urlencoded", body.as_bytes())
             .await?;
-        let parsed: serde_json::Value = serde_json::from_slice(&resp)
-            .map_err(|e| FederatedError::TokenExchange { status: 200, body: format!("malformed: {e}") })?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&resp).map_err(|e| FederatedError::TokenExchange {
+                status: 200,
+                body: format!("malformed: {e}"),
+            })?;
         if parsed.get("error").is_some() {
             return Err(FederatedError::TokenExchange {
                 status: 200,
@@ -442,7 +459,8 @@ impl<B: UpstreamHttp> OidcClient<B> {
         let url = Url::parse(&doc.jwks_uri)
             .map_err(|e| FederatedError::Discovery(format!("bad jwks uri: {e}")))?;
         let body = self.gate.fetch("jwks", &url).await?;
-        serde_json::from_slice(&body).map_err(|e| FederatedError::BadJwk(format!("malformed jwks: {e}")))
+        serde_json::from_slice(&body)
+            .map_err(|e| FederatedError::BadJwk(format!("malformed jwks: {e}")))
     }
 
     /// Find `kid` in the set; on miss, refetch once under the policy cap and
@@ -514,10 +532,15 @@ impl<B: UpstreamHttp> OidcClient<B> {
             .get("alg")
             .and_then(|v| v.as_str())
             .ok_or_else(|| FederatedError::BadHeader("no alg".into()))?;
-        if !doc.id_token_signing_alg_values_supported.iter().any(|a| a == alg) {
+        if !doc
+            .id_token_signing_alg_values_supported
+            .iter()
+            .any(|a| a == alg)
+        {
             return Err(FederatedError::UnsupportedAlg(alg.to_string()));
         }
-        let algorithm = Self::algorithm(alg).ok_or_else(|| FederatedError::UnsupportedAlg(alg.to_string()))?;
+        let algorithm =
+            Self::algorithm(alg).ok_or_else(|| FederatedError::UnsupportedAlg(alg.to_string()))?;
         let kid = header
             .get("kid")
             .and_then(|v| v.as_str())
@@ -533,7 +556,11 @@ impl<B: UpstreamHttp> OidcClient<B> {
                 .map_err(|e| FederatedError::Verify(e.to_string()))?;
 
         // iss: ID token claim vs discovered issuer (RFC 9207 §2.4 correlation).
-        let got_iss = claims.claims.get("iss").and_then(|v| v.as_str()).unwrap_or("");
+        let got_iss = claims
+            .claims
+            .get("iss")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         if got_iss != doc.issuer {
             return Err(FederatedError::IdTokenIssMismatch {
                 expected: doc.issuer.clone(),
@@ -545,11 +572,15 @@ impl<B: UpstreamHttp> OidcClient<B> {
         match claims.claims.get("aud") {
             Some(serde_json::Value::String(a)) if a == &self.config.client_id => {}
             Some(serde_json::Value::Array(list))
-                if list.iter().any(|v| v.as_str() == Some(self.config.client_id.as_str())) => {}
+                if list
+                    .iter()
+                    .any(|v| v.as_str() == Some(self.config.client_id.as_str())) => {}
             other => {
                 return Err(FederatedError::AudMismatch {
                     expected: self.config.client_id.clone(),
-                    got: other.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+                    got: other
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "none".into()),
                 })
             }
         }
@@ -576,9 +607,13 @@ impl<B: UpstreamHttp> OidcClient<B> {
         let mut pending = self.pending.lock().expect("pending lock");
         let entry = pending
             .remove(state)
-            .ok_or_else(|| FederatedError::UnknownState { state: state.to_string() })?;
+            .ok_or_else(|| FederatedError::UnknownState {
+                state: state.to_string(),
+            })?;
         if self.clock.now().saturating_sub(entry.created) > PENDING_TTL {
-            return Err(FederatedError::StateExpired { state: state.to_string() });
+            return Err(FederatedError::StateExpired {
+                state: state.to_string(),
+            });
         }
         Ok(entry)
     }
@@ -595,7 +630,10 @@ impl<B: UpstreamHttp> FederatedSource for OidcClient<B> {
     async fn begin(&self, redirect_uri: &str) -> Result<AuthorizationRequest, FederatedError> {
         let doc = self.discover().await?;
         if !doc.code_challenge_methods_supported.is_empty()
-            && !doc.code_challenge_methods_supported.iter().any(|m| m == "S256")
+            && !doc
+                .code_challenge_methods_supported
+                .iter()
+                .any(|m| m == "S256")
         {
             return Err(FederatedError::Discovery(
                 "upstream does not support PKCE S256".into(),
@@ -643,19 +681,29 @@ impl<B: UpstreamHttp> FederatedSource for OidcClient<B> {
         })
     }
 
-    async fn complete(&self, response: AuthorizationResponse) -> Result<FederatedIdentity, FederatedError> {
+    async fn complete(
+        &self,
+        response: AuthorizationResponse,
+    ) -> Result<FederatedIdentity, FederatedError> {
         // Upstream error parameter (RFC 9207 §2.3 applies to errors too).
         if let Some(error) = response.error.as_deref() {
-            return Err(FederatedError::AuthorizationError { error: error.to_string() });
+            return Err(FederatedError::AuthorizationError {
+                error: error.to_string(),
+            });
         }
         let code = response
             .code
             .as_deref()
-            .ok_or_else(|| FederatedError::AuthorizationError { error: "missing code".into() })?;
-        let state = response
-            .state
-            .as_deref()
-            .ok_or_else(|| FederatedError::AuthorizationError { error: "missing state".into() })?;
+            .ok_or_else(|| FederatedError::AuthorizationError {
+                error: "missing code".into(),
+            })?;
+        let state =
+            response
+                .state
+                .as_deref()
+                .ok_or_else(|| FederatedError::AuthorizationError {
+                    error: "missing state".into(),
+                })?;
 
         let doc = self.discover().await?;
 
@@ -695,7 +743,11 @@ impl<B: UpstreamHttp> FederatedSource for OidcClient<B> {
         });
 
         Ok(FederatedIdentity {
-            subject: claims.get("sub").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            subject: claims
+                .get("sub")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
             issuer: doc.issuer.clone(),
             amr: self.mapper.map_amr_list(&amr),
             acr: acr.as_deref().map(|a| self.mapper.map_acr(a)),
@@ -783,7 +835,10 @@ mod tests {
         let m = IdentityMapper::standard();
         assert_eq!(m.map_amr("pwd"), "password");
         assert_eq!(m.map_amr("swk"), "passkey");
-        assert_eq!(m.map_amr_list(&["pwd".into(), "otp".into()]), vec!["password", "otp"]);
+        assert_eq!(
+            m.map_amr_list(&["pwd".into(), "otp".into()]),
+            vec!["password", "otp"]
+        );
         assert_eq!(m.map_amr("custom-value"), "custom-value"); // passthrough
         assert_eq!(m.map_acr("2"), "2");
         assert_eq!(m.map_acr("urn:custom"), "urn:custom");

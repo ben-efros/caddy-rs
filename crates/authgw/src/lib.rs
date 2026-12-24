@@ -28,13 +28,13 @@
 //! storage/API boundary they consume.
 
 pub mod audit;
-pub mod fetch_policy;
 pub mod authenticator;
 pub mod authenticator_legacy;
 pub mod authenticator_passkey;
 pub mod breakglass_store;
 pub mod csrf;
 pub mod enrolment;
+pub mod fetch_policy;
 pub mod keyring;
 pub mod seam;
 pub mod session;

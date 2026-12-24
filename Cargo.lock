@@ -458,6 +458,7 @@ dependencies = [
  "bcrypt",
  "bytes",
  "caddy-rs-admin",
+ "caddy-rs-authgw",
  "caddy-rs-config",
  "caddy-rs-core",
  "caddy-rs-tls",

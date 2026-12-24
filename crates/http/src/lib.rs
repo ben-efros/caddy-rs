@@ -8,6 +8,7 @@
 
 pub mod acme_server;
 pub mod auth;
+pub mod auth_gateway;
 pub mod body;
 pub mod csp;
 #[cfg(feature = "compression")]
@@ -35,6 +36,11 @@ pub mod upgrade;
 
 pub use acme_server::{AcmeServerHandler, Http01Fetch, Http01Transport, HyperHttp01Transport};
 pub use auth::{BasicAuthHandler, ForwardAuthHandler};
+pub use auth_gateway::{
+    evaluate_policy, AuthGatewayConfig, AuthGatewayHandler, AuthPolicy, PolicyDecision,
+    PolicyDenial, SessionIdentity, DEFAULT_AUTHORIZE_URI, DEFAULT_OP_PREFIX,
+    IDENTITY_STRIP_HEADERS, METHOD_BREAK_GLASS, METHOD_FEDERATED, METHOD_LEGACY, METHOD_PASSKEY,
+};
 pub use body::{
     Body, BodyCompletion, BodyError, BodyStatus, RequestBody, ResponseBody, ResponseBodyObserver,
     StreamingBody, StreamingResponse,
