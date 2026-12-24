@@ -27,6 +27,7 @@ bytes = { workspace = true }
 # server also uses to render entries. `caddy-rs-http` only depends on the model, never on the
 # runtime/admin API, and the dependency is acyclic (admin -> config/core, not http).
 caddy-rs-admin = { workspace = true, default-features = false }
+caddy-rs-authgw = { path = "../authgw" }
 caddy-rs-core = { workspace = true, default-features = false }
 caddy-rs-tls = { workspace = true, default-features = false }
 flate2 = { version = "1", optional = true }
