@@ -90,7 +90,7 @@ features = [
 version = "1.1.5"
 
 [dependencies.parking_lot]
-version = "0.12"
+version = "0.13"
 
 [dependencies.serde]
 version = "1"
