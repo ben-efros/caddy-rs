@@ -224,6 +224,7 @@ pub struct ModuleRegistry {
 pub const MINIMAL_EXCLUDED_MODULES: &[&str] = &[
     "http.handlers.reverse_proxy",
     "http.handlers.forward_auth",
+    "http.handlers.auth_gateway",
     "http.handlers.authentication",
     "http.handlers.basic_auth",
     "http.handlers.rate_limit",
@@ -648,6 +649,12 @@ pub const BUILTIN_MODULES: &[Module] = &[
         "forward_auth",
         ModuleKind::HttpHandler,
         "Authentication gate via a subrequest to an auth service (caddy-rs handler; upstream          adapts forward_auth to reverse_proxy)",
+    ),
+    Module::new(
+        "http.handlers.auth_gateway",
+        "auth_gateway",
+        ModuleKind::HttpHandler,
+        "Identity gateway in front of site routes: policy check over authgw sessions with identity-header injection (caddy-rs extension directive)",
     ),
     Module::new(
         "http.handlers.authentication",
@@ -1284,6 +1291,7 @@ mod tests {
             (ModuleKind::TlsIssuer, "acme"),
             (ModuleKind::DnsProvider, "cloudflare"),
             (ModuleKind::HttpHandler, "forward_auth"),
+            (ModuleKind::HttpHandler, "auth_gateway"),
             (ModuleKind::HttpHandler, "authentication"),
             (ModuleKind::HttpHandler, "basic_auth"),
             (ModuleKind::HttpHandler, "request_body"),

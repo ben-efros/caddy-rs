@@ -55,6 +55,7 @@ use http::StatusCode;
 
 use caddy_rs_authgw::csrf::SESSION_COOKIE_NAME;
 use caddy_rs_authgw::session::SessionManager;
+use caddy_rs_core::duration::parse_caddy_duration_string;
 
 use crate::types::{Error, Handler, Outcome, Request, Response};
 
@@ -497,6 +498,243 @@ impl AuthGatewayHandler {
     pub fn config(&self) -> &AuthGatewayConfig {
         &self.config
     }
+
+    /// Build from the flat Caddy JSON object the adapter emits for the caddy-rs `auth_gateway`
+    /// Caddyfile directive: every option is a key next to `"handler"` (all optional except
+    /// `handler`). `stock_compat` is the generation's effective stock-compatibility switch
+    /// (ADR-0010 / DIV-0130): `true` rejects the handler, because `auth_gateway` is a caddy-rs
+    /// extension with no stock Caddyfile counterpart.
+    ///
+    /// The session manager is built **directive-local** here (1 h idle, 24 h absolute timeout,
+    /// auth epoch 0): the gate only reads sessions, and OP-side epoch binding plus a shared
+    /// session store across gate instances are future work.
+    pub fn from_json_with_stock_compat(
+        value: &serde_json::Value,
+        path: &str,
+        stock_compat: bool,
+    ) -> Result<Self, Error> {
+        if stock_compat {
+            return Err(gateway_invalid(
+                format!("{path}/handler"),
+                "`auth_gateway` is a caddy-rs extension directive; stock-compatibility mode \
+                 rejects it (no stock Caddyfile counterpart, ADR-0010 / DIV-0130)",
+            ));
+        }
+        let object = value
+            .as_object()
+            .ok_or_else(|| gateway_invalid(path, "auth_gateway handler must be a JSON object"))?;
+        for key in object.keys() {
+            if key != "handler" && !GATEWAY_JSON_KEYS.contains(&key.as_str()) {
+                return Err(gateway_invalid(
+                    format!("{path}.{key}"),
+                    format!("unknown auth_gateway field `{key}`"),
+                ));
+            }
+        }
+
+        let authorize_uri = match object.get("authorize_uri") {
+            None | Some(serde_json::Value::Null) => DEFAULT_AUTHORIZE_URI.to_string(),
+            Some(serde_json::Value::String(uri)) => uri.clone(),
+            Some(other) => {
+                return Err(gateway_invalid(
+                    format!("{path}.authorize_uri"),
+                    format!(
+                        "auth_gateway field `authorize_uri` must be a string, got {}",
+                        json_kind(other)
+                    ),
+                ))
+            }
+        };
+        let op_prefix = match object.get("op_prefix") {
+            None | Some(serde_json::Value::Null) => DEFAULT_OP_PREFIX.to_string(),
+            Some(serde_json::Value::String(prefix)) => prefix.clone(),
+            Some(other) => {
+                return Err(gateway_invalid(
+                    format!("{path}.op_prefix"),
+                    format!(
+                        "auth_gateway field `op_prefix` must be a string, got {}",
+                        json_kind(other)
+                    ),
+                ))
+            }
+        };
+        let inject_jwt = match object.get("inject_jwt") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(flag)) => *flag,
+            Some(other) => {
+                return Err(gateway_invalid(
+                    format!("{path}.inject_jwt"),
+                    format!(
+                        "auth_gateway field `inject_jwt` must be a boolean, got {}",
+                        json_kind(other)
+                    ),
+                ))
+            }
+        };
+        let require_group = gateway_string_list(object, "require_group", path)?;
+        let require_acr = match object.get("require_acr") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Number(number)) => match number.as_i64() {
+                Some(level) if level >= 0 => Some(level.to_string()),
+                _ => {
+                    return Err(gateway_invalid(
+                        format!("{path}.require_acr"),
+                        "auth_gateway field `require_acr` must be a non-negative integer",
+                    ))
+                }
+            },
+            Some(other) => {
+                return Err(gateway_invalid(
+                    format!("{path}.require_acr"),
+                    format!(
+                        "auth_gateway field `require_acr` must be a non-negative integer, got {}",
+                        json_kind(other)
+                    ),
+                ))
+            }
+        };
+        let require_amr = gateway_string_list(object, "require_amr", path)?;
+        let max_age = match object.get("max_age") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Number(number)) => {
+                match number.as_i64() {
+                    Some(secs) if secs >= 0 => Some(Duration::from_secs(secs as u64)),
+                    _ => return Err(gateway_invalid(
+                        format!("{path}.max_age"),
+                        "auth_gateway field `max_age` must be a non-negative integer number of \
+                         seconds or a duration string",
+                    )),
+                }
+            }
+            Some(serde_json::Value::String(text)) => match parse_caddy_duration_string(text) {
+                Ok(nanos) if nanos >= 0 => Some(Duration::from_nanos(nanos as u64)),
+                Ok(nanos) => {
+                    return Err(gateway_invalid(
+                        format!("{path}.max_age"),
+                        format!("auth_gateway field `max_age` must not be negative, got {nanos}"),
+                    ))
+                }
+                Err(message) => {
+                    return Err(gateway_invalid(
+                        format!("{path}.max_age"),
+                        format!("auth_gateway field `max_age`: invalid duration: {message}"),
+                    ))
+                }
+            },
+            Some(other) => {
+                return Err(gateway_invalid(
+                    format!("{path}.max_age"),
+                    format!(
+                        "auth_gateway field `max_age` must be a non-negative integer number of \
+                         seconds or a duration string, got {}",
+                        json_kind(other)
+                    ),
+                ))
+            }
+        };
+        let allow_break_glass = match object.get("allow_break_glass") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(flag)) => *flag,
+            Some(other) => {
+                return Err(gateway_invalid(
+                    format!("{path}.allow_break_glass"),
+                    format!(
+                        "auth_gateway field `allow_break_glass` must be a boolean, got {}",
+                        json_kind(other)
+                    ),
+                ))
+            }
+        };
+
+        let config = AuthGatewayConfig {
+            op_prefix,
+            authorize_uri,
+            policy: AuthPolicy {
+                require_group,
+                require_acr,
+                require_amr,
+                max_age,
+                allow_break_glass,
+            },
+            inject_jwt,
+        };
+        Ok(Self {
+            sessions: std::sync::Arc::new(SessionManager::new(
+                Duration::from_secs(3600),
+                Duration::from_secs(86_400),
+                0,
+            )),
+            config,
+        })
+    }
+}
+
+/// The flat JSON keys [`AuthGatewayHandler::from_json_with_stock_compat`] accepts next to
+/// `"handler"` (everything else is an unknown field).
+const GATEWAY_JSON_KEYS: &[&str] = &[
+    "authorize_uri",
+    "op_prefix",
+    "inject_jwt",
+    "require_group",
+    "require_acr",
+    "require_amr",
+    "max_age",
+    "allow_break_glass",
+];
+
+fn gateway_invalid(path: impl Into<String>, message: impl Into<String>) -> Error {
+    Error::InvalidConfig {
+        path: path.into(),
+        message: message.into(),
+    }
+}
+
+/// A `require_group`/`require_amr` value: one string or an array of strings, absent means empty.
+fn gateway_string_list(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &str,
+) -> Result<Vec<String>, Error> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::String(item)) => Ok(vec![item.clone()]),
+        Some(serde_json::Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                match item {
+                    serde_json::Value::String(value) => values.push(value.clone()),
+                    other => {
+                        return Err(gateway_invalid(
+                            format!("{path}.{key}[{index}]"),
+                            format!(
+                                "auth_gateway field `{key}` entries must be strings, got {}",
+                                json_kind(other)
+                            ),
+                        ))
+                    }
+                }
+            }
+            Ok(values)
+        }
+        Some(other) => Err(gateway_invalid(
+            format!("{path}.{key}"),
+            format!(
+                "auth_gateway field `{key}` must be a string or an array of strings, got {}",
+                json_kind(other)
+            ),
+        )),
+    }
+}
+
+fn json_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "an array",
+        serde_json::Value::Object(_) => "an object",
+    }
 }
 
 impl std::fmt::Debug for AuthGatewayHandler {
@@ -818,5 +1056,148 @@ mod tests {
         );
         let request = request_with(http::Method::GET, "/", headers);
         assert_eq!(session_cookie_value(&request).as_deref(), Some("sid2"));
+    }
+
+    // --- T-AUTHGW-013: flat JSON construction (`from_json_with_stock_compat`) ---
+
+    const ROUTE_PATH: &str = "routes[0]/handle[0]";
+
+    fn from_json(
+        value: serde_json::Value,
+        stock_compat: bool,
+    ) -> Result<AuthGatewayHandler, Error> {
+        AuthGatewayHandler::from_json_with_stock_compat(&value, ROUTE_PATH, stock_compat)
+    }
+
+    /// The located `InvalidConfig` error of a failed construction.
+    fn invalid_parts(error: Error) -> (String, String) {
+        match error {
+            Error::InvalidConfig { path, message } => (path, message),
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_json_handler_only_applies_defaults() {
+        let handler = from_json(serde_json::json!({"handler": "auth_gateway"}), false)
+            .expect("defaults construct");
+        let config = handler.config();
+        assert_eq!(config.authorize_uri, DEFAULT_AUTHORIZE_URI);
+        assert_eq!(config.op_prefix, DEFAULT_OP_PREFIX);
+        assert!(!config.inject_jwt);
+        assert!(config.policy.require_group.is_empty());
+        assert_eq!(config.policy.require_acr, None);
+        assert!(config.policy.require_amr.is_empty());
+        assert_eq!(config.policy.max_age, None);
+        assert!(!config.policy.allow_break_glass);
+    }
+
+    #[test]
+    fn from_json_full_flat_object_parses_every_field() {
+        let handler = from_json(
+            serde_json::json!({
+                "handler": "auth_gateway",
+                "authorize_uri": "/gw/login",
+                "op_prefix": "/.gw/",
+                "inject_jwt": true,
+                "require_group": ["staff", "admin"],
+                "require_acr": 2,
+                "require_amr": "passkey",
+                "max_age": "15m",
+                "allow_break_glass": true,
+            }),
+            false,
+        )
+        .expect("full object parses");
+        let config = handler.config();
+        assert_eq!(config.authorize_uri, "/gw/login");
+        assert_eq!(config.op_prefix, "/.gw/");
+        assert!(config.inject_jwt);
+        assert_eq!(config.policy.require_group, ["staff", "admin"]);
+        // The policy field is the string form of the ACR level.
+        assert_eq!(config.policy.require_acr.as_deref(), Some("2"));
+        // A bare string is the one-element list form.
+        assert_eq!(config.policy.require_amr, ["passkey"]);
+        assert_eq!(config.policy.max_age, Some(Duration::from_secs(15 * 60)));
+        assert!(config.policy.allow_break_glass);
+    }
+
+    #[test]
+    fn from_json_max_age_accepts_seconds_and_duration_strings() {
+        let seconds = from_json(
+            serde_json::json!({"handler": "auth_gateway", "max_age": 90}),
+            false,
+        )
+        .expect("seconds parse");
+        assert_eq!(
+            seconds.config().policy.max_age,
+            Some(Duration::from_secs(90))
+        );
+        let duration = from_json(
+            serde_json::json!({"handler": "auth_gateway", "max_age": "1h30m"}),
+            false,
+        )
+        .expect("duration string parses");
+        assert_eq!(
+            duration.config().policy.max_age,
+            Some(Duration::from_secs(5400))
+        );
+    }
+
+    #[test]
+    fn from_json_unknown_field_is_a_located_error() {
+        let error = from_json(
+            serde_json::json!({"handler": "auth_gateway", "nope": true}),
+            false,
+        )
+        .expect_err("unknown field rejected");
+        let (path, message) = invalid_parts(error);
+        assert_eq!(path, format!("{ROUTE_PATH}.nope"));
+        assert!(
+            message.contains("unknown auth_gateway field `nope`"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn from_json_wrong_typed_field_is_a_located_error() {
+        let error = from_json(
+            serde_json::json!({"handler": "auth_gateway", "authorize_uri": 5}),
+            false,
+        )
+        .expect_err("wrong-typed field rejected");
+        let (path, message) = invalid_parts(error);
+        assert_eq!(path, format!("{ROUTE_PATH}.authorize_uri"));
+        assert!(
+            message.contains("`authorize_uri` must be a string"),
+            "{message}"
+        );
+
+        let error = from_json(
+            serde_json::json!({"handler": "auth_gateway", "require_group": [1, 2]}),
+            false,
+        )
+        .expect_err("non-string list entry rejected");
+        let (path, message) = invalid_parts(error);
+        assert_eq!(path, format!("{ROUTE_PATH}.require_group[0]"));
+        assert!(
+            message.contains("`require_group` entries must be strings"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn from_json_stock_compat_rejects_the_extension_directive() {
+        let error = from_json(
+            serde_json::json!({"handler": "auth_gateway", "authorize_uri": "/gw/login"}),
+            true,
+        )
+        .expect_err("stock compat rejects auth_gateway");
+        let (path, message) = invalid_parts(error);
+        assert_eq!(path, format!("{ROUTE_PATH}/handler"));
+        assert!(
+            message.contains("`auth_gateway` is a caddy-rs extension directive"),
+            "{message}"
+        );
     }
 }

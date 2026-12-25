@@ -1024,6 +1024,7 @@ const KNOWN_DIRECTIVES: &[&str] = &[
     "request_body",
     "basic_auth",
     "forward_auth",
+    "auth_gateway",
     "rate_limit",
 ];
 
