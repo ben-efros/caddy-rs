@@ -40,6 +40,9 @@ const DIRECTIVE_ORDER: &[&str] = &[
     "basicauth",
     "basic_auth",
     "forward_auth",
+    // caddy-rs extension (T-AUTHGW-013): identity gateway that runs before the site routes it
+    // protects, like `rate_limit` below.
+    "auth_gateway",
     "encode",
     "templates",
     "invoke",
@@ -7296,6 +7299,7 @@ fn build_handlers(
         "reverse_proxy" => vec![reverse_proxy_handler(directive, args)?],
         "basicauth" | "basic_auth" => vec![basic_auth_handler(directive, args)?],
         "forward_auth" => vec![forward_auth_handler(directive, args)?],
+        "auth_gateway" => vec![auth_gateway_handler(directive, args)?],
         "invoke" => vec![invoke_handler(args, directive.position.clone())?],
         "vars" => vec![vars_handler(directive, args)?],
         // `skip_log` is the deprecated spelling of `log_skip`; both emit the same `vars` handler.
@@ -7619,6 +7623,160 @@ fn basic_auth_handler(directive: &Directive, args: &[String]) -> caddy_rs_core::
         "handler": "authentication",
         "providers": {"http_basic": Value::Object(provider)},
     }))
+}
+
+/// The caddy-rs extension `auth_gateway` directive (T-AUTHGW-013): a flat auth-gateway handler
+/// object. There is no stock Caddyfile counterpart — the OP/sign-in surface is served by the
+/// authgw module chain — so every option is a subdirective of the block and the emitted JSON keys
+/// match `AuthGatewayHandler::from_json_with_stock_compat` exactly. Unset options are omitted and
+/// the handler applies its defaults.
+fn auth_gateway_handler(directive: &Directive, args: &[String]) -> caddy_rs_core::Result<Value> {
+    if !args.is_empty() {
+        return Err(adapter_error(
+            directive.position.clone(),
+            "`auth_gateway` takes no arguments; configure it with subdirectives",
+        ));
+    }
+    let mut authorize_uri: Option<String> = None;
+    let mut op_prefix: Option<String> = None;
+    let mut inject_jwt = false;
+    let mut require_group: Vec<Value> = Vec::new();
+    let mut require_acr: Option<Value> = None;
+    let mut require_amr: Vec<Value> = Vec::new();
+    let mut max_age: Option<String> = None;
+    let mut allow_break_glass = false;
+    for item in &directive.block {
+        match item.name.as_str() {
+            "authorize_uri" | "op_prefix" | "require_acr" | "max_age" => {
+                if item.args.len() != 1 || !item.block.is_empty() {
+                    return Err(adapter_error(
+                        item.position.clone(),
+                        format!(
+                            "`auth_gateway` option `{}` requires exactly one argument",
+                            item.name
+                        ),
+                    ));
+                }
+                let value = item.args[0].clone();
+                match item.name.as_str() {
+                    "authorize_uri" => {
+                        if authorize_uri.is_some() {
+                            return Err(adapter_error(
+                                item.position.clone(),
+                                format!("cannot re-declare authorize_uri: {value}"),
+                            ));
+                        }
+                        authorize_uri = Some(value);
+                    }
+                    "op_prefix" => {
+                        if op_prefix.is_some() {
+                            return Err(adapter_error(
+                                item.position.clone(),
+                                format!("cannot re-declare op_prefix: {value}"),
+                            ));
+                        }
+                        op_prefix = Some(value);
+                    }
+                    "require_acr" => {
+                        if require_acr.is_some() {
+                            return Err(adapter_error(
+                                item.position.clone(),
+                                format!("cannot re-declare require_acr: {value}"),
+                            ));
+                        }
+                        let level: u64 = value.parse().map_err(|_| {
+                            adapter_error(
+                                item.position.clone(),
+                                format!(
+                                    "`auth_gateway` option `require_acr` requires a non-negative \
+                                     integer argument, got `{value}`"
+                                ),
+                            )
+                        })?;
+                        require_acr = Some(json!(level));
+                    }
+                    _ => {
+                        if max_age.is_some() {
+                            return Err(adapter_error(
+                                item.position.clone(),
+                                format!("cannot re-declare max_age: {value}"),
+                            ));
+                        }
+                        max_age = Some(value);
+                    }
+                }
+            }
+            "require_group" | "require_amr" => {
+                if item.args.is_empty() || !item.block.is_empty() {
+                    return Err(adapter_error(
+                        item.position.clone(),
+                        format!(
+                            "`auth_gateway` option `{}` requires at least one argument",
+                            item.name
+                        ),
+                    ));
+                }
+                let target = if item.name == "require_group" {
+                    &mut require_group
+                } else {
+                    &mut require_amr
+                };
+                for argument in &item.args {
+                    target.push(json!(argument));
+                }
+            }
+            "inject_jwt" | "allow_break_glass" => {
+                if !item.args.is_empty() || !item.block.is_empty() {
+                    return Err(adapter_error(
+                        item.position.clone(),
+                        format!(
+                            "`auth_gateway` option `{}` is a flag and takes no arguments",
+                            item.name
+                        ),
+                    ));
+                }
+                if item.name == "inject_jwt" {
+                    inject_jwt = true;
+                } else {
+                    allow_break_glass = true;
+                }
+            }
+            other => {
+                return Err(adapter_error(
+                    item.position.clone(),
+                    format!("unknown `auth_gateway` option `{other}`"),
+                ));
+            }
+        }
+    }
+
+    let mut object = Map::new();
+    object.insert("handler".to_string(), json!("auth_gateway"));
+    if let Some(authorize_uri) = authorize_uri {
+        object.insert("authorize_uri".to_string(), json!(authorize_uri));
+    }
+    if let Some(op_prefix) = op_prefix {
+        object.insert("op_prefix".to_string(), json!(op_prefix));
+    }
+    if inject_jwt {
+        object.insert("inject_jwt".to_string(), json!(true));
+    }
+    if !require_group.is_empty() {
+        object.insert("require_group".to_string(), Value::Array(require_group));
+    }
+    if let Some(require_acr) = require_acr {
+        object.insert("require_acr".to_string(), require_acr);
+    }
+    if !require_amr.is_empty() {
+        object.insert("require_amr".to_string(), Value::Array(require_amr));
+    }
+    if let Some(max_age) = max_age {
+        object.insert("max_age".to_string(), json!(max_age));
+    }
+    if allow_break_glass {
+        object.insert("allow_break_glass".to_string(), json!(true));
+    }
+    Ok(Value::Object(object))
 }
 
 /// Caddy's `forward_auth` directive: adapt to Caddy's canonical expansion, a `reverse_proxy`

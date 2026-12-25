@@ -17,7 +17,7 @@ use crate::config::{
     ListenerWrapperConfig, Logging, ModuleRef, PinSource, Pkcs11CertConfig, PkiApp, PkiKeyPair,
     ProxyProtocolConfig, Route, ServerLogConfig, StorageConfig, TlsApp, TlsAutomation,
 };
-use crate::duration::parse_caddy_duration_json;
+use crate::duration::{parse_caddy_duration_json, parse_caddy_duration_string};
 use crate::error::{Error, Result};
 use crate::listen::{ListenAddr, Network};
 use crate::module::{ModuleKind, ModuleRegistry};
@@ -1179,6 +1179,19 @@ const UNSUPPORTED_AUTH_MODULES: &[&str] = &[
     "http.authentication.providers.http_basic",
 ];
 
+/// The flat JSON fields of the caddy-rs extension `http.handlers.auth_gateway` handler that
+/// [`Validator::auth_gateway_handler`] accepts next to `"handler"` (T-AUTHGW-013).
+const AUTH_GATEWAY_FIELDS: &[&str] = &[
+    "authorize_uri",
+    "op_prefix",
+    "inject_jwt",
+    "require_group",
+    "require_acr",
+    "require_amr",
+    "max_age",
+    "allow_break_glass",
+];
+
 /// The canonical module id when `name` (a fully qualified id; see [`UNSUPPORTED_AUTH_MODULES`]
 /// for why the short keys are implemented positions) names one of the unimplemented auth
 /// modules in `namespace`. Scoping by namespace keeps the ids from leaking across the two
@@ -1755,6 +1768,9 @@ impl Validator<'_> {
             "authentication" => {
                 self.authentication_handler(object, path)?;
             }
+            "auth_gateway" => {
+                self.auth_gateway_handler(object, path)?;
+            }
             _ => {}
         }
         Ok(())
@@ -1801,6 +1817,94 @@ impl Validator<'_> {
                         format!("{path}.providers.{name}.hash.algorithm"),
                         format!("password hash module `{id}`"),
                         "T-HTTP-167",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Field validation for the caddy-rs extension `http.handlers.auth_gateway` handler
+    /// (T-AUTHGW-013): the same flat field set `AuthGatewayHandler::from_json_with_stock_compat`
+    /// accepts, with located errors naming the offending field.
+    fn auth_gateway_handler(
+        &self,
+        handler: &serde_json::Map<String, Value>,
+        path: &str,
+    ) -> Result<()> {
+        for key in handler.keys() {
+            if key != "handler" && !AUTH_GATEWAY_FIELDS.contains(&key.as_str()) {
+                return Err(Error::invalid(
+                    format!("{path}.{key}"),
+                    format!("unknown auth_gateway field `{key}`"),
+                ));
+            }
+        }
+        for key in ["authorize_uri", "op_prefix"] {
+            if let Some(value) = handler.get(key) {
+                if !value.is_string() {
+                    return Err(Error::invalid(
+                        format!("{path}.{key}"),
+                        format!("auth_gateway field `{key}` must be a string"),
+                    ));
+                }
+            }
+        }
+        for key in ["inject_jwt", "allow_break_glass"] {
+            if let Some(value) = handler.get(key) {
+                if !value.is_boolean() {
+                    return Err(Error::invalid(
+                        format!("{path}.{key}"),
+                        format!("auth_gateway field `{key}` must be a boolean"),
+                    ));
+                }
+            }
+        }
+        for key in ["require_group", "require_amr"] {
+            if let Some(value) = handler.get(key) {
+                let entries = match value {
+                    Value::String(_) => vec![value.clone()],
+                    Value::Array(items) => items.clone(),
+                    _ => {
+                        return Err(Error::invalid(
+                            format!("{path}.{key}"),
+                            format!(
+                                "auth_gateway field `{key}` must be a string or an array of strings"
+                            ),
+                        ))
+                    }
+                };
+                for (index, entry) in entries.iter().enumerate() {
+                    if !entry.is_string() {
+                        return Err(Error::invalid(
+                            format!("{path}.{key}[{index}]"),
+                            format!("auth_gateway field `{key}` entries must be strings"),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(value) = handler.get("require_acr") {
+            validate_non_negative_integer(value, &format!("{path}.require_acr"), "level")?;
+        }
+        if let Some(value) = handler.get("max_age") {
+            match value {
+                Value::Number(_) => {
+                    validate_non_negative_integer(value, &format!("{path}.max_age"), "seconds")?;
+                }
+                Value::String(text) => {
+                    parse_caddy_duration_string(text).map_err(|message| {
+                        Error::invalid(
+                            format!("{path}.max_age"),
+                            format!("invalid duration: {message}"),
+                        )
+                    })?;
+                }
+                _ => {
+                    return Err(Error::invalid(
+                        format!("{path}.max_age"),
+                        "auth_gateway field `max_age` must be a non-negative integer number of \
+                         seconds or a duration string",
                     ));
                 }
             }

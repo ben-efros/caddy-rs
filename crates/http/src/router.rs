@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::acme_server::AcmeServerHandler;
 use crate::auth::{BasicAuthHandler, ForwardAuthHandler};
+use crate::auth_gateway::AuthGatewayHandler;
 use crate::body::StreamingResponse;
 #[cfg(feature = "compression")]
 use crate::encode::EncodeHandler;
@@ -892,6 +893,11 @@ impl RouterBuilder {
             "templates" => Arc::new(TemplatesHandler::from_json(value, path)?),
             "file_server" => Arc::new(FileServerHandler::from_json(value, path)?),
             "forward_auth" => Arc::new(ForwardAuthHandler::from_json(value, path)?),
+            "auth_gateway" => Arc::new(AuthGatewayHandler::from_json_with_stock_compat(
+                value,
+                path,
+                context.stock_compat,
+            )?),
             "authentication" | "basic_auth" => Arc::new(
                 BasicAuthHandler::from_json_with_stock_compat(value, path, context.stock_compat)?,
             ),
@@ -968,6 +974,20 @@ mod tests {
             .unwrap();
         let response = router.handle(request("/", "example.com")).await.unwrap();
         assert_eq!(response.body, bytes::Bytes::from_static(b"matched"));
+    }
+
+    #[tokio::test]
+    async fn auth_gateway_dispatches_and_redirects_without_session() {
+        // T-AUTHGW-013: the `auth_gateway` handler dispatches through the router (non-stock
+        // generation) and answers a session-less request with a 302 to its authorize URI.
+        let router = RouterBuilder::new()
+            .build(&[json!({
+                "handle": [{"handler": "auth_gateway", "authorize_uri": "/gw/login"}]
+            })])
+            .unwrap();
+        let response = router.handle(request("/", "host")).await.unwrap();
+        assert_eq!(response.status, http::StatusCode::FOUND);
+        assert_eq!(response.headers[http::header::LOCATION], "/gw/login");
     }
 
     #[tokio::test]
