@@ -1020,6 +1020,26 @@ fn request_path_escapes_root(decoded_path: &str, windows: bool) -> bool {
     })
 }
 
+/// Whether a Windows path name reaches something other than the file it spells: an alternate data
+/// stream (`file::$DATA`), a Win32-normalised alias (`file.txt.`, `file.txt `), or a device name
+/// (`CON`, `NUL`, `COM1`). Mirrors the Windows name validation that Caddy's `SanitizedPathJoin`
+/// applies to every path component.
+pub(crate) fn request_path_names_no_file(name: &str, windows: bool) -> bool {
+    if !windows {
+        return false;
+    }
+    // An NTFS alternate data stream opens the stream, not the named file.
+    if name.contains(":$") {
+        return true;
+    }
+    name.split(['/', '\\']).any(|component| {
+        component != "."
+            && component != ".."
+            && (component.trim_end_matches(['.', ' ']) != component
+                || is_windows_reserved_name(component))
+    })
+}
+
 /// Whether a path component names a Windows device (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`,
 /// `LPT1`-`LPT9` with the superscript digits, `CONIN$`, `CONOUT$`), with any extension or stream
 /// suffix. Mirrors Go's `isReservedName` (`internal/filepathlite`), but refuses a device name with

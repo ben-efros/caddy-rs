@@ -9119,6 +9119,27 @@ fn file_server_handler(directive: &Directive) -> caddy_rs_core::Result<Value> {
             "disable_canonical_uris" => {
                 object.insert("canonical_uris".to_string(), json!(false));
             }
+            // caddy-rs extension (not in Caddy): what to do with a symlink on the requested path.
+            // `deny` refuses every link, `within_root` (the default) follows links that resolve
+            // inside the served root, `follow` follows every link like Caddy does.
+            "symlinks" => {
+                if values.len() != 1 {
+                    return Err(adapter_error(
+                        directive.position.clone(),
+                        "`file_server symlinks` takes exactly one of: deny, within_root, follow",
+                    ));
+                }
+                let policy = &values[0];
+                if !matches!(policy.as_ref(), "deny" | "within_root" | "follow") {
+                    return Err(adapter_error(
+                        directive.position.clone(),
+                        format!(
+                            "`file_server symlinks` must be deny, within_root or follow, not `{policy}`"
+                        ),
+                    ));
+                }
+                object.insert("symlinks".to_string(), json!(policy));
+            }
             "precompressed" => {
                 // Caddy defaults an empty format list to br, zstd, gzip and emits a module map
                 // plus the preference order.
@@ -9230,6 +9251,7 @@ fn is_file_server_option(value: &str) -> bool {
             | "status"
             | "precompressed"
             | "disable_canonical_uris"
+            | "symlinks"
     )
 }
 
@@ -9999,6 +10021,23 @@ fn reverse_proxy_handler(directive: &Directive, args: &[String]) -> caddy_rs_cor
                 let nanos = parse_duration(duration)
                     .map_err(|message| adapter_error(item.position.clone(), message))?;
                 load_balancing.insert("try_interval".to_string(), json!(nanos));
+            }
+            "dial_allow" => {
+                // caddy-rs extension (SEC-MEDIUM-PROXY C3): IP/CIDR entries and `unix/<abs path>`
+                // prefixes that request-derived dials may reach although the egress guard would
+                // refuse them. Multiple subdirectives accumulate.
+                if !item.block.is_empty() || item.args.is_empty() {
+                    return Err(adapter_error(
+                        item.position.clone(),
+                        "`dial_allow` takes one or more IP addresses, CIDR ranges or `unix/<path>` prefixes",
+                    ));
+                }
+                let entry = object
+                    .entry("dial_allow".to_string())
+                    .or_insert_with(|| json!([]));
+                if let Some(list) = entry.as_array_mut() {
+                    list.extend(item.args.iter().map(|argument| json!(argument)));
+                }
             }
             "flush_interval" => {
                 // Caddy accepts either an integer (nanoseconds) or a duration string and stores
