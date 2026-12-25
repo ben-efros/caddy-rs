@@ -47,17 +47,14 @@ version string, which builds the same artefacts without creating a tag.
    cargo test --workspace
    ```
 
-2. **Check the version.** Both workspaces carry `version` under `[workspace.package]`; bump
-   `Cargo.toml` and `pm/Cargo.toml` in the same commit that updates both lockfiles:
+2. **Check the version.** The workspace carries `version` under `[workspace.package]`; the
+   proxy-manager crates are packages in this workspace (T-REL-020), so one manifest and one
+   lockfile cover both binaries:
 
    ```sh
    cargo set-version --workspace 0.1.0          # or edit Cargo.toml directly
    cargo check --workspace                      # refreshes Cargo.lock
-   # `cargo set-version --workspace` edits only the root workspace manifest: set
-   # `[workspace.package] version` in `pm/Cargo.toml` by hand, then refresh the sidecar lockfile
-   # *without* `--locked` (a version bump is exactly the update `--locked` refuses) and prove the
-   # result with a locked check:
-   ( cd pm && cargo check --workspace && cargo check --workspace --locked )
+   cargo check --workspace --locked             # the lockfile is honest afterwards
    git commit -am "release: v0.1.0"
    ```
 
@@ -71,10 +68,14 @@ version string, which builds the same artefacts without creating a tag.
    cargo build --locked --profile release -p caddy-rs
    strip target/release/caddy-rs
    target/release/caddy-rs version
-   ( cd pm && cargo build --locked --release )
-   strip pm/target/release/caddy-rs-pm
-   pm/target/release/caddy-rs-pm version
+   cargo build --locked --profile release -p caddy-rs-pm-cli
+   strip target/release/caddy-rs-pm
+   target/release/caddy-rs-pm version
    ```
+
+   The sidecar binary is `caddy-rs-pm`; the host build above lands in `target/release/`, while the
+   CI matrix builds with `--target <triple>` and packages `target/<triple>/release/caddy-rs-pm`
+   (`.github/workflows/release.yml`).
 
 4. **Tag and push.** The tag drives the workflow:
 
@@ -140,7 +141,7 @@ distroless or `scratch` base image.
 ## Release checklist
 
 - [ ] `cargo fmt --all --check` and `cargo test --workspace` pass.
-- [ ] Both workspace versions and both lockfiles updated together (root and `pm/`).
+- [ ] Workspace version and lockfile updated together (one workspace, one lockfile).
 - [ ] `caddy-rs version` reports the release version and the Caddy baseline; `caddy-rs-pm version`
       reports the same release version and the embedded caddy-rs version.
 - [ ] At least one archive built and smoke-tested locally, and it contains both binaries.
