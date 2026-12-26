@@ -64,6 +64,14 @@ pub trait DynamicUpstreamSource: Send + Sync + std::fmt::Debug {
 
     /// Human-readable description for logs and errors.
     fn describe(&self) -> String;
+
+    /// Whether the hosts this source returns can be influenced by the client (a name, service or
+    /// port template that references request data). Such hosts are subject to the egress guard
+    /// (SEC-MEDIUM-PROXY C3); hosts from an operator-controlled source (literal names, `env.*`)
+    /// are not. The default is the conservative answer for sources that cannot tell.
+    fn request_derived(&self) -> bool {
+        true
+    }
 }
 
 /// Parsed `dynamic_upstreams` configuration (the three built-in Caddy source modules).
@@ -92,15 +100,22 @@ impl DynamicUpstreams {
         let object = value
             .as_object()
             .ok_or_else(|| invalid(path, "`dynamic_upstreams` must be an object"))?;
-        let source = object
+        let locator = object
             .get("source")
             .and_then(Value::as_str)
+            .or_else(|| object.get("id").and_then(Value::as_str))
             .ok_or_else(|| {
                 invalid(
                     path,
                     "`dynamic_upstreams` requires a `source` string (`srv`, `a` or `multi`)",
                 )
             })?;
+        // DIV-0172: this build additionally accepts the registered module id as a locator — as an
+        // `id` field or as a namespaced `source` value — alongside Caddy's bare inline key. Nested
+        // `multi` sources recurse through this function, so one strip covers every level.
+        let source = locator
+            .strip_prefix("http.reverse_proxy.upstreams.")
+            .unwrap_or(locator);
         match source {
             "srv" => Ok(Self::Srv(SrvUpstreams::from_json(value, path, resolver)?)),
             "a" => Ok(Self::A(AUpstreams::from_json(value, path, resolver)?)),
@@ -138,6 +153,14 @@ impl DynamicUpstreamSource for DynamicUpstreams {
             Self::Srv(source) => source.describe(),
             Self::A(source) => source.describe(),
             Self::Multi(source) => source.describe(),
+        }
+    }
+
+    fn request_derived(&self) -> bool {
+        match self {
+            Self::Srv(source) => source.request_derived(),
+            Self::A(source) => source.request_derived(),
+            Self::Multi(source) => source.request_derived(),
         }
     }
 }
@@ -255,6 +278,7 @@ impl SrvUpstreams {
             object,
             path,
             &[
+                "id",
                 "source",
                 "service",
                 "proto",
@@ -367,6 +391,12 @@ impl SrvUpstreams {
             format!("srv _{}_.{}.{}", self.service, self.proto, self.name)
         }
     }
+
+    fn request_derived(&self) -> bool {
+        [&self.name, &self.service, &self.proto]
+            .into_iter()
+            .any(|template| crate::dial_guard::template_is_request_derived(template))
+    }
 }
 
 /// A/AAAA record source (Caddy `AUpstreams`).
@@ -392,6 +422,7 @@ impl AUpstreams {
             object,
             path,
             &[
+                "id",
                 "source",
                 "name",
                 "port",
@@ -473,6 +504,11 @@ impl AUpstreams {
     fn describe(&self) -> String {
         format!("a {}:{}", self.name, self.port)
     }
+
+    fn request_derived(&self) -> bool {
+        crate::dial_guard::template_is_request_derived(&self.name)
+            || crate::dial_guard::template_is_request_derived(&self.port)
+    }
 }
 
 /// Aggregated source (Caddy `MultiUpstreams`).
@@ -486,7 +522,7 @@ impl MultiUpstreams {
         let object = value
             .as_object()
             .ok_or_else(|| invalid(path, "`multi` dynamic upstream must be an object"))?;
-        reject_unknown(object, path, &["source", "sources"])?;
+        reject_unknown(object, path, &["id", "source", "sources"])?;
         let sources = match object.get("sources") {
             None | Some(Value::Null) => Vec::new(),
             Some(value) => {
@@ -550,6 +586,10 @@ impl MultiUpstreams {
             .map(|source| source.describe())
             .collect();
         format!("multi [{}]", described.join(", "))
+    }
+
+    fn request_derived(&self) -> bool {
+        self.sources.iter().any(|source| source.request_derived())
     }
 }
 
@@ -1228,6 +1268,85 @@ mod tests {
             .unwrap_or_else(|error| {
                 panic!("registered source `{name}` rejected by runtime: {error}")
             });
+        }
+    }
+
+    /// DIV-0172: every registered upstream source is addressable in all three locator forms —
+    /// Caddy's bare inline `source`, the namespaced `source` value, and an `id` field naming the
+    /// module — at the top level and inside `multi` `sources`, and unknown ids still fail loudly.
+    #[test]
+    fn source_module_ids_resolve_as_locators() {
+        const PREFIX: &str = "http.reverse_proxy.upstreams.";
+        let resolver: Arc<dyn DnsResolver> = FakeResolver::new();
+        let registry = caddy_rs_core::ModuleRegistry::builtin();
+        for name in ["srv", "a", "multi"] {
+            let module = registry
+                .resolve_reverse_proxy_upstream(name)
+                .unwrap_or_else(|| panic!("upstream source `{name}` is not registered"));
+            assert_eq!(module.id, format!("{PREFIX}{name}"));
+
+            // Per-source options so every form parses completely; only the locator varies.
+            let options: serde_json::Value = match name {
+                "srv" => serde_json::json!({"name": "foo"}),
+                "a" => serde_json::json!({"name": "example.com"}),
+                _ => serde_json::json!({"sources": []}),
+            };
+            let mut bare = serde_json::json!({"source": name});
+            let mut namespaced = serde_json::json!({"source": format!("{PREFIX}{name}")});
+            let mut by_id = serde_json::json!({"id": format!("{PREFIX}{name}")});
+            for object in [&mut bare, &mut namespaced, &mut by_id] {
+                let map = object.as_object_mut().unwrap();
+                for (key, value) in options.as_object().unwrap() {
+                    map.insert(key.clone(), value.clone());
+                }
+            }
+
+            for value in [&bare, &namespaced, &by_id] {
+                DynamicUpstreams::from_json_with_resolver(
+                    value,
+                    "dynamic_upstreams",
+                    Arc::clone(&resolver),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("locator {value} for source `{name}` rejected: {error}")
+                });
+            }
+        }
+
+        // Nested: a `multi` source whose `sources` entries use id locators at every level.
+        let nested = serde_json::json!({
+            "id": format!("{PREFIX}multi"),
+            "sources": [
+                {"id": format!("{PREFIX}srv"), "name": "foo"},
+                {"source": format!("{PREFIX}a"), "name": "example.com"},
+                {"source": "a", "name": "two.example"},
+            ],
+        });
+        DynamicUpstreams::from_json_with_resolver(
+            &nested,
+            "dynamic_upstreams",
+            Arc::clone(&resolver),
+        )
+        .unwrap_or_else(|error| panic!("nested id locators rejected: {error}"));
+
+        // Loud failures: unknown ids and locators from the wrong namespace fail instead of
+        // silently resolving.
+        let rejects = [
+            serde_json::json!({"id": format!("{PREFIX}nope")}),
+            serde_json::json!({"source": format!("{PREFIX}nope"), "name": "foo"}),
+            serde_json::json!({"source": "http.reverse_proxy.selection_policies.ip_hash"}),
+            serde_json::json!({"id": "http.reverse_proxy.selection_policies.ip_hash"}),
+        ];
+        for value in rejects {
+            assert!(
+                DynamicUpstreams::from_json_with_resolver(
+                    &value,
+                    "dynamic_upstreams",
+                    Arc::clone(&resolver)
+                )
+                .is_err(),
+                "unknown locator {value} should fail loudly"
+            );
         }
     }
 }

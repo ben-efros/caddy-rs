@@ -1434,7 +1434,7 @@ impl ServerRuntime {
                 // `Drop` guard, and a stale socket would survive the process.
                 if let Ok(address) = caddy_rs_core::ListenAddr::parse(listen) {
                     if address.network == caddy_rs_core::Network::Unix {
-                        self.shutdown_latch.own_socket_path(&address.address);
+                        self.shutdown_latch.own_socket_path(&address.address, 0, 0);
                     }
                 }
                 self.admin = Some(handle);

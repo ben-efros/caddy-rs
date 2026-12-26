@@ -17,7 +17,7 @@ use crate::config::{
     ListenerWrapperConfig, Logging, ModuleRef, PinSource, Pkcs11CertConfig, PkiApp, PkiKeyPair,
     ProxyProtocolConfig, Route, ServerLogConfig, StorageConfig, TlsApp, TlsAutomation,
 };
-use crate::duration::parse_caddy_duration_json;
+use crate::duration::{parse_caddy_duration_json, parse_caddy_duration_string};
 use crate::error::{Error, Result};
 use crate::listen::{ListenAddr, Network};
 use crate::module::{ModuleKind, ModuleRegistry};
@@ -1179,6 +1179,19 @@ const UNSUPPORTED_AUTH_MODULES: &[&str] = &[
     "http.authentication.providers.http_basic",
 ];
 
+/// The flat JSON fields of the caddy-rs extension `http.handlers.auth_gateway` handler that
+/// [`Validator::auth_gateway_handler`] accepts next to `"handler"` (T-AUTHGW-013).
+const AUTH_GATEWAY_FIELDS: &[&str] = &[
+    "authorize_uri",
+    "op_prefix",
+    "inject_jwt",
+    "require_group",
+    "require_acr",
+    "require_amr",
+    "max_age",
+    "allow_break_glass",
+];
+
 /// The canonical module id when `name` (a fully qualified id; see [`UNSUPPORTED_AUTH_MODULES`]
 /// for why the short keys are implemented positions) names one of the unimplemented auth
 /// modules in `namespace`. Scoping by namespace keeps the ids from leaking across the two
@@ -1679,10 +1692,17 @@ impl Validator<'_> {
                                 "reverse_proxy `selection_policy` must be a JSON object",
                             )
                         })?;
-                        let policy = selection_policy
+                        // DIV-0172: the registered module id is accepted as a locator in
+                        // addition to Caddy's bare inline key — as an `id` field or a namespaced
+                        // `policy` value — so normalize to the bare json key before resolving.
+                        let locator = selection_policy
                             .get("policy")
                             .and_then(Value::as_str)
+                            .or_else(|| selection_policy.get("id").and_then(Value::as_str))
                             .unwrap_or("random");
+                        let policy = locator
+                            .strip_prefix("http.reverse_proxy.selection_policies.")
+                            .unwrap_or(locator);
                         if self
                             .registry
                             .resolve_reverse_proxy_selection_policy(policy)
@@ -1690,7 +1710,7 @@ impl Validator<'_> {
                         {
                             return Err(self.registry.unknown_module(
                                 ModuleKind::ReverseProxySelectionPolicy,
-                                policy,
+                                locator,
                                 format!("{path}.load_balancing.selection_policy.policy"),
                             ));
                         }
@@ -1713,18 +1733,36 @@ impl Validator<'_> {
                         single => vec![(single.clone(), format!("{path}.dynamic_upstreams"))],
                     };
                     for (entry, source_path) in sources {
-                        let source = entry.as_object().and_then(|object| object.get("source"));
-                        match source {
-                            Some(Value::String(name)) => {
-                                if self.registry.resolve_reverse_proxy_upstream(name).is_none() {
-                                    return Err(self.registry.unknown_module(
-                                        ModuleKind::ReverseProxyUpstream,
-                                        name.as_str(),
-                                        format!("{source_path}.source"),
-                                    ));
-                                }
+                        // DIV-0172: the registered module id is accepted as a locator in
+                        // addition to Caddy's bare inline key — as an `id` field or a namespaced
+                        // `source` value — so normalize to the bare json key before resolving.
+                        let locator = entry.as_object().and_then(|object| {
+                            object
+                                .get("source")
+                                .and_then(Value::as_str)
+                                .map(|name| ("source", name))
+                                .or_else(|| {
+                                    object
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .map(|name| ("id", name))
+                                })
+                        });
+                        if let Some((field, name)) = locator {
+                            let resolved = name
+                                .strip_prefix("http.reverse_proxy.upstreams.")
+                                .unwrap_or(name);
+                            if self
+                                .registry
+                                .resolve_reverse_proxy_upstream(resolved)
+                                .is_none()
+                            {
+                                return Err(self.registry.unknown_module(
+                                    ModuleKind::ReverseProxyUpstream,
+                                    name,
+                                    format!("{source_path}.{field}"),
+                                ));
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -1754,6 +1792,9 @@ impl Validator<'_> {
             }
             "authentication" => {
                 self.authentication_handler(object, path)?;
+            }
+            "auth_gateway" => {
+                self.auth_gateway_handler(object, path)?;
             }
             _ => {}
         }
@@ -1801,6 +1842,94 @@ impl Validator<'_> {
                         format!("{path}.providers.{name}.hash.algorithm"),
                         format!("password hash module `{id}`"),
                         "T-HTTP-167",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Field validation for the caddy-rs extension `http.handlers.auth_gateway` handler
+    /// (T-AUTHGW-013): the same flat field set `AuthGatewayHandler::from_json_with_stock_compat`
+    /// accepts, with located errors naming the offending field.
+    fn auth_gateway_handler(
+        &self,
+        handler: &serde_json::Map<String, Value>,
+        path: &str,
+    ) -> Result<()> {
+        for key in handler.keys() {
+            if key != "handler" && !AUTH_GATEWAY_FIELDS.contains(&key.as_str()) {
+                return Err(Error::invalid(
+                    format!("{path}.{key}"),
+                    format!("unknown auth_gateway field `{key}`"),
+                ));
+            }
+        }
+        for key in ["authorize_uri", "op_prefix"] {
+            if let Some(value) = handler.get(key) {
+                if !value.is_string() {
+                    return Err(Error::invalid(
+                        format!("{path}.{key}"),
+                        format!("auth_gateway field `{key}` must be a string"),
+                    ));
+                }
+            }
+        }
+        for key in ["inject_jwt", "allow_break_glass"] {
+            if let Some(value) = handler.get(key) {
+                if !value.is_boolean() {
+                    return Err(Error::invalid(
+                        format!("{path}.{key}"),
+                        format!("auth_gateway field `{key}` must be a boolean"),
+                    ));
+                }
+            }
+        }
+        for key in ["require_group", "require_amr"] {
+            if let Some(value) = handler.get(key) {
+                let entries = match value {
+                    Value::String(_) => vec![value.clone()],
+                    Value::Array(items) => items.clone(),
+                    _ => {
+                        return Err(Error::invalid(
+                            format!("{path}.{key}"),
+                            format!(
+                                "auth_gateway field `{key}` must be a string or an array of strings"
+                            ),
+                        ))
+                    }
+                };
+                for (index, entry) in entries.iter().enumerate() {
+                    if !entry.is_string() {
+                        return Err(Error::invalid(
+                            format!("{path}.{key}[{index}]"),
+                            format!("auth_gateway field `{key}` entries must be strings"),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(value) = handler.get("require_acr") {
+            validate_non_negative_integer(value, &format!("{path}.require_acr"), "level")?;
+        }
+        if let Some(value) = handler.get("max_age") {
+            match value {
+                Value::Number(_) => {
+                    validate_non_negative_integer(value, &format!("{path}.max_age"), "seconds")?;
+                }
+                Value::String(text) => {
+                    parse_caddy_duration_string(text).map_err(|message| {
+                        Error::invalid(
+                            format!("{path}.max_age"),
+                            format!("invalid duration: {message}"),
+                        )
+                    })?;
+                }
+                _ => {
+                    return Err(Error::invalid(
+                        format!("{path}.max_age"),
+                        "auth_gateway field `max_age` must be a non-negative integer number of \
+                         seconds or a duration string",
                     ));
                 }
             }
