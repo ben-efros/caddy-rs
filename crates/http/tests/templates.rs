@@ -35,6 +35,7 @@ fn fixture(files: &[(&str, &str)]) -> tempfile::TempDir {
     dir
 }
 
+#[tokio::test]
 async fn renders_file_server_html_with_placeholders_and_control_flow() {
     let dir = fixture(&[(
         "index.html",
@@ -70,6 +71,7 @@ async fn renders_file_server_html_with_placeholders_and_control_flow() {
     assert!(!response.headers.contains_key(header::ACCEPT_RANGES));
 }
 
+#[tokio::test]
 async fn custom_delimiters_and_include_are_confined_to_the_root() {
     let dir = fixture(&[
         ("page.html", "<<include \"partial.html\">>"),
@@ -95,6 +97,7 @@ async fn custom_delimiters_and_include_are_confined_to_the_root() {
     assert_eq!(response.body, "partial:GET");
 }
 
+#[tokio::test]
 async fn include_and_read_file_cannot_escape_the_root() {
     let dir = fixture(&[
         ("page.html", "{{include \"../secret.txt\"}}"),
@@ -122,6 +125,7 @@ async fn include_and_read_file_cannot_escape_the_root() {
     assert!(!String::from_utf8_lossy(&response.body).contains("PARENT SECRET"));
 }
 
+#[tokio::test]
 async fn non_matching_mime_types_pass_through_and_errors_are_loud() {
     let routes = json!([{
         "handle": [
@@ -161,6 +165,7 @@ async fn non_matching_mime_types_pass_through_and_errors_are_loud() {
     assert!(response.body.is_empty());
 }
 
+#[tokio::test]
 async fn matches_the_caddy_oracle_template_fixture() {
     // The file content and expected output are copied from the real Caddy probe in
     // `.scratch/logs/w19-templates-map/templates-caddy-output.txt`.
@@ -190,6 +195,7 @@ async fn matches_the_caddy_oracle_template_fixture() {
     assert_eq!(response.body, "Hello GET /index.html\nGET\n[a][b]\n");
 }
 
+#[tokio::test]
 async fn head_requests_pass_through_without_template_execution() {
     let dir = fixture(&[("index.html", "{{placeholder \"http.request.method\"}}")]);
     let root = dir.path().to_string_lossy().to_string();
@@ -210,6 +216,7 @@ async fn head_requests_pass_through_without_template_execution() {
     assert_eq!(response.headers[header::CONTENT_LENGTH], "37");
 }
 
+#[tokio::test]
 async fn response_header_mutation_and_file_exists_work() {
     let routes = json!([{
         "handle": [
