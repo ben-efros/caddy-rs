@@ -618,12 +618,12 @@ impl AcmeServerConfig {
                         )
                     })?;
                     let value = value.trim().to_ascii_lowercase();
-                    if value != "http-01" && value != "dns-01" {
+                    if value != "http-01" {
                         return Err(invalid(
                             &format!("{path}.challenges[{index}]"),
                             format!(
                                 "ACME challenge `{value}` is not supported by this build; \
-                                 only http-01 and dns-01 are offered"
+                                 only http-01 is offered"
                             ),
                         ));
                     }
