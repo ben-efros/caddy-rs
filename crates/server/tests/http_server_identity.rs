@@ -1,8 +1,34 @@
-//! Configurable HTTP `Server` response header (T-CONF-060).
+//! Configurable HTTP `Server` response header (T-CONF-060), plus the ported server/app lifecycle
+//! parity tests (T-COMPAT-077).
 //!
 //! `apps.http.servers.<name>.server_identity` is a caddy-rs extension with five modes. These tests
 //! drive a real listener and assert the emitted header (or its absence) per mode, and that a
 //! malformed value fails configuration load with a located error.
+//!
+//! T-COMPAT-077 ports the seven upstream `modules/caddyhttp` lifecycle test files to integration
+//! parity level (oracle files live in `external/caddy/modules/caddyhttp/`). Per-file coverage map:
+//!
+//! * `app_test.go` — `stop_waits_for_inflight_response` (TestStopWaitsForPreviousConfiguration)
+//!   and `stop_grace_period_ends_termination_while_response_is_pending`
+//!   (TestStopPreviousConfigurationGracePeriod), driven through the graceful `run(shutdown_rx)`
+//!   drain loop that DIV-0020 models; `TestServerErrorLoggerLevels` is a Go logger-level mechanic
+//!   with no caddy-rs HTTP surface (logging goes through `tracing`) — classified not-portable,
+//!   not silently skipped.
+//! * `caddyhttp_test.go` — `file_server_path_join_normalizes_and_refuses_escape` ports
+//!   TestSanitizedPathJoin/TestCleanPath at integration level; the exhaustive vector corpus lives
+//!   in `crates/http/tests/file_server_path_validation.rs` on trunk.
+//! * `idletimeout_test.go` — `idle_connection_is_closed_after_idle_timeout` asserts the behaviour
+//!   contract (idle keep-alive connections are closed after `idle_timeout`); the Go
+//!   `IdleTimeoutReader` unit mechanics (deadline clearing at EOF, terminal-error cleanup, drain
+//!   arming) have no Rust counterpart — hyper owns per-I/O deadlines (DIV-0021).
+//! * `incremental_test.go` — `incremental_header_is_parsed_and_readable` (acceptance level; the
+//!   pure `IsIncremental` predicate has no caddy-rs surface).
+//! * `responsewriter_test.go` — Go `http.ResponseWriter` wrapper mechanics (ReadFrom/Unwrap,
+//!   ResponseRecorder); a hyper-based caddy-rs has no such wrapper — classified not-portable.
+//! * `server_test.go` — `access_log_receives_request_core_fields` (TestServer_LogRequest) and the
+//!   six `trusted_client_ip_*` tests (TestServer_TrustedRealClientIP variants: no listed header,
+//!   invalid value, port in value, first-listed wins, list order, missing headers).
+//! * `staticresp_test.go` — the three `static_response_*` tests.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -292,6 +318,10 @@ fn reverse_proxy_routes(upstream: &str) -> serde_json::Value {
 }
 
 /// Stop must not return while a response is in flight (oracle `TestStopWaitsForPreviousConfiguration`).
+///
+/// Driven through `run(shutdown_rx)` — the graceful-drain loop DIV-0020 models, the same entry
+/// point `http_graceful_shutdown.rs` uses — because `ServerRuntime::shutdown()` is the forced
+/// teardown path and force-closes active connections; calling it here would test the wrong API.
 #[tokio::test]
 async fn stop_waits_for_inflight_response() {
     let (upstream, seen_rx, release_tx) = spawn_holding_upstream();
@@ -301,6 +331,16 @@ async fn stop_waits_for_inflight_response() {
         reverse_proxy_routes(&upstream),
     )
     .await;
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let stopping = tokio::spawn(async move {
+        runtime
+            .run(shutdown_rx)
+            .await
+            .expect("runtime run returns Ok");
+    });
+    // Give the run loop its first pass before the request arrives, as the DIV-0020 tests do.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     let pending = tokio::spawn(async move { get_body(address, "/", &[]).await });
 
@@ -315,9 +355,7 @@ async fn stop_waits_for_inflight_response() {
         "upstream never saw the request: {seen:?}"
     );
 
-    let stopping = tokio::spawn(async move {
-        runtime.shutdown().await;
-    });
+    shutdown_tx.send(true).expect("signal shutdown");
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(
         !stopping.is_finished(),
@@ -339,6 +377,10 @@ async fn stop_waits_for_inflight_response() {
 
 /// A configured grace period ends termination even while a response is pending
 /// (oracle `TestStopPreviousConfigurationGracePeriod`).
+///
+/// Also driven through `run(shutdown_rx)`: with the forced `ServerRuntime::shutdown()` path the
+/// `grace_period` setting would be irrelevant and this test would pass vacuously. The elapsed-time
+/// floor tells an honoured grace period apart from an immediate forced return.
 #[tokio::test]
 async fn stop_grace_period_ends_termination_while_response_is_pending() {
     let (upstream, seen_rx, _release_tx) = spawn_holding_upstream();
@@ -348,6 +390,16 @@ async fn stop_grace_period_ends_termination_while_response_is_pending() {
         reverse_proxy_routes(&upstream),
     )
     .await;
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let stopping = tokio::spawn(async move {
+        runtime
+            .run(shutdown_rx)
+            .await
+            .expect("runtime run returns Ok");
+    });
+    // Give the run loop its first pass before the request arrives, as the DIV-0020 tests do.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     let pending = tokio::spawn(async move { get_body(address, "/", &[]).await });
     // Off-runtime blocking wait: the single-threaded test runtime would otherwise starve
@@ -361,14 +413,18 @@ async fn stop_grace_period_ends_termination_while_response_is_pending() {
         "upstream never saw the request: {seen:?}"
     );
 
-    let stopping = tokio::spawn(async move {
-        runtime.shutdown().await;
-    });
+    let signalled = std::time::Instant::now();
+    shutdown_tx.send(true).expect("signal shutdown");
     // The grace period must end termination without waiting for the held response.
     tokio::time::timeout(std::time::Duration::from_secs(2), stopping)
         .await
         .expect("grace period ended termination within 2s")
         .expect("shutdown task joins");
+    assert!(
+        signalled.elapsed() >= std::time::Duration::from_millis(75),
+        "termination returned before the 100ms grace period could expire: {:?}",
+        signalled.elapsed()
+    );
 
     // The held request is cut off; whatever the client observes, it must not hang forever.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), pending).await;
@@ -509,6 +565,36 @@ async fn trusted_client_ip_missing_headers_are_skipped() {
     )
     .await;
     assert_eq!(ip, "1.1.1.1");
+}
+
+/// No listed header is present: the peer address is the client IP
+/// (oracle `TestServer_TrustedRealClientIP_NoTrustedHeaders`).
+#[tokio::test]
+async fn trusted_client_ip_no_listed_headers_falls_back_to_peer() {
+    let ip = client_ip_for(&[], &["X-Forwarded-For", "X-Real-IP"]).await;
+    assert_eq!(
+        ip, "127.0.0.1",
+        "no usable header: the peer address is the client IP"
+    );
+}
+
+/// A listed header whose value is not a parseable IP is skipped rather than used
+/// (oracle `TestServer_TrustedRealClientIP_OneTrustedHeaderInvalid`).
+#[tokio::test]
+async fn trusted_client_ip_invalid_values_are_skipped() {
+    let ip = client_ip_for(&[("X-Forwarded-For", "not-an-ip")], &["X-Forwarded-For"]).await;
+    assert_eq!(
+        ip, "127.0.0.1",
+        "an invalid value is skipped; the peer remains the client IP"
+    );
+}
+
+/// The resolved client IP is a bare address: a port on the header value is stripped
+/// (oracle `TestServer_TrustedRealClientIP_IncludesPort`).
+#[tokio::test]
+async fn trusted_client_ip_strips_a_port_from_the_header_value() {
+    let ip = client_ip_for(&[("X-Forwarded-For", "3.3.3.3:8080")], &["X-Forwarded-For"]).await;
+    assert_eq!(ip, "3.3.3.3", "the port is not part of the client IP");
 }
 
 /// An idle keep-alive connection is closed after `idle_timeout`
@@ -703,6 +789,67 @@ async fn incremental_header_is_parsed_and_readable() {
     for value in ["?1", "?0", "?1;q=0.5"] {
         let body = get_body(address, "/", &[("Incremental", value)]).await;
         assert_eq!(body, format!("incremental={value}"), "header value {value}");
+    }
+    runtime.shutdown().await;
+}
+
+/// Sanitized path joining for `file_server` (oracle `TestSanitizedPathJoin` / `TestCleanPath`,
+/// integration level).
+///
+/// The Go tests exercise the pure helpers (`SanitizedPathJoin` normalises `/foo/../bar` to `bar`;
+/// `CleanPath` normalises dot segments). caddy-rs's HTTP boundary is STRICTER: any `..` component
+/// is refused with 403 before any join happens (the trunk corpus
+/// `crates/http/tests/file_server_path_validation.rs` documents this as following Caddy's
+/// fileserver refusal), so the helpers' in-root normalisation expectation has no caddy-rs surface
+/// and the port asserts the boundary contract instead: a plain in-root path serves, a `.`-only
+/// path normalises, and every `..` — in-root or escaping — is refused with 403.
+#[tokio::test]
+async fn file_server_path_join_normalizes_and_refuses_escape() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(directory.path().join("nested")).expect("nested dir");
+    std::fs::write(directory.path().join("nested").join("inner.txt"), b"inner")
+        .expect("nested file writes");
+
+    let (runtime, address) = start_ports(
+        serde_json::json!({}),
+        serde_json::json!({}),
+        serde_json::json!([{"handle": [{
+            "handler": "file_server",
+            "root": directory.path().to_string_lossy()
+        }]}]),
+    )
+    .await;
+
+    // Baseline: a plain in-root path serves.
+    let body = get_body(address, "/nested/inner.txt", &[]).await;
+    assert_eq!(body, "inner", "a plain in-root path serves");
+
+    // A `.`-only path normalises inside the root (CleanPath acceptance level).
+    let body = get_body(address, "/nested/./inner.txt", &[]).await;
+    assert_eq!(body, "inner", "a dot-only path normalises inside the root");
+
+    // Every `..` component is refused with 403, in-root or escaping (SanitizedPathJoin refuses;
+    // caddy-rs's boundary is stricter than the Go helper's in-root normalisation). Sent over a
+    // raw socket so no client can normalise the segments away before the server sees them.
+    for path in ["/nested/../nested/inner.txt", "/../../etc/passwd"] {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("request writes");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.expect("response reads");
+        let head = String::from_utf8_lossy(&raw[..raw.len().min(64)]).into_owned();
+        assert!(
+            head.starts_with("HTTP/1.1 403"),
+            "GET {path}: a `..` component is refused with 403, got: {head}"
+        );
     }
     runtime.shutdown().await;
 }
