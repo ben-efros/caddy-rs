@@ -651,3 +651,94 @@ async fn the_certificates_gap_guard_is_mode_aware() {
         record[6]
     )
 }
+
+// ── T-COMPAT-077: DIV-0134 access-log redaction flips with stock_compat ─────────────
+
+/// Build a plaintext listener configuration serving `routes` whose JSON access log is written to
+/// `log_path`; `stock_compat` follows the `config` helper's semantics.
+fn logging_config(
+    routes: serde_json::Value,
+    stock_compat: Option<bool>,
+    log_path: &std::path::Path,
+) -> Config {
+    let mut root = config(routes, stock_compat, None)
+        .to_value()
+        .expect("config has a value form");
+    root["logging"] = serde_json::json!({
+        "logs": {
+            "default": {
+                "writer": {"output": "file", "filename": log_path.to_string_lossy()},
+                "encoder": {"format": "json"},
+                "level": "INFO"
+            }
+        }
+    });
+    Config::from_value(root).expect("config with logging decodes")
+}
+
+/// The JSON-lines access log as parsed entries.
+fn access_entries(path: &std::path::Path) -> Vec<serde_json::Value> {
+    let mut raw = String::new();
+    std::fs::File::open(path)
+        .unwrap_or_else(|error| panic!("access log {}: {error}", path.display()))
+        .read_to_string(&mut raw)
+        .expect("log reads");
+    raw.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("log line is JSON"))
+        .collect()
+}
+
+const REDACTION_QUERY: &str =
+    "/callback?access_token=at&state=ok&token=tk&api_key=k1&Access_Token=mixed";
+
+/// DIV-0134 (secure default): the access log redacts builtin sensitive query parameters —
+/// matched case-sensitively — while other parameters pass through verbatim.
+#[tokio::test]
+async fn access_log_redacts_sensitive_query_params_by_default() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let log_path = directory.path().join("access.log");
+    let (runtime, address, _data_dir) = start(logging_config(
+        serde_json::json!([{"handle": [{"handler": "static_response", "body": "ok"}]}]),
+        None,
+        &log_path,
+    ))
+    .await;
+    let (status, _headers) = get(address, REDACTION_QUERY).await;
+    assert_eq!(status, 200);
+    runtime.shutdown().await;
+
+    let entries = access_entries(&log_path);
+    assert_eq!(entries.len(), 1, "one access entry: {entries:?}");
+    assert_eq!(
+        entries[0]["request"]["uri"].as_str(),
+        Some(
+            "/callback?access_token=REDACTED&state=ok&token=REDACTED&api_key=REDACTED&Access_Token=mixed"
+        ),
+        "builtin sensitive parameters are redacted by default (Access_Token differs only in case)"
+    );
+}
+
+/// DIV-0134 flip: `stock_compat true` restores stock Caddy v2.11.9's verbatim access-log query.
+#[tokio::test]
+async fn stock_compat_true_restores_verbatim_access_log_query_params() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let log_path = directory.path().join("access.log");
+    let (runtime, address, _data_dir) = start(logging_config(
+        serde_json::json!([{"handle": [{"handler": "static_response", "body": "ok"}]}]),
+        Some(true),
+        &log_path,
+    ))
+    .await;
+    let (status, _headers) = get(address, REDACTION_QUERY).await;
+    assert_eq!(status, 200);
+    runtime.shutdown().await;
+
+    let entries = access_entries(&log_path);
+    assert_eq!(entries.len(), 1, "one access entry: {entries:?}");
+    assert_eq!(
+        entries[0]["request"]["uri"].as_str(),
+        Some(REDACTION_QUERY),
+        "stock_compat true logs the query verbatim"
+    );
+}
