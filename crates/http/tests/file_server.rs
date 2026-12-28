@@ -565,7 +565,9 @@ async fn precompressed_range_response() {
 }
 
 /// Test serve HTTP stat errors (ported from staticfiles_test.go)
-/// Note: caddy-rs returns error for path below file (NotADirectory)
+/// Note: a path below a regular file is a 404: Caddy's `mapDirOpenError` (staticfiles.go, after
+/// golang/go#18984) maps the `ENOTDIR` of the open to `fs.ErrNotExist`, and tower-http's ServeDir
+/// answers 404 as well (`not_found_when_not_a_directory`).
 #[tokio::test]
 async fn serve_http_stat_errors() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -579,33 +581,15 @@ async fn serve_http_stat_errors() {
         }),
     );
 
-    // Path below a regular file -> 403 FORBIDDEN (symlink protection) or error
+    // Path below a regular file -> 404 on every platform: the ENOTDIR of the open maps to
+    // fs.ErrNotExist (Caddy's mapDirOpenError); the path-validation gate no longer propagates it
+    // as an error either.
     let req = request(Method::GET, "http://example.com/file.txt/child", &[]);
     let result = handler.handle(req).await;
-    match result {
-        Ok(response) => {
-            let Outcome::Respond(response) = response else {
-                panic!("expected response")
-            };
-            // Windows reports a path below a regular file as "path not found", which is a plain 404;
-            // Unix reports ENOTDIR, which this handler turns into 403 (or an error).
-            let expected = if cfg!(windows) {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::FORBIDDEN
-            };
-            assert_eq!(response.status, expected);
-        }
-        Err(e) => {
-            // Current behavior: returns error (NotADirectory)
-            let err_str = format!("{:?}", e);
-            assert!(
-                err_str.contains("NotADirectory") || err_str.contains("Not a directory"),
-                "unexpected error: {}",
-                err_str
-            );
-        }
-    }
+    let Outcome::Respond(response) = result.expect("a 404 response, not an error") else {
+        panic!("expected response")
+    };
+    assert_eq!(response.status, StatusCode::NOT_FOUND);
 
     // Path with NUL byte -> 403 (current behavior)
     let req = request(Method::GET, "http://example.com/file.txt%00", &[]);
@@ -820,36 +804,20 @@ async fn file_matcher_php_split() {
 
     let test_cases = [
         ("/index.php", StatusCode::OK),
-        ("/index.php/somewhere", StatusCode::FORBIDDEN), // caddy-rs returns error for path below file
+        // A path below a regular file is a 404: the ENOTDIR of the open maps to fs.ErrNotExist
+        // (Caddy's mapDirOpenError), not an error and not 403.
+        ("/index.php/somewhere", StatusCode::NOT_FOUND),
         ("/missing.php", StatusCode::NOT_FOUND),
     ];
 
     for (path, expected_status) in test_cases {
         let req = request(Method::GET, &format!("http://example.com{}", path), &[]);
         let result = handler.handle(req).await;
-        // Path below file returns error (NotADirectory)
-        match path {
-            // Windows reports a path below a regular file as "path not found" (a 404 response),
-            // Unix as ENOTDIR (an error).
-            #[cfg(windows)]
-            "/index.php/somewhere" => {
-                let Outcome::Respond(response) = result.unwrap() else {
-                    panic!("expected response")
-                };
-                assert_eq!(response.status, StatusCode::NOT_FOUND);
-            }
-            #[cfg(not(windows))]
-            "/index.php/somewhere" => {
-                assert!(result.is_err(), "expected error for path below file")
-            }
-            _ => {
-                let response = result.unwrap();
-                let Outcome::Respond(response) = response else {
-                    panic!("expected response")
-                };
-                assert_eq!(response.status, expected_status, "path: {}", path);
-            }
-        }
+        let outcome = result.unwrap_or_else(|error| panic!("path {path}: handler error {error:?}"));
+        let Outcome::Respond(response) = outcome else {
+            panic!("expected response")
+        };
+        assert_eq!(response.status, expected_status, "path: {}", path);
     }
 }
 
