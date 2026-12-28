@@ -943,14 +943,7 @@ impl<S: ServiceSupervisor> ServiceBootRunner<S> {
         let exe = std::env::current_exe()
             .map_err(|error| SetupError::BootFailed(format!("cannot resolve caddy-rs: {error}")))?;
         let status = Command::new(exe)
-            .arg("run")
-            .arg("--config")
-            .arg(&config.config_path)
-            .arg("--adapter")
-            .arg("caddyfile")
-            // T-SETUP-006: the child must write where `setup --data-dir` said, not to the default.
-            .arg("--data-dir")
-            .arg(&config.data_dir)
+            .args(run_caddy_argv(config))
             .status()
             .map_err(|error| SetupError::BootFailed(error.to_string()))?;
         if !status.success() {
@@ -960,6 +953,24 @@ impl<S: ServiceSupervisor> ServiceBootRunner<S> {
         }
         Ok(())
     }
+}
+
+/// The `caddy-rs run` command line for one setup boot (T-SETUP-006).
+///
+/// Extracted from [`ServiceBootRunner::run_caddy`] so the child's arguments are provable without
+/// spawning the test binary as a server: the boot child must carry `--data-dir <data-dir>`, or it
+/// writes to its own default instead of the directory `setup` was told to use.
+fn run_caddy_argv(config: &SetupConfig) -> Vec<std::ffi::OsString> {
+    vec![
+        "run".into(),
+        "--config".into(),
+        config.config_path.as_os_str().to_owned(),
+        "--adapter".into(),
+        "caddyfile".into(),
+        // T-SETUP-006: the child must write where `setup --data-dir` said, not to the default.
+        "--data-dir".into(),
+        config.data_dir.as_os_str().to_owned(),
+    ]
 }
 
 /// Run the setup command.
@@ -1220,6 +1231,132 @@ mod t_setup_004_tests {
         assert!(ServiceBootRunner::<RecordingSupervisor>::default()
             .service
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod t_setup_006_tests {
+    //! T-SETUP-006: `--data-dir` must reach the setup boot — the generated configuration's path,
+    //! the `caddy-rs run` child and the `caddy-pm-rs` service — instead of being dropped after
+    //! building `config_path`.
+    //!
+    //! The boot child is proven through [`run_caddy_argv`] rather than by spawning `current_exe()`
+    //! (under `cargo test` that is the test binary itself), so the argv the child receives is the
+    //! same value `run_caddy` hands to `Command`.
+
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Serialises the tests that mutate `CADDY_RS_DATA_DIR`. No other test in this binary reads or
+    /// writes that variable, so a module-local lock is sufficient.
+    static DATA_DIR_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A `SetupConfig` for argv assertions only; nothing here boots or writes.
+    fn config_for(data_dir: &str) -> SetupConfig {
+        let data_dir = std::path::PathBuf::from(data_dir);
+        SetupConfig {
+            caddyfile: String::new(),
+            json: serde_json::Value::Null,
+            config_path: data_dir.join("setup").join("Caddyfile"),
+            activation_urls: Vec::new(),
+            registration_timeout: Duration::from_secs(900),
+            activation_listen: String::new(),
+            auth_method: AuthMethod::Webauthn,
+            storage: "file_system".to_string(),
+            domain: "example.com".to_string(),
+            hosts: vec!["example.com".to_string()],
+            data_dir,
+        }
+    }
+
+    /// The value following `flag` in `argv`, if present.
+    fn value_after(argv: &[std::ffi::OsString], flag: &str) -> Option<std::ffi::OsString> {
+        argv.iter()
+            .position(|arg| arg == flag)
+            .and_then(|index| argv.get(index + 1).cloned())
+    }
+
+    #[test]
+    fn the_boot_child_carries_the_config_and_the_data_dir() {
+        let config = config_for("/t-setup-006/data");
+        let argv = run_caddy_argv(&config);
+        assert_eq!(argv.first(), Some(&std::ffi::OsString::from("run")));
+        assert_eq!(
+            value_after(&argv, "--config"),
+            Some(config.config_path.as_os_str().to_owned()),
+            "the child must run the generated configuration"
+        );
+        assert_eq!(
+            value_after(&argv, "--data-dir").as_deref(),
+            Some(config.data_dir.as_os_str()),
+            "the child must write where `setup --data-dir` said, not its own default (T-SETUP-006)"
+        );
+    }
+
+    #[test]
+    fn resolve_data_dir_prefers_the_flag_over_the_environment() {
+        let _guard = lock_env();
+        let saved = set_env("/t-setup-006/env");
+        let mut args = SetupArgs::default();
+        args.domain = "example.com".to_string();
+        args.data_dir = Some(std::path::PathBuf::from("/t-setup-006/flag"));
+        assert_eq!(
+            resolve_data_dir(&args),
+            std::path::PathBuf::from("/t-setup-006/flag")
+        );
+        restore_env(saved);
+    }
+
+    #[test]
+    fn resolve_data_dir_falls_back_to_the_environment() {
+        let _guard = lock_env();
+        let saved = set_env("/t-setup-006/env");
+        let mut args = SetupArgs::default();
+        args.domain = "example.com".to_string();
+        assert_eq!(
+            resolve_data_dir(&args),
+            std::path::PathBuf::from("/t-setup-006/env")
+        );
+        restore_env(saved);
+    }
+
+    #[test]
+    fn resolve_data_dir_defaults_to_caddy_rs_in_the_cwd() {
+        let _guard = lock_env();
+        let saved = set_env("/t-setup-006/env");
+        // Remove the variable the previous test set so the documented default is what applies.
+        // SAFETY: serialised by DATA_DIR_ENV_LOCK.
+        unsafe { std::env::remove_var("CADDY_RS_DATA_DIR") };
+        let mut args = SetupArgs::default();
+        args.domain = "example.com".to_string();
+        assert_eq!(
+            resolve_data_dir(&args),
+            std::path::PathBuf::from(".caddy-rs"),
+            "the documented default applies when neither flag nor environment names a directory"
+        );
+        restore_env(saved);
+    }
+
+    fn lock_env() -> MutexGuard<'static, ()> {
+        DATA_DIR_ENV_LOCK.lock().expect("data-dir env lock")
+    }
+
+    /// Set `CADDY_RS_DATA_DIR` and return the previous value for [`restore_env`].
+    /// SAFETY: the caller holds `DATA_DIR_ENV_LOCK`.
+    fn set_env(value: &str) -> Option<std::ffi::OsString> {
+        let saved = std::env::var_os("CADDY_RS_DATA_DIR");
+        unsafe { std::env::set_var("CADDY_RS_DATA_DIR", value) };
+        saved
+    }
+
+    fn restore_env(saved: Option<std::ffi::OsString>) {
+        // SAFETY: the caller holds `DATA_DIR_ENV_LOCK` for the whole test.
+        unsafe {
+            match saved {
+                Some(value) => std::env::set_var("CADDY_RS_DATA_DIR", value),
+                None => std::env::remove_var("CADDY_RS_DATA_DIR"),
+            }
+        }
     }
 }
 
