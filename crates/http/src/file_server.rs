@@ -2222,8 +2222,11 @@ fn open_regular_unix_sync(path: &Path, root: &Path) -> std::io::Result<Opened> {
                     // A symlink loop (or an escape the kernel reports as a loop): 403.
                     Err(nix::errno::Errno::ELOOP) => return Ok(Opened::Symlink),
                     // A regular file used as a directory, or a component too long for the file
-                    // system: 404, like Caddy's `mapDirOpenError`. An escaping symlink is
-                    // reported here too on some kernels: 403 in that case, classified below.
+                    // system: 404, like Caddy's `mapDirOpenError`. An in-root symlink used as a
+                    // directory component is reported here too: 403 in that case, classified
+                    // below. An ESCAPING symlink is not reported here as ENOTDIR on the kernels
+                    // measured (7.0.14-35-rebar1-pve): RESOLVE_BENEATH answers EXDEV, which
+                    // breaks out to the component walk below and ends as ELOOP -> 403.
                     Err(nix::errno::Errno::ENOTDIR) | Err(nix::errno::Errno::ENAMETOOLONG) => {
                         return Ok(if has_symlink_component(&root_fd, relative) {
                             Opened::Symlink
@@ -2270,14 +2273,25 @@ fn open_regular_component_walk(
             // A symlink loop (or an escape the kernel reports as a loop): 403.
             Err(error) if error == nix::errno::Errno::ELOOP => return Ok(Opened::Symlink),
             // A regular file used as a directory, or a component too long for the file system:
-            // 404, like Caddy's `mapDirOpenError`. `O_NOFOLLOW` on the component itself means
-            // an escaping symlink is reported here too: 403 in that case, classified below.
+            // 404, like Caddy's `mapDirOpenError`. Intermediate components are opened with
+            // `O_NOFOLLOW`, so a symlink component (an escape, or an in-root symlink used as a
+            // directory) is reported here as ELOOP and answered 403 above; on Linux the probe
+            // below still classifies the residual cases. On other unix no symlink can reach this
+            // arm -- `O_NOFOLLOW` caught it as ELOOP, and the final component is resolved -- so
+            // the errno alone is the whole answer and 404 is correct without a probe.
             Err(nix::errno::Errno::ENOTDIR) | Err(nix::errno::Errno::ENAMETOOLONG) => {
-                return Ok(if is_symlink_component(&current, name) {
+                // The probe is `O_PATH | O_NOFOLLOW` + `fstat`, and `O_PATH` is a Linux-only
+                // flag (nix gates it to linux/android/redox/freebsd/fuchsia), so the helper --
+                // and its call -- are linux-only; the other unix platforms above need no probe.
+                #[cfg(target_os = "linux")]
+                let symlink = is_symlink_component(&current, name);
+                #[cfg(not(target_os = "linux"))]
+                let symlink = false;
+                return Ok(if symlink {
                     Opened::Symlink
                 } else {
                     Opened::NotRegular
-                })
+                });
             }
             Err(error) => return Err(std::io::Error::from(error)),
         }
@@ -2286,10 +2300,13 @@ fn open_regular_component_walk(
 }
 
 /// Whether any component of `relative` (below `root_fd`) is a symlink. `ENOTDIR`/`ENAMETOOLONG`
-/// from an open mean either "a parent is a regular file" (404, Caddy's `mapDirOpenError`) or, on
-/// some kernels, "a symlink escaped the `RESOLVE_BENEATH` root" (403); the errno alone cannot
-/// tell them apart, so the components are probed with `O_PATH | O_NOFOLLOW` to classify. A probe
-/// that cannot read a component classifies as not-a-symlink, i.e. 404.
+/// from an open mean either "a parent is a regular file" (404, Caddy's `mapDirOpenError`) or "an
+/// in-root symlink was used as a directory component" (403); the errno alone cannot tell them
+/// apart, so the components are probed with `O_PATH | O_NOFOLLOW` to classify. A probe that
+/// cannot read a component classifies as not-a-symlink, i.e. 404. An escaping symlink is NOT
+/// load-bearing here: on the kernels measured (7.0.14-35-rebar1-pve) RESOLVE_BENEATH reports
+/// EXDEV, not ENOTDIR, for an escape, so escapes never reach this probe (EXDEV breaks out of
+/// the openat2 loop to the component walk, which reports ELOOP -> 403).
 #[cfg(target_os = "linux")]
 fn has_symlink_component(root_fd: &std::os::fd::OwnedFd, relative: &Path) -> bool {
     use nix::fcntl::{openat, OFlag};
