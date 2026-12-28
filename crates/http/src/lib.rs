@@ -9,6 +9,7 @@
 pub mod acme_server;
 pub mod auth;
 pub mod auth_gateway;
+pub mod autohttps;
 pub mod body;
 pub mod csp;
 #[cfg(feature = "compression")]
@@ -41,6 +42,7 @@ pub use auth_gateway::{
     PolicyDenial, SessionIdentity, DEFAULT_AUTHORIZE_URI, DEFAULT_OP_PREFIX,
     IDENTITY_STRIP_HEADERS, METHOD_BREAK_GLASS, METHOD_FEDERATED, METHOD_LEGACY, METHOD_PASSKEY,
 };
+pub use autohttps::{https_rr_alpns, ordered_https_rr_alpn, ServerProtocols, DEFAULT_PROTOCOLS};
 pub use body::{
     Body, BodyCompletion, BodyError, BodyStatus, RequestBody, ResponseBody, ResponseBodyObserver,
     StreamingBody, StreamingResponse,
