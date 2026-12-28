@@ -58,7 +58,7 @@ pub use lifecycle::{
 pub use listen::{ListenAddr, Network};
 pub use module::{Module, ModuleKind, ModuleRegistry, ModuleRegistryBuilder, SharedModuleRegistry};
 pub use timestamp::{Timestamp, TimestampParseError};
-pub use validate::{validate_config, ValidationReport};
+pub use validate::{validate_config, validate_op_prefix, ValidationReport};
 
 /// Version reported by `caddy-rs version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

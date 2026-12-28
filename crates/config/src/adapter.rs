@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use caddy_rs_core::{AdaptedConfig, ConfigAdapter, Error as CoreError};
+use caddy_rs_core::{validate_op_prefix, AdaptedConfig, ConfigAdapter, Error as CoreError};
 use serde_json::{json, Map, Value};
 
 use crate::lexer::Position;
@@ -7673,6 +7673,14 @@ fn auth_gateway_handler(directive: &Directive, args: &[String]) -> caddy_rs_core
                             return Err(adapter_error(
                                 item.position.clone(),
                                 format!("cannot re-declare op_prefix: {value}"),
+                            ));
+                        }
+                        // T-AUTHGW-OPPREFIX-VALIDATE: reject at adapt time, not at request
+                        // time — an empty or non-boundary prefix silently mis-reserves routes.
+                        if let Err(reason) = validate_op_prefix(&value) {
+                            return Err(adapter_error(
+                                item.position.clone(),
+                                format!("auth_gateway option `op_prefix` {reason}"),
                             ));
                         }
                         op_prefix = Some(value);

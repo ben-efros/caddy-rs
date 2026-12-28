@@ -171,6 +171,41 @@ fn re_declared_scalar_option_is_rejected() {
 }
 
 #[test]
+fn empty_op_prefix_is_a_located_error() {
+    // T-AUTHGW-OPPREFIX-VALIDATE: the empty-prefix case was end-to-end reachable through the
+    // Caddyfile adapter — `op_prefix ""` adapted cleanly and the http-side `starts_with`
+    // reserved every path, silently disabling enforcement.
+    let message = adapt_error("auth_gateway {\n\t\top_prefix \"\"\n\t}");
+    assert!(
+        message.contains("auth_gateway option `op_prefix` must not be empty"),
+        "{message}"
+    );
+    assert!(message.contains("Caddyfile line "), "{message}");
+}
+
+#[test]
+fn non_boundary_op_prefix_is_a_located_error() {
+    // `/gw` without a trailing slash would also reserve the colliding site path `/gwoffice`.
+    let message = adapt_error("auth_gateway {\n\t\top_prefix /gw\n\t}");
+    assert!(
+        message.contains("auth_gateway option `op_prefix` must end with `/`"),
+        "{message}"
+    );
+    assert!(message.contains("/gwoffice"), "{message}");
+    assert!(message.contains("Caddyfile line "), "{message}");
+}
+
+#[test]
+fn relative_op_prefix_is_a_located_error() {
+    let message = adapt_error("auth_gateway {\n\t\top_prefix gw\n\t}");
+    assert!(
+        message.contains("auth_gateway option `op_prefix` must start with `/`"),
+        "{message}"
+    );
+    assert!(message.contains("Caddyfile line "), "{message}");
+}
+
+#[test]
 fn repeated_option_requires_at_least_one_argument() {
     let message = adapt_error("auth_gateway {\n\t\trequire_group\n\t}");
     assert!(
