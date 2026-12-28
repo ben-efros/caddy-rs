@@ -23,9 +23,6 @@ use uuid::Uuid;
 /// A session, stored at rest as a SHA-256 hash of the raw session ID.
 #[derive(Clone, Debug)]
 struct Session {
-    /// SHA-256 hash of the raw session ID (the at-rest identifier).
-    #[allow(dead_code)]
-    session_hash: [u8; 32],
     /// Arbitrary session data (JSON-serializable).
     data: serde_json::Value,
     /// Last access time (Unix seconds), for idle timeout.
@@ -38,12 +35,19 @@ struct Session {
 }
 
 /// Result of [`SessionManager::create`]: the raw session ID to issue to the client
-/// (as a `__Host-` cookie) plus the opaque internal handle.
+/// (as a `__Host-` cookie) plus an opaque handle.
+///
+/// The handle is **opaque metadata**: it is returned but not validated by [`get`], [`rotate`],
+/// or [`remove`], which all authorize solely by raw `session_id`. The handle is provided
+/// as a convenience for callers that may wish to correlate sessions, but it is not required
+/// for any operation.
 #[derive(Clone)]
 pub struct CreateResult {
     /// Raw session ID (256 bits, base64url-encoded) to set as the `__Host-` cookie.
     pub session_id: String,
-    /// Opaque internal handle for subsequent [`get`] / [`rotate`] calls.
+    /// Opaque handle returned by [`create`] and [`rotate`], but not validated by
+    /// [`get`], [`rotate`], or [`remove`] — these authorize solely by raw `session_id`.
+    /// The handle is provided as opaque/unused metadata for caller convenience.
     pub handle: Uuid,
 }
 
@@ -110,11 +114,9 @@ impl SessionManager {
     /// Create a new session with `data` and return the raw session ID plus an internal handle.
     ///
     /// The caller must set the `__Host-` cookie with the returned `session_id` before the
-    /// client can use it. The `handle` is used for subsequent [`get`], [`touch`], and [`rotate`]
-    /// calls.
+    /// client can use it. The `handle` is used for subsequent [`get`] and [`rotate`] calls.
     pub fn create(&self, data: serde_json::Value) -> Result<CreateResult, SessionError> {
         let session_id = Self::generate_session_id();
-        let session_hash = Self::hash_session_id(&session_id);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -122,12 +124,13 @@ impl SessionManager {
         let handle = Uuid::new_v4();
 
         let session = Session {
-            session_hash,
             data,
             last_access: now,
             created_at: now,
             auth_epoch: self.auth_epoch,
         };
+
+        let session_hash = Self::hash_session_id(&session_id);
 
         self.sessions
             .write()
@@ -188,11 +191,12 @@ impl SessionManager {
     /// Rotate the session ID (fixation defence): invalidate the old session ID and issue a new
     /// one, preserving session data and creation time.
     ///
-    /// Returns the new raw session ID (to set as a new `__Host-` cookie) and updates the
-    /// handle mapping. The old handle becomes invalid.
+    /// Returns the new raw session ID (to set as a new `__Host-` cookie) and a new handle.
     ///
-    /// Returns [`SessionError::Expired`] if the old session has passed its idle or absolute
-    /// timeout.
+    /// The old handle becomes invalid. Returns [`SessionError::Expired`] if the old session has
+    /// passed its idle or absolute timeout.
+    ///
+    /// **Note:** Authorization (`get`, `remove`) uses the raw `session_id`, not the handle.
     pub fn rotate(&self, old_session_id: &str) -> Result<(String, Uuid), SessionError> {
         let old_hash = Self::hash_session_id(old_session_id);
         let now = SystemTime::now()
@@ -235,7 +239,6 @@ impl SessionManager {
         let new_hash = Self::hash_session_id(&new_session_id);
         let new_handle = Uuid::new_v4();
         let new_session = Session {
-            session_hash: new_hash,
             data: session.data.clone(),
             last_access: now,
             created_at: session.created_at,

@@ -11,8 +11,6 @@
 
 use std::sync::Arc;
 
-use thiserror::Error;
-
 // Re-export the trait implementations so callers can use `caddy_rs_authgw::FileCredentialStore` etc.
 pub use crate::store_file::{
     FileAlertSink, FileCredentialStore, FileGroupProvider, FileSessionStore,

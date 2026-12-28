@@ -135,6 +135,7 @@ pub struct AssertionCeremony {
     counter_policy: CounterPolicy,
     require_user_verification: bool,
     require_user_presence: bool,
+    alert_sink: Option<Arc<dyn crate::store::AlertSink>>,
 }
 
 impl AssertionCeremony {
@@ -144,6 +145,9 @@ impl AssertionCeremony {
     /// `counter_policy` controls how counter regressions (possible cloned authenticators)
     /// are handled. `require_user_verification` / `require_user_presence` enforce
     /// authenticator user verification / presence policies per policy.
+    /// 
+    /// `alert_sink` optional hook for alert events (e.g., counter regressions). If `None`,
+    /// events are logged via `eprintln!` as before.
     pub fn new(
         rp_id: &str,
         rp_origin: &Url,
@@ -151,6 +155,7 @@ impl AssertionCeremony {
         counter_policy: CounterPolicy,
         require_user_verification: bool,
         require_user_presence: bool,
+        alert_sink: Option<Arc<dyn crate::store::AlertSink>>,
     ) -> Result<Self, AssertionError> {
         Self::with_ttl(
             rp_id,
@@ -160,6 +165,7 @@ impl AssertionCeremony {
             require_user_verification,
             require_user_presence,
             Duration::from_secs(5 * 60),
+            alert_sink,
         )
     }
 
@@ -172,6 +178,7 @@ impl AssertionCeremony {
         require_user_verification: bool,
         require_user_presence: bool,
         ttl: Duration,
+        alert_sink: Option<Arc<dyn crate::store::AlertSink>>,
     ) -> Result<Self, AssertionError> {
         let webauthn = Webauthn::new(rp_id, "caddy-rs", rp_origin.as_str());
 
@@ -184,6 +191,7 @@ impl AssertionCeremony {
             counter_policy,
             require_user_verification,
             require_user_presence,
+            alert_sink,
         })
     }
 
@@ -357,9 +365,11 @@ impl AssertionCeremony {
                             });
                         }
                         CounterPolicy::Warn => {
-                            eprintln!(
-                                "WARN: counter regression for credential {}: previous={}, current={} (possible cloned authenticator)",
-                                cred_id_b64, previous_counter, new_counter
+                            self.emit_warn(
+                                &format!(
+                                    "WARN: counter regression for credential {}: possible cloned authenticator",
+                                    cred_id_b64
+                                )
                             );
                             // Persist max(counter) to avoid rolling the baseline backward.
                             previous_counter
@@ -371,9 +381,11 @@ impl AssertionCeremony {
                     // indeterminate, accept with warn-only. Otherwise, this is unusual but
                     // not necessarily an attack (authenticator may not increment counter).
                     if previous_counter == 0 && new_counter == 0 {
-                        eprintln!(
-                            "WARN: counter is 0 for both previous and current for credential {} (synced authenticator, counter indeterminate)",
-                            cred_id_b64
+                        self.emit_warn(
+                            &format!(
+                                "WARN: counter is 0 for both previous and current for credential {} (synced authenticator, counter indeterminate)",
+                                cred_id_b64
+                            )
                         );
                     }
                     previous_counter
@@ -453,9 +465,11 @@ impl AssertionCeremony {
                     });
                 }
                 CounterPolicy::Warn => {
-                    eprintln!(
-                        "WARN: counter regression for credential {}: previous={}, current={} (possible cloned authenticator)",
-                        cred_id, previous_counter, new_counter
+                    self.emit_warn(
+                        &format!(
+                            "WARN: counter regression for credential {}: previous={}, current={} (possible cloned authenticator)",
+                            cred_id, previous_counter, new_counter
+                        )
                     );
                     return Ok(());
                 }
@@ -463,6 +477,15 @@ impl AssertionCeremony {
         }
 
         Ok(())
+    }
+
+    /// Emit a warning alert through the configured alert sink, or fall back to `eprintln!`.
+    fn emit_warn(&self, message: &str) {
+        if let Some(sink) = self.alert_sink.as_ref() {
+            let _ = sink.emit("warn", message);
+        } else {
+            eprintln!("{message}");
+        }
     }
 
     /// Revoke a credential by its credential ID. Removes it from the credential store so

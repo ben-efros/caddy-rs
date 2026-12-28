@@ -473,6 +473,12 @@ fn now_unix() -> u64 {
 /// opened, so the read is refused rather than trusted. The mode is read from the opened
 /// descriptor (fstat), not from the path before the open: a `stat`-then-`open` check could be
 /// raced by a `chmod` between the two.
+///
+/// **Note:** This check only protects against symlinks at the final path component. It does not
+/// protect against an attacker creating a symlink in a parent directory of the keyring that
+/// redirects key file I/O. Parent-directory symlink resistance is the operator's
+/// responsibility (mirroring the `caddy-rs-authn` precedent). Ensure the keyring directory
+/// tree is administered securely.
 #[cfg(unix)]
 fn open_key_file(path: &Path) -> KeyringResult<Option<std::fs::File>> {
     use std::os::unix::fs::MetadataExt as _;
@@ -905,7 +911,8 @@ pub trait SignerKeyring: Send + Sync {
     /// The active signing key.
     fn active(&self) -> KeyringResult<SigningKey>;
 
-    /// Every key the JWKS publishes — active plus retiring — in creation order.
+    /// Every key the JWKS publishes — active plus retiring — sorted by `(created_unix, kid)`
+    /// (creation order with `kid` as tiebreaker for keys created in the same second).
     fn published(&self) -> KeyringResult<Vec<SigningKey>>;
 
     /// RFC 7517 JWKS: the public JWK maps of the active and retiring keys, active last.
@@ -1012,7 +1019,7 @@ impl FileSignerKeyring {
         let kid = random_kid()?;
         let private = generate_private(self.default_alg)?;
         let path = self.dir.join(format!("{kid}.json"));
-        let own_kid = kid.clone();
+        let _own_kid = kid.clone();
         let document = serialize_key_file(&SigningKey::from_material(
             kid,
             self.default_alg,
@@ -1023,7 +1030,7 @@ impl FileSignerKeyring {
         install_key_file(&path, &document)?;
         // Adopt whatever is on disk now: if a racing first-start won the install, this process
         // returns the winner's key.
-        self.adopt_installed(&own_kid)?;
+        self.adopt_installed(&_own_kid)?;
         Ok(())
     }
 
