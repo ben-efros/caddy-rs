@@ -56,6 +56,7 @@ use http::StatusCode;
 use caddy_rs_authgw::csrf::SESSION_COOKIE_NAME;
 use caddy_rs_authgw::session::SessionManager;
 use caddy_rs_core::duration::parse_caddy_duration_string;
+use caddy_rs_core::validate::validate_op_prefix;
 
 use crate::types::{Error, Handler, Outcome, Request, Response};
 
@@ -547,7 +548,18 @@ impl AuthGatewayHandler {
         };
         let op_prefix = match object.get("op_prefix") {
             None | Some(serde_json::Value::Null) => DEFAULT_OP_PREFIX.to_string(),
-            Some(serde_json::Value::String(prefix)) => prefix.clone(),
+            Some(serde_json::Value::String(prefix)) => {
+                // T-AUTHGW-OPPREFIX-VALIDATE: `starts_with` decides the reserved-path
+                // boundary, so an empty or non-boundary prefix must fail at parse time,
+                // not silently reserve every path at request time.
+                if let Err(reason) = validate_op_prefix(prefix) {
+                    return Err(gateway_invalid(
+                        format!("{path}.op_prefix"),
+                        format!("auth_gateway field `op_prefix` {reason}"),
+                    ));
+                }
+                prefix.clone()
+            }
             Some(other) => {
                 return Err(gateway_invalid(
                     format!("{path}.op_prefix"),
@@ -1141,6 +1153,78 @@ mod tests {
         assert_eq!(
             duration.config().policy.max_age,
             Some(Duration::from_secs(5400))
+        );
+    }
+
+    #[test]
+    fn from_json_op_prefix_accepts_boundary_safe_values() {
+        // T-AUTHGW-OPPREFIX-VALIDATE: a bare `/` reserves the whole site (an operator
+        // writing `/` means exactly that); trailing-slash prefixes match whole segments.
+        for prefix in ["/", "/.authgw/", "/gw/"] {
+            let handler = from_json(
+                serde_json::json!({"handler": "auth_gateway", "op_prefix": prefix}),
+                false,
+            )
+            .unwrap_or_else(|error| panic!("{prefix:?} must parse: {error:?}"));
+            assert_eq!(handler.config().op_prefix, prefix);
+            assert!(handler.config().is_reserved(&format!("{prefix}authorize")));
+        }
+    }
+
+    #[test]
+    fn from_json_empty_op_prefix_is_a_located_error() {
+        // An empty prefix is a prefix of every path: without this rejection every route
+        // would be reserved and enforcement would silently disable.
+        let error = from_json(
+            serde_json::json!({"handler": "auth_gateway", "op_prefix": ""}),
+            false,
+        )
+        .expect_err("empty op_prefix rejected");
+        let (path, message) = invalid_parts(error);
+        assert_eq!(path, format!("{ROUTE_PATH}.op_prefix"));
+        assert!(
+            message.starts_with("auth_gateway field `op_prefix` must not be empty"),
+            "{message}"
+        );
+        assert!(
+            message.contains("enforcement would silently disable"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn from_json_non_boundary_op_prefix_is_a_located_error() {
+        // `/gw` also reserves `/gwoffice`: the colliding-prefix case from the retroactive
+        // review of T-AUTHGW-013-IMPL.
+        let error = from_json(
+            serde_json::json!({"handler": "auth_gateway", "op_prefix": "/gw"}),
+            false,
+        )
+        .expect_err("non-boundary op_prefix rejected");
+        let (path, message) = invalid_parts(error);
+        assert_eq!(path, format!("{ROUTE_PATH}.op_prefix"));
+        assert!(
+            message.contains("auth_gateway field `op_prefix` must end with `/`"),
+            "{message}"
+        );
+        assert!(
+            message.contains("sibling paths such as `/gwoffice`"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn from_json_relative_op_prefix_is_a_located_error() {
+        let error = from_json(
+            serde_json::json!({"handler": "auth_gateway", "op_prefix": "gw"}),
+            false,
+        )
+        .expect_err("relative op_prefix rejected");
+        let (path, message) = invalid_parts(error);
+        assert_eq!(path, format!("{ROUTE_PATH}.op_prefix"));
+        assert!(
+            message.contains("auth_gateway field `op_prefix` must start with `/`"),
+            "{message}"
         );
     }
 

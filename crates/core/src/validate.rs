@@ -684,6 +684,46 @@ pub fn validate_unix_socket_path(path: &str, located: impl Into<String>) -> Resu
     Ok(())
 }
 
+/// Validate one `auth_gateway` `op_prefix` value at parse time (T-AUTHGW-OPPREFIX-VALIDATE).
+///
+/// `op_prefix` is the reserved path prefix for the gateway's OP/sign-in surface: a request path
+/// that equals the prefix or starts with it is treated as gateway-owned, and every other path is
+/// redirected to the sign-in flow. That matching is a plain `starts_with`, so the prefix decides
+/// the boundary between the gateway surface and the rest of the site by substring alone. Three
+/// rules keep that decision honest:
+///
+/// - **non-empty** — an empty prefix is a prefix of every path, so every route would match as
+///   reserved and enforcement would silently disable;
+/// - **leading `/`** — the prefix names an absolute path on the site;
+/// - **trailing `/`** — matching is per segment, not per byte: a prefix of `/gw` also reserves
+///   `/gwoffice`, so the prefix must end with `/`. A bare `/` is accepted: it reserves the whole
+///   site, which is what an operator writing `/` means.
+///
+/// Returns `Err` with a reason phrase that completes the located field name the caller already
+/// has — for example `` `auth_gateway` field `op_prefix` <reason> `` or `` `auth_gateway`
+/// option `op_prefix` <reason> ``.
+pub fn validate_op_prefix(prefix: &str) -> std::result::Result<(), String> {
+    if prefix.is_empty() {
+        return Err(
+            "must not be empty: an empty prefix is a prefix of every path, so every route would \
+             match as reserved and enforcement would silently disable"
+                .to_string(),
+        );
+    }
+    if !prefix.starts_with('/') {
+        return Err(format!(
+            "must start with `/`: got {prefix:?}, but the prefix names an absolute site path"
+        ));
+    }
+    if !prefix.ends_with('/') {
+        return Err(format!(
+            "must end with `/` so reserved paths match whole segments: `{prefix}` would also \
+             reserve sibling paths such as `{prefix}office`"
+        ));
+    }
+    Ok(())
+}
+
 /// Validate one server's `listener_wrappers` list.
 ///
 /// Wrapper modules must be registered (only `proxy_protocol` and the implicit `tls` marker are
@@ -1873,6 +1913,17 @@ impl Validator<'_> {
                         format!("auth_gateway field `{key}` must be a string"),
                     ));
                 }
+            }
+        }
+        // T-AUTHGW-OPPREFIX-VALIDATE: `op_prefix` decides the reserved-path boundary by
+        // `starts_with`, so an empty or non-boundary prefix silently mis-reserves routes; the
+        // string loop above has already ruled out every non-string value.
+        if let Some(Value::String(prefix)) = handler.get("op_prefix") {
+            if let Err(reason) = validate_op_prefix(prefix) {
+                return Err(Error::invalid(
+                    format!("{path}.op_prefix"),
+                    format!("auth_gateway field `op_prefix` {reason}"),
+                ));
             }
         }
         for key in ["inject_jwt", "allow_break_glass"] {
@@ -4605,6 +4656,58 @@ mod tests {
         let message = admin_listen_error("unix//run/caddy\0-admin.sock");
         assert!(message.contains("admin.listen"), "{message}");
         assert!(message.contains("null byte"), "{message}");
+    }
+    // -- T-AUTHGW-OPPREFIX-VALIDATE -------------------------------------------
+
+    #[test]
+    fn validate_op_prefix_accepts_boundary_safe_prefixes() {
+        for prefix in ["/", "/.authgw/", "/gw/"] {
+            validate_op_prefix(prefix)
+                .unwrap_or_else(|reason| panic!("{prefix:?} must be accepted: {reason}"));
+        }
+    }
+
+    #[test]
+    fn validate_op_prefix_rejects_empty_prefix() {
+        let reason = validate_op_prefix("").expect_err("empty prefix must be rejected");
+        assert!(reason.starts_with("must not be empty"), "{reason}");
+    }
+
+    #[test]
+    fn validate_op_prefix_rejects_relative_prefix() {
+        let reason = validate_op_prefix("gw").expect_err("relative prefix must be rejected");
+        assert!(reason.contains("must start with `/`"), "{reason}");
+        assert!(reason.contains("\"gw\""), "{reason}");
+    }
+
+    #[test]
+    fn validate_op_prefix_rejects_non_boundary_prefix() {
+        // `/gw` also reserves `/gwoffice`: the colliding-prefix case from the retroactive
+        // review of T-AUTHGW-013-IMPL.
+        let reason = validate_op_prefix("/gw").expect_err("`/gw` must be rejected");
+        assert!(reason.contains("must end with `/`"), "{reason}");
+        assert!(reason.contains("`/gw`"), "{reason}");
+        assert!(reason.contains("`/gwoffice`"), "{reason}");
+    }
+
+    #[test]
+    fn validator_rejects_empty_op_prefix_with_located_error() {
+        let config = minimal_http_config(
+            serde_json::json!({
+                "handler": "auth_gateway",
+                "authorize_uri": "/.authgw/authorize",
+                "op_prefix": ""
+            }),
+            Some(serde_json::json!({"host": ["example.com"]})),
+        );
+        let error = validate_config(&config, &registry())
+            .expect_err("empty op_prefix must fail validation");
+        let message = error.to_string();
+        assert!(
+            message.contains("routes[0].handle[0].op_prefix"),
+            "{message}"
+        );
+        assert!(message.contains("must not be empty"), "{message}");
     }
 }
 
