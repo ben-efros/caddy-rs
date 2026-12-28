@@ -1312,11 +1312,17 @@ async fn path_contains_symlink(path: &Path, root: &Path) -> Result<bool> {
             }
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
-                    || is_invalid_name_error(&error) =>
+                    || is_invalid_name_error(&error)
+                    || is_unwalkable_name_error(&error) =>
             {
                 // The path (or a parent) does not exist, or (Windows) the name cannot exist at
                 // all, so it cannot be a link; keep checking ancestors. The open that follows
-                // reports the invalid name as a 400.
+                // reports the invalid name as a 400. `ENOTDIR` (a parent is a regular file —
+                // the path is a file used as a directory) and `ENAMETOOLONG` (a component is
+                // too long for the file system) mean the same: the walk up still finds any
+                // symlink among the ancestors, and the open that follows answers 404 (Caddy's
+                // `mapDirOpenError` maps `ENOTDIR` to `fs.ErrNotExist`; tower-http's ServeDir
+                // falls back on a path it cannot validate).
             }
             Err(error) => return Err(Error::Io(error)),
         }
@@ -2099,6 +2105,25 @@ fn is_invalid_name_error(error: &std::io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(123))
 }
 
+/// Whether `error` says the path cannot be walked to at all: `ENOTDIR`, a component of the path
+/// is a regular file (the path is a file used as a directory), or `ENAMETOOLONG`, a component is
+/// too long for the file system. Caddy's `mapDirOpenError` (staticfiles.go, after
+/// golang/go#18984) maps `ENOTDIR` to `fs.ErrNotExist`; the file server answers 404 for both.
+fn is_unwalkable_name_error(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTDIR) | Some(libc::ENAMETOOLONG)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 fn forbidden() -> Outcome {
     Outcome::Respond(Response::text(StatusCode::FORBIDDEN, "403 Forbidden"))
 }
@@ -2109,7 +2134,10 @@ enum Opened {
     Regular(fs::File, std::fs::Metadata),
     /// A directory, opened and fstat'd.
     Directory(std::fs::Metadata),
-    /// The path is not a regular file (directory, FIFO, device, socket): never opened.
+    /// The path is not a regular file (directory, FIFO, device, socket): never opened. Also a
+    /// regular file used as a directory or a component too long for the file system: the
+    /// `ENOTDIR`/`ENAMETOOLONG` of the open is mapped here, and Caddy's `mapDirOpenError`
+    /// answers the same condition with `fs.ErrNotExist` (404).
     NotRegular,
     /// The final component is a symlink that cannot be safely opened (loop, or escapes root):
     /// refuse with 403. Symlinks whose resolved targets stay within `root` are opened normally.
@@ -2191,11 +2219,20 @@ fn open_regular_unix_sync(path: &Path, root: &Path) -> std::io::Result<Opened> {
                     Ok(fd) => return finish_opened(std::fs::File::from(fd)),
                     Err(nix::errno::Errno::ENOSYS) | Err(nix::errno::Errno::EPERM) => break,
                     Err(nix::errno::Errno::EAGAIN) | Err(nix::errno::Errno::EINTR) => continue,
-                    Err(error)
-                        if error == nix::errno::Errno::ELOOP
-                            || error == nix::errno::Errno::ENOTDIR =>
-                    {
-                        return Ok(Opened::Symlink);
+                    // A symlink loop (or an escape the kernel reports as a loop): 403.
+                    Err(nix::errno::Errno::ELOOP) => return Ok(Opened::Symlink),
+                    // A regular file used as a directory, or a component too long for the file
+                    // system: 404, like Caddy's `mapDirOpenError`. An in-root symlink used as a
+                    // directory component is reported here too: 403 in that case, classified
+                    // below. An ESCAPING symlink is not reported here as ENOTDIR on the kernels
+                    // measured (7.0.14-35-rebar1-pve): RESOLVE_BENEATH answers EXDEV, which
+                    // breaks out to the component walk below and ends as ELOOP -> 403.
+                    Err(nix::errno::Errno::ENOTDIR) | Err(nix::errno::Errno::ENAMETOOLONG) => {
+                        return Ok(if has_symlink_component(&root_fd, relative) {
+                            Opened::Symlink
+                        } else {
+                            Opened::NotRegular
+                        })
                     }
                     Err(nix::errno::Errno::EXDEV) => break,
                     Err(error) => return Err(std::io::Error::from(error)),
@@ -2233,15 +2270,98 @@ fn open_regular_component_walk(
         };
         match openat(&current, name, flags, Mode::empty()) {
             Ok(fd) => current = fd,
-            Err(error)
-                if error == nix::errno::Errno::ELOOP || error == nix::errno::Errno::ENOTDIR =>
-            {
-                return Ok(Opened::Symlink);
+            // A symlink loop (or an escape the kernel reports as a loop): 403.
+            Err(error) if error == nix::errno::Errno::ELOOP => return Ok(Opened::Symlink),
+            // A regular file used as a directory, or a component too long for the file system:
+            // 404, like Caddy's `mapDirOpenError`. Intermediate components are opened with
+            // `O_NOFOLLOW`, so a symlink component (an escape, or an in-root symlink used as a
+            // directory) is reported here as ELOOP and answered 403 above; on Linux the probe
+            // below still classifies the residual cases. On other unix no symlink can reach this
+            // arm -- `O_NOFOLLOW` caught it as ELOOP, and the final component is resolved -- so
+            // the errno alone is the whole answer and 404 is correct without a probe.
+            Err(nix::errno::Errno::ENOTDIR) | Err(nix::errno::Errno::ENAMETOOLONG) => {
+                // The probe is `O_PATH | O_NOFOLLOW` + `fstat`, and `O_PATH` is a Linux-only
+                // flag (nix gates it to linux/android/redox/freebsd/fuchsia), so the helper --
+                // and its call -- are linux-only; the other unix platforms above need no probe.
+                #[cfg(target_os = "linux")]
+                let symlink = is_symlink_component(&current, name);
+                #[cfg(not(target_os = "linux"))]
+                let symlink = false;
+                return Ok(if symlink {
+                    Opened::Symlink
+                } else {
+                    Opened::NotRegular
+                });
             }
             Err(error) => return Err(std::io::Error::from(error)),
         }
     }
     finish_opened(std::fs::File::from(current))
+}
+
+/// Whether any component of `relative` (below `root_fd`) is a symlink. `ENOTDIR`/`ENAMETOOLONG`
+/// from an open mean either "a parent is a regular file" (404, Caddy's `mapDirOpenError`) or "an
+/// in-root symlink was used as a directory component" (403); the errno alone cannot tell them
+/// apart, so the components are probed with `O_PATH | O_NOFOLLOW` to classify. A probe that
+/// cannot read a component classifies as not-a-symlink, i.e. 404. An escaping symlink is NOT
+/// load-bearing here: on the kernels measured (7.0.14-35-rebar1-pve) RESOLVE_BENEATH reports
+/// EXDEV, not ENOTDIR, for an escape, so escapes never reach this probe (EXDEV breaks out of
+/// the openat2 loop to the component walk, which reports ELOOP -> 403).
+#[cfg(target_os = "linux")]
+fn has_symlink_component(root_fd: &std::os::fd::OwnedFd, relative: &Path) -> bool {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::{fstat, Mode};
+
+    let mut current: std::os::fd::OwnedFd = match root_fd.try_clone() {
+        Ok(fd) => fd,
+        Err(_) => return false,
+    };
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        let fd = match openat(
+            &current,
+            Path::new(name),
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(_) => return false,
+        };
+        let is_link = match fstat(&fd) {
+            Ok(stat) => stat.st_mode & libc::S_IFMT == libc::S_IFLNK as libc::mode_t,
+            Err(_) => false,
+        };
+        if is_link {
+            return true;
+        }
+        current = fd;
+    }
+    false
+}
+
+/// Whether the component `name` below the directory `current` is a symlink: the same
+/// classification as [`has_symlink_component`], for the component walk that already knows which
+/// component failed.
+#[cfg(target_os = "linux")]
+fn is_symlink_component(current: &std::os::fd::OwnedFd, name: &std::ffi::OsStr) -> bool {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::{fstat, Mode};
+
+    let fd = match openat(
+        current,
+        Path::new(name),
+        OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(_) => return false,
+    };
+    match fstat(&fd) {
+        Ok(stat) => stat.st_mode & libc::S_IFMT == libc::S_IFLNK as libc::mode_t,
+        Err(_) => false,
+    }
 }
 
 #[cfg(unix)]
@@ -4891,6 +5011,42 @@ mod tests {
             StatusCode::NOT_FOUND,
             "a dangling symlink must 404 like Caddy, not 403 at the containment gate"
         );
+    }
+
+    /// A regular file used as a directory (`/index.html/some_file`) is 404, never a server
+    /// error: Caddy's `mapDirOpenError` (staticfiles.go, after golang/go#18984) maps the
+    /// `ENOTDIR` of the open to `fs.ErrNotExist`, and tower-http's ServeDir answers 404 as
+    /// well (`not_found_when_not_a_directory`). The containment gate must not propagate the
+    /// `ENOTDIR` of its own `symlink_metadata` probe either.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn regular_file_used_as_directory_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), b"root index").unwrap();
+        let handler = handler(dir.path()).await;
+        for path in ["/index.html/some_file", "/index.html/x/y/z"] {
+            let response = respond(&handler, make_request(Method::GET, path)).await;
+            assert_eq!(
+                response.status,
+                StatusCode::NOT_FOUND,
+                "{path}: a file used as a directory must 404, not fail the request"
+            );
+        }
+        // The same answer through the descriptor-relative component walk used when openat2 is
+        // unavailable.
+        #[cfg(target_os = "linux")]
+        {
+            FORCE_OPEN_FALLBACK.store(true, std::sync::atomic::Ordering::SeqCst);
+            for path in ["/index.html/some_file", "/index.html/x/y/z"] {
+                let response = respond(&handler, make_request(Method::GET, path)).await;
+                assert_eq!(
+                    response.status,
+                    StatusCode::NOT_FOUND,
+                    "{path} (fallback walk): a file used as a directory must 404"
+                );
+            }
+            FORCE_OPEN_FALLBACK.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     #[cfg(unix)]
