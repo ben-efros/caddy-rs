@@ -361,6 +361,54 @@ fn run_uses_boot_seam_without_binding_ports() {
     let config = config.as_ref().expect("boot runner received the config");
     assert!(config.caddyfile.contains("temporary activation layer"));
     assert_eq!(config.activation_urls.len(), 1);
+    // T-SETUP-006: `--data-dir` must reach the boot configuration, not just the argument parse.
+    assert_eq!(
+        config.data_dir,
+        std::path::PathBuf::from(temp.path()),
+        "the boot config carries the requested data directory"
+    );
+    assert_eq!(
+        config.config_path,
+        temp.path().join("setup").join("Caddyfile"),
+        "the generated Caddyfile lives under the requested data directory"
+    );
     // No-op runner: the Caddyfile was not written and no listener was started.
     assert!(!config.config_path.exists());
+}
+
+#[test]
+fn run_defaults_the_data_dir_when_the_flag_is_absent() {
+    // T-SETUP-006, second half: with no `--data-dir` and no `CADDY_RS_DATA_DIR`, the documented
+    // default `./.caddy-rs` applies. The variable is cleared under a lock and restored, because
+    // this binary's tests run in parallel threads.
+    use std::sync::{Mutex, MutexGuard};
+    static DATA_DIR_ENV_LOCK: Mutex<()> = Mutex::new(());
+    fn lock() -> MutexGuard<'static, ()> {
+        DATA_DIR_ENV_LOCK.lock().expect("data-dir env lock")
+    }
+    let _guard = lock();
+    let saved = std::env::var_os("CADDY_RS_DATA_DIR");
+    // SAFETY: serialised by DATA_DIR_ENV_LOCK.
+    unsafe { std::env::remove_var("CADDY_RS_DATA_DIR") };
+
+    let args = args_with("example.com");
+    let runner = NoopRunner {
+        booted: RefCell::new(None),
+    };
+    run_with_runner(args, &runner).expect("no-op boot succeeds");
+    let config = runner.booted.borrow();
+    let config = config.as_ref().expect("boot runner received the config");
+    assert_eq!(config.data_dir, std::path::PathBuf::from(".caddy-rs"));
+    assert_eq!(
+        config.config_path,
+        std::path::Path::new(".caddy-rs/setup/Caddyfile")
+    );
+
+    // SAFETY: still under the lock.
+    unsafe {
+        match saved {
+            Some(value) => std::env::set_var("CADDY_RS_DATA_DIR", value),
+            None => std::env::remove_var("CADDY_RS_DATA_DIR"),
+        }
+    }
 }
