@@ -78,8 +78,7 @@ fn spawn_paced_body(
 /// the directive name appears *after* the "not supported by this build" marker, not before.
 fn assert_timeouts_directive_gap() {
     for caddyfile in [TIMEOUTS_TOKEN_CADDYFILE, TIMEOUTS_BLOCK_CADDYFILE] {
-        let error = adapt(caddyfile)
-            .expect_err("`timeouts` is not implemented by this build yet");
+        let error = adapt(caddyfile).expect_err("`timeouts` is not implemented by this build yet");
         let message = error.to_string();
         assert_eq!(error.code(), "config.unsupported", "{message}");
         assert!(
@@ -130,9 +129,8 @@ async fn timeouts_hard_deadline_cuts_a_trickle_body() {
     const CHUNK_COUNT: usize = 8;
 
     let start = Instant::now();
-    let body =
-        StreamingBody::from_chunks(spawn_paced_body(CHUNK_SIZE, CHUNK_COUNT, DELAY))
-            .with_min_rate(u64::MAX, WINDOW, start);
+    let body = StreamingBody::from_chunks(spawn_paced_body(CHUNK_SIZE, CHUNK_COUNT, DELAY))
+        .with_min_rate(u64::MAX, WINDOW, start);
 
     let error = body
         .into_bytes()
@@ -143,7 +141,11 @@ async fn timeouts_hard_deadline_cuts_a_trickle_body() {
             min_rate,
             transferred,
         } => {
-            assert_eq!(min_rate, u64::MAX, "credit must be zero for the hard-deadline mode");
+            assert_eq!(
+                min_rate,
+                u64::MAX,
+                "credit must be zero for the hard-deadline mode"
+            );
             assert!(
                 transferred <= (CHUNK_SIZE * CHUNK_COUNT) as u64,
                 "transferred {transferred} must not exceed the trickle size"

@@ -36,8 +36,8 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use caddy_rs_tls::{
-    certificate_chain_from_pem, load_ca_pool_source,CaPoolContext, Error, FileLoader, FolderLoader,
-    LeafCertificateLoader, PemLoader,
+    certificate_chain_from_pem, load_ca_pool_source, CaPoolContext, Error, FileLoader,
+    FolderLoader, LeafCertificateLoader, PemLoader,
 };
 use rustls::pki_types::CertificateDer;
 use serde_json::{json, Value};
@@ -121,11 +121,18 @@ fn inline_ca_pool_unmarshal() {
     );
 
     // "single cert"
-    let one = load(&json!({"provider": "inline", "trusted_ca_certs": [test_der_1_b64()]}), &ctx);
+    let one = load(
+        &json!({"provider": "inline", "trusted_ca_certs": [test_der_1_b64()]}),
+        &ctx,
+    );
     assert_eq!(one.len(), 1);
     assert_eq!(
         one[0],
-        CertificateDer::from(base64::engine::general_purpose::STANDARD.decode(TEST_DER_1).unwrap())
+        CertificateDer::from(
+            base64::engine::general_purpose::STANDARD
+                .decode(TEST_DER_1)
+                .unwrap()
+        )
     );
 
     // "multiple certs in one line" and "multiple certs in multiple lines" both collapse to a
@@ -197,7 +204,10 @@ fn pki_root_ca_pool_unmarshal() {
     assert!(error.to_string().contains("authority"), "{error}");
 
     // "single authority as arguments in-line" / "single authority in block"
-    let one = load(&json!({"provider": "pki_root", "authority": ["ca_1"]}), &ctx);
+    let one = load(
+        &json!({"provider": "pki_root", "authority": ["ca_1"]}),
+        &ctx,
+    );
     assert_eq!(one.len(), 1);
     assert_eq!(one[0], certificate_chain_from_pem(EXAMPLE_PEM).unwrap()[0]);
 
@@ -272,7 +282,10 @@ fn storage_ca_pool_unmarshal() {
     let ctx = storage_ctx(dir.path());
 
     // "providing single storage key inline"
-    let one = load(&json!({"provider": "storage", "pem_keys": ["key-1.pem"]}), &ctx);
+    let one = load(
+        &json!({"provider": "storage", "pem_keys": ["key-1.pem"]}),
+        &ctx,
+    );
     assert_eq!(one.len(), 1);
 
     // "providing multiple storage keys inline" / "providing keys inside block"
@@ -301,7 +314,10 @@ fn storage_ca_pool_unmarshal() {
     // plumbing that becomes `StorageRaw`; here it is the `storage_root` on the context, already
     // exercised by every case above.
     let no_root = default_ctx();
-    let error = load_err(&json!({"provider": "storage", "pem_keys": ["key-1.pem"]}), &no_root);
+    let error = load_err(
+        &json!({"provider": "storage", "pem_keys": ["key-1.pem"]}),
+        &no_root,
+    );
     assert!(
         error.to_string().contains("file_system storage root"),
         "{error}"
@@ -408,10 +424,7 @@ fn combined_ca_pool_unmarshal_and_provision() {
     // "arguments on same line as module name produces error" — DIV: Caddyfile parse-level; the
     // JSON equivalent is a missing `sources` array.
     let error = load_err(&json!({"provider": "combined"}), &ctx);
-    assert!(
-        error.to_string().contains("sources"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("sources"), "{error}");
 
     // "single source - inline with config" + TestCombinedCAPoolProvisionWithInlineSucceeds.
     let inline = json!({"provider": "inline", "trusted_ca_certs": [test_der_1_b64()]});
@@ -430,8 +443,7 @@ fn combined_ca_pool_unmarshal_and_provision() {
         error.to_string().contains("combined") || error.to_string().contains("SystemCAPool"),
         "{error}"
     );
-    let combined_system_inline =
-        json!({"provider": "combined", "sources": [system, inline]});
+    let combined_system_inline = json!({"provider": "combined", "sources": [system, inline]});
     let error = load_err(&combined_system_inline, &ctx);
     assert!(
         error.to_string().contains("combined") || error.to_string().contains("SystemCAPool"),
@@ -501,9 +513,7 @@ fn leaf_file_loader() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_pem(dir.path(), "leafcert.pem", LEAF_CERT_PEM);
 
-    let loader = FileLoader {
-        files: vec![path],
-    };
+    let loader = FileLoader { files: vec![path] };
     let out = loader.load_leaf_certificates().expect("file loader loads");
     assert_eq!(out.len(), 1, "exactly one leaf certificate");
     let expected = certificate_chain_from_pem(LEAF_CERT_PEM).unwrap();
@@ -519,7 +529,9 @@ fn leaf_folder_loader() {
     let loader = FolderLoader {
         folders: vec![dir.path().to_path_buf()],
     };
-    let out = loader.load_leaf_certificates().expect("folder loader loads");
+    let out = loader
+        .load_leaf_certificates()
+        .expect("folder loader loads");
     assert_eq!(out.len(), 1, "exactly one leaf certificate");
     let expected = certificate_chain_from_pem(LEAF_CERT_PEM).unwrap();
     assert_eq!(out[0], expected[0], "loaded DER matches the file PEM");

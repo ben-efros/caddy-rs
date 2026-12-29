@@ -37,9 +37,7 @@
 //!   * Test_tracersProvider_buildOptsOnlyOnCreate             -> #[ignore]
 //!   * Test_tracersProvider_buildOptsError                    -> #[ignore]
 
-use caddy_rs_admin::{
-    TracingConfig, DEFAULT_TRACING_SPAN_NAME, TRACING_HANDLER_CONFIG_PATH,
-};
+use caddy_rs_admin::{TracingConfig, DEFAULT_TRACING_SPAN_NAME, TRACING_HANDLER_CONFIG_PATH};
 use caddy_rs_config::adapt;
 use serde_json::json;
 
@@ -68,11 +66,17 @@ fn tracing_json_configuration() {
     assert_eq!(config.span, "test-span");
     assert_eq!(config.span_attributes.len(), 3);
     assert_eq!(
-        config.span_attributes.get("service.name").map(String::as_str),
+        config
+            .span_attributes
+            .get("service.name")
+            .map(String::as_str),
         Some("test-service")
     );
     assert_eq!(
-        config.span_attributes.get("service.version").map(String::as_str),
+        config
+            .span_attributes
+            .get("service.version")
+            .map(String::as_str),
         Some("1.0.0")
     );
     assert_eq!(
@@ -110,7 +114,8 @@ fn tracing_json_defaults_and_handler_discriminator() {
     assert_eq!(TracingConfig::default(), config);
 
     // Explicit span wins.
-    let config = TracingConfig::from_json(&json!({"handler": "tracing", "span": "my-span"})).unwrap();
+    let config =
+        TracingConfig::from_json(&json!({"handler": "tracing", "span": "my-span"})).unwrap();
     assert_eq!(config.span, "my-span");
 }
 
@@ -128,7 +133,9 @@ fn tracing_json_strict_unknown_field_and_type_errors() {
         .expect_err("unknown field must fail");
     assert_eq!(error.path(), "http.handlers.tracing.sample_rate");
     assert!(
-        error.message().contains("unknown tracing field `sample_rate`"),
+        error
+            .message()
+            .contains("unknown tracing field `sample_rate`"),
         "{error}"
     );
 
@@ -137,7 +144,9 @@ fn tracing_json_strict_unknown_field_and_type_errors() {
         .expect_err("wrong handler name must fail");
     assert_eq!(error.path(), "http.handlers.tracing.handler");
     assert!(
-        error.message().contains("expected the string `tracing`, got `metrics`"),
+        error
+            .message()
+            .contains("expected the string `tracing`, got `metrics`"),
         "{error}"
     );
 
@@ -162,8 +171,7 @@ fn tracing_json_strict_unknown_field_and_type_errors() {
     assert_eq!(error.path(), "http.handlers.tracing.span_attributes.key");
 
     // Non-object root.
-    let error = TracingConfig::from_json(&json!("tracing"))
-        .expect_err("non-object root must fail");
+    let error = TracingConfig::from_json(&json!("tracing")).expect_err("non-object root must fail");
     assert!(
         error.message().contains("expected a JSON object"),
         "{error}"
@@ -238,11 +246,17 @@ fn tracing_span_attributes_placeholders_preserved_verbatim() {
         Some("test-service")
     );
     assert_eq!(
-        config.span_attributes.get("request-placeholder").map(String::as_str),
+        config
+            .span_attributes
+            .get("request-placeholder")
+            .map(String::as_str),
         Some("{http.request.method}")
     );
     assert_eq!(
-        config.span_attributes.get("response-placeholder").map(String::as_str),
+        config
+            .span_attributes
+            .get("response-placeholder")
+            .map(String::as_str),
         Some("{http.response.header.X-Some-Header}")
     );
     assert_eq!(

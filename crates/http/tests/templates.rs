@@ -333,9 +333,21 @@ async fn oracle_serve_http_error_deletes_file_headers() {
     let dir = fixture(&[]);
     let root = dir.path().to_string_lossy().to_string();
     let cases: &[(&str, &str, StatusCode)] = &[
-        ("{{httpError 404}}", "httpError propagates its status", StatusCode::NOT_FOUND),
-        ("{{nosuchfunc}}", "unknown function", StatusCode::INTERNAL_SERVER_ERROR),
-        ("{{include \"missing.html\"}}", "missing include", StatusCode::INTERNAL_SERVER_ERROR),
+        (
+            "{{httpError 404}}",
+            "httpError propagates its status",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "{{nosuchfunc}}",
+            "unknown function",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "{{include \"missing.html\"}}",
+            "missing include",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
     ];
     for (body, name, want_status) in cases {
         let routes = json!([{
@@ -349,7 +361,10 @@ async fn oracle_serve_http_error_deletes_file_headers() {
         let router = build_router(&routes);
         let response = serve(&router, make_request("/index.html")).await;
         assert_eq!(response.status, *want_status, "case {name}");
-        assert!(response.body.is_empty(), "case {name}: body should be empty");
+        assert!(
+            response.body.is_empty(),
+            "case {name}: body should be empty"
+        );
         for header in [
             header::CONTENT_LENGTH,
             header::CONTENT_TYPE,
@@ -527,7 +542,10 @@ async fn oracle_nested_include() {
     // (never printed), and file2 is only pulled in through that variable.
     let dir = fixture(&[
         ("file0", "{{ include \"file1\" }}"),
-        ("file1", "{{ $content := \"file2\" }}{{ $p := include $content}}"),
+        (
+            "file1",
+            "{{ $content := \"file2\" }}{{ $p := include $content}}",
+        ),
         ("file2", "This shouldn't show"),
     ]);
     let routes = templates_route(&dir, "{{include \"file0\"}}");
@@ -604,9 +622,10 @@ async fn oracle_cookie() {
         .collect::<Vec<_>>()
         .join("|");
     let mut request = make_request("/");
-    request
-        .headers
-        .insert(header::COOKIE, HeaderValue::from_str(&cookie_header).unwrap());
+    request.headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&cookie_header).unwrap(),
+    );
     let routes = json!([{
         "handle": [
             {"handler": "templates", "mime_types": ["text/plain"]},
@@ -649,9 +668,7 @@ async fn oracle_ip() {
         let mut request = make_request("/");
         match *remote_addr {
             // Port-bearing forms parse as-is.
-            "1.1.1.1:1111" | "[::1]:11" => {
-                request.remote_addr = Some(remote_addr.parse().unwrap())
-            }
+            "1.1.1.1:1111" | "[::1]:11" => request.remote_addr = Some(remote_addr.parse().unwrap()),
             // Port-less forms: std needs a port, so synthesize `:0`.
             "1.1.1.1" => request.remote_addr = Some("1.1.1.1:0".parse().unwrap()),
             "[2001:db8:a0b:12f0::1]" => {
@@ -678,18 +695,18 @@ async fn oracle_ip() {
 #[tokio::test]
 async fn oracle_strip_html() {
     let cases: &[(&str, &str)] = &[
-        ("h1", "h1"),                                     // no tags
-        ("<h1>h1</h1>", "h1"),                            // happy path
-        ("<h1\">\">h1</h1>", "h1"),                       // tag in quotes
-        ("<h1><b>h1</b></h1>", "h1"),                     // multiple tags
-        ("<h1", ""),                                      // unclosed tag strips trailing text
-        ("<h1<b>hi", ""),                                 // false start
-        ("<<>img src=x onerror=alert('XSS')>", ""),       // XSS bypass via double opening bracket
-        ("<<<<<>>>>><b>hello</b>", "hello"),              // stacked angle brackets
-        ("hello <world", "hello "),                       // unclosed tag strips trailing text
-        ("<a href=\"foo>bar\">text</a>", "text"),         // '>' inside double-quoted attribute
-        ("<a href='foo>bar'>text</a>", "text"),           // '>' inside single-quoted attribute
-        ("stray > bracket", "stray > bracket"),           // stray '>' preserved
+        ("h1", "h1"),                               // no tags
+        ("<h1>h1</h1>", "h1"),                      // happy path
+        ("<h1\">\">h1</h1>", "h1"),                 // tag in quotes
+        ("<h1><b>h1</b></h1>", "h1"),               // multiple tags
+        ("<h1", ""),                                // unclosed tag strips trailing text
+        ("<h1<b>hi", ""),                           // false start
+        ("<<>img src=x onerror=alert('XSS')>", ""), // XSS bypass via double opening bracket
+        ("<<<<<>>>>><b>hello</b>", "hello"),        // stacked angle brackets
+        ("hello <world", "hello "),                 // unclosed tag strips trailing text
+        ("<a href=\"foo>bar\">text</a>", "text"),   // '>' inside double-quoted attribute
+        ("<a href='foo>bar'>text</a>", "text"),     // '>' inside single-quoted attribute
+        ("stray > bracket", "stray > bracket"),     // stray '>' preserved
     ];
     for (input, expect) in cases {
         let routes = json!([{
@@ -729,17 +746,41 @@ fn quote_template_arg(input: &str) -> String {
 async fn oracle_split_front_matter() {
     let cases: &[(&str, &str, &str)] = &[
         // yaml with windows newline
-        ("---\r\ntitle: Welcome\r\n---\r\n# Test\\r\\n", "Welcome", "\r\n# Test\\r\\n"),
+        (
+            "---\r\ntitle: Welcome\r\n---\r\n# Test\\r\\n",
+            "Welcome",
+            "\r\n# Test\\r\\n",
+        ),
         // yaml
-        ("---\ntitle: Welcome\n---\n### Test", "Welcome", "\n### Test"),
+        (
+            "---\ntitle: Welcome\n---\n### Test",
+            "Welcome",
+            "\n### Test",
+        ),
         // yaml with dots for closer
-        ("---\ntitle: Welcome\n...\n### Test", "Welcome", "\n### Test"),
+        (
+            "---\ntitle: Welcome\n...\n### Test",
+            "Welcome",
+            "\n### Test",
+        ),
         // yaml with non-fence '...' line after closing fence
-        ("---\ntitle: Welcome\n---\n### Test\n...\nyeah", "Welcome", "\n### Test\n...\nyeah"),
+        (
+            "---\ntitle: Welcome\n---\n### Test\n...\nyeah",
+            "Welcome",
+            "\n### Test\n...\nyeah",
+        ),
         // yaml closed with dots, with a '---' rule later in the body
-        ("---\ntitle: Welcome\n...\n### Test\n---\nyeah", "Welcome", "\n### Test\n---\nyeah"),
+        (
+            "---\ntitle: Welcome\n...\n### Test\n---\nyeah",
+            "Welcome",
+            "\n### Test\n---\nyeah",
+        ),
         // toml
-        ("+++\ntitle = \"Welcome\"\n+++\n### Test", "Welcome", "\n### Test"),
+        (
+            "+++\ntitle = \"Welcome\"\n+++\n### Test",
+            "Welcome",
+            "\n### Test",
+        ),
     ];
     for (input, expect_title, expect_body) in cases {
         // Built with push_str: the `{{`/`}}` template braces and the format! escaping are
@@ -814,7 +855,9 @@ async fn oracle_http_include() {
     }]);
     let router = build_router(&routes);
     let mut request = make_request("/");
-    request.headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+    request
+        .headers
+        .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
     let response = serve(&router, request).await;
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.body, "good contents");
@@ -881,7 +924,11 @@ async fn oracle_humanize() {
         let response = serve(&router, make_request("/")).await;
         assert_eq!(response.status, StatusCode::OK, "humanize {format} {input}");
         if *expect == "ago" {
-            assert!(response.body.ends_with(b"ago"), "humanize {format} {input}: {0:?}", response.body);
+            assert!(
+                response.body.ends_with(b"ago"),
+                "humanize {format} {input}: {0:?}",
+                response.body
+            );
         } else {
             assert_eq!(response.body, *expect, "humanize {format} {input}");
         }
@@ -896,7 +943,8 @@ async fn oracle_humanize() {
     let router = build_router(&routes);
     let response = serve(&router, make_request("/")).await;
     assert!(
-        response.status == StatusCode::INTERNAL_SERVER_ERROR || response.body.starts_with(b"error:"),
+        response.status == StatusCode::INTERNAL_SERVER_ERROR
+            || response.body.starts_with(b"error:"),
         "invalid timestamp should error"
     );
 }
