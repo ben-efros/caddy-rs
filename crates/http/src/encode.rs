@@ -329,10 +329,22 @@ impl EncodeHandler {
             return None;
         }
         let accepted = accepted_encodings(
-            request
-                .headers
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|value| value.to_str().ok()),
+            // Caddy's AcceptedEncodings reads every Accept-Encoding field line
+            // (encode.go:587); join the lines so each one is parsed.
+            {
+                let values: Vec<&str> = request
+                    .headers
+                    .get_all(header::ACCEPT_ENCODING)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .collect();
+                if values.is_empty() {
+                    None
+                } else {
+                    Some(values.join(","))
+                }
+            }
+            .as_deref(),
             &self.config.prefer,
         );
         accepted.into_iter().find_map(|name| {
@@ -803,9 +815,15 @@ fn detect_content_type(data: &[u8]) -> &'static str {
     }
 }
 
-/// Caddy's `isEncodeAllowed`: `Cache-Control` must not contain `no-transform`.
+/// Caddy's `isEncodeAllowed`: `Cache-Control` must not contain the `no-transform`
+/// token (comma-separated list items, matched case-insensitively after trimming;
+/// httpguts.HeaderValuesContainsToken).
 fn cache_control_allows(cache_control: Option<&str>) -> bool {
-    !cache_control.is_some_and(|value| value.contains("no-transform"))
+    !cache_control.is_some_and(|value| {
+        value
+            .split(',')
+            .any(|directive| directive.trim().eq_ignore_ascii_case("no-transform"))
+    })
 }
 
 /// Caddy's `AcceptedEncodings`: parse q-values and order by client preference, then server

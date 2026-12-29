@@ -306,11 +306,16 @@ impl<'a> Replacer<'a> {
                         output.push_str(&value);
                     }
                 }
-                None => {
-                    if unknown == UnknownPlaceholders::Keep {
-                        output.push_str(&input[index..=end]);
-                    }
+                None if unknown == UnknownPlaceholders::Keep => {
+                    // Caddy's replacer (replacer.go:255) leaves an unknown
+                    // placeholder verbatim by rewinding the write cursor to the
+                    // opening brace and resuming the scan after it, so a valid
+                    // placeholder nested inside the span still expands.
+                    last_written = index;
+                    index += 1;
+                    continue;
                 }
+                None => {}
             }
 
             index = end + 1;
