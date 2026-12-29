@@ -119,6 +119,7 @@ fn passkey_authenticator_no_credentials_available() {
         CounterPolicy::Warn,
         false,
         false,
+        None,
     )
     .expect("create assertion ceremony");
     let registration = RegistrationCeremony::new("example.com", &rp_origin, store.clone())
@@ -156,6 +157,7 @@ fn passkey_authenticator_available_with_credentials() {
         CounterPolicy::Warn,
         false,
         false,
+        None,
     )
     .expect("create assertion ceremony");
     let registration = RegistrationCeremony::new("example.com", &rp_origin, store.clone())
@@ -227,6 +229,7 @@ fn passkey_authenticator_no_credentials_for_different_user() {
         CounterPolicy::Warn,
         false,
         false,
+        None,
     )
     .expect("create assertion ceremony");
     let registration = RegistrationCeremony::new("example.com", &rp_origin, store.clone())

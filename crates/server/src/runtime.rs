@@ -1431,10 +1431,34 @@ impl ServerRuntime {
                 tracing::info!(listen, bound = %handle.bound, "admin API listening");
                 // The `/stop` exit path removes this file itself if the runtime has not finished
                 // shutting down within its budget: `process::exit` skips the listener task's
-                // `Drop` guard, and a stale socket would survive the process.
+                // `Drop` guard, and a stale socket would survive the process. The latch removes a
+                // registered path only while it still holds the socket this process created, so
+                // the registration carries the bound socket's real device/inode; an identity
+                // that can never match would leave the socket behind on that path.
+                #[cfg(unix)]
                 if let Ok(address) = caddy_rs_core::ListenAddr::parse(listen) {
                     if address.network == caddy_rs_core::Network::Unix {
-                        self.shutdown_latch.own_socket_path(&address.address, 0, 0);
+                        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                        let path = std::path::PathBuf::from(&address.address);
+                        match std::fs::symlink_metadata(&path) {
+                            Ok(metadata) if metadata.file_type().is_socket() => {
+                                self.shutdown_latch.own_socket_path(
+                                    path,
+                                    metadata.dev(),
+                                    metadata.ino(),
+                                );
+                            }
+                            Ok(_) => tracing::warn!(
+                                path = %path.display(),
+                                "the admin Unix socket path is not a socket; the /stop exit \
+                                 path will not remove it"
+                            ),
+                            Err(error) => tracing::warn!(
+                                path = %path.display(), %error,
+                                "cannot stat the admin Unix socket for the /stop exit path; \
+                                 it may survive the exit budget"
+                            ),
+                        }
                     }
                 }
                 self.admin = Some(handle);
