@@ -145,7 +145,7 @@ impl AssertionCeremony {
     /// `counter_policy` controls how counter regressions (possible cloned authenticators)
     /// are handled. `require_user_verification` / `require_user_presence` enforce
     /// authenticator user verification / presence policies per policy.
-    /// 
+    ///
     /// `alert_sink` optional hook for alert events (e.g., counter regressions). If `None`,
     /// events are logged via `eprintln!` as before.
     pub fn new(
@@ -520,6 +520,7 @@ mod tests {
             CounterPolicy::Warn,
             false,
             false,
+            None,
         )
         .expect("create warn ceremony")
     }
@@ -533,6 +534,7 @@ mod tests {
             CounterPolicy::Deny,
             false,
             false,
+            None,
         )
         .expect("create deny ceremony")
     }
@@ -547,6 +549,7 @@ mod tests {
             false,
             false,
             ttl,
+            None,
         )
         .expect("create short-ttl ceremony")
     }
@@ -708,6 +711,7 @@ mod tests {
             CounterPolicy::Warn,
             true,
             false,
+            None,
         )
         .expect("uv ceremony");
         let result = ceremony.start().expect("start");
@@ -725,6 +729,7 @@ mod tests {
             CounterPolicy::Warn,
             false,
             true,
+            None,
         )
         .expect("up ceremony");
         let result = ceremony.start().expect("start");
@@ -743,6 +748,7 @@ mod tests {
             CounterPolicy::Warn,
             true,
             true,
+            None,
         )
         .expect("uv+up ceremony");
         let result = ceremony.start().expect("start");
@@ -822,6 +828,7 @@ mod tests {
                 policy,
                 false,
                 false,
+                None,
             )
             .expect("ceremony");
             put_counter(&store, "increasing", 5);
@@ -1087,6 +1094,7 @@ mod tests {
             CounterPolicy::Warn,
             false,
             false,
+            None,
         )
         .expect("create assertion ceremony");
         let auth_result = ceremony.start().expect("start assertion");
@@ -1141,6 +1149,7 @@ mod tests {
             CounterPolicy::Deny,
             false,
             false,
+            None,
         )
         .expect("create ceremony");
         let auth_result = ceremony.start().expect("start assertion");
@@ -1193,6 +1202,7 @@ mod tests {
             CounterPolicy::Warn,
             false,
             false,
+            None,
         )
         .expect("create ceremony");
         let auth_result = ceremony.start().expect("start assertion");
@@ -1255,6 +1265,7 @@ mod tests {
                     CounterPolicy::Warn,
                     false,
                     false,
+                    None,
                 )
                 .expect("create ceremony");
                 for i in 0..UPDATES_PER_THREAD {
