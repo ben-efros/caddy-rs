@@ -380,7 +380,14 @@ async fn oracle_serve_http_content_length() {
     assert_eq!(RENDERED.len(), 11);
 
     let length_response = |status_code: Option<u16>| {
-        let mut static_response = json!({"handler": "static_response", "body": SOURCE});
+        let mut static_response = json!({
+            "handler": "static_response",
+            "body": SOURCE,
+            // The oracle's synthetic next sets text/html directly; without an explicit type
+            // the implicit text/plain wins the first-value race and the templates mime gate
+            // never fires.
+            "headers": {"Content-Type": ["text/html"]}
+        });
         if let Some(code) = status_code {
             static_response["status_code"] = json!(code);
         }
