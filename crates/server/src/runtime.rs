@@ -114,11 +114,33 @@ impl ShutdownTiming {
 /// The mode is passed in rather than inferred here: `T-TLS-105` requires the caller to thread
 /// `stock_compat` to the guard, so that every fail-closed guard is visibly conditioned on the mode
 /// at its call site instead of each one rediscovering it (and one of them forgetting).
+///
+/// The *cause* is passed in as well (`T-TLS-104`): the two call sites know different things — the
+/// manual arm knows only that nothing was loaded, the automatic arm also knows the plan's subjects
+/// and the server's listeners — so each arm's advice differs by cause instead of one fixed string
+/// that is wrong at one of them.
+enum CertificatesGap<'a> {
+    /// No automation plan: the operator must supply the certificates themselves.
+    Manual,
+    /// An automation plan exists, but provisioning resolved no certificate for this listener.
+    Automatic {
+        /// Every listener of the server; the message names them all.
+        listeners: &'a [String],
+        /// Host matchers the server's routes declare that the plan's subjects do not cover.
+        unmanaged_hosts: &'a [String],
+        /// Subjects the plan did manage.
+        subjects: &'a [String],
+    },
+}
+
+/// The located error for a TLS listener that resolved no certificate, with the cause-specific
+/// advice of [`CertificatesGap`].
 fn missing_certificates_error(
     listen: &str,
     server_name: &str,
     https_port: u16,
     stock_compat: bool,
+    gap: &CertificatesGap<'_>,
 ) -> Option<Error> {
     if stock_compat {
         // Upstream accepts this configuration, and it is *not* because `autohttps.go:185` simply
@@ -131,15 +153,84 @@ fn missing_certificates_error(
         // redirect registration. Caddy emits no error and no warning (DIV-0165).
         return None;
     }
+    let cause = match gap {
+        CertificatesGap::Manual => {
+            "no certificates are configured and no automatic-HTTPS plan covers this listener; set \
+             `apps.tls.certificates.load_pem`/`load_files` to supply one"
+                .to_string()
+        }
+        CertificatesGap::Automatic {
+            listeners,
+            unmanaged_hosts,
+            subjects,
+        } => {
+            let hosts = if unmanaged_hosts.is_empty() {
+                "the server's routes declare no host matcher (catch-all)".to_string()
+            } else {
+                let entries: Vec<String> = unmanaged_hosts
+                    .iter()
+                    .map(|host| format!("`{host}`"))
+                    .collect();
+                format!("host matcher {} is not covered by the plan", entries.join(", "))
+            };
+            // The plan does not track per-subject listener addresses, so the managed subjects are
+            // annotated with this server's listeners.
+            let listeners = listeners
+                .iter()
+                .map(|listen| format!("`{listen}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let managed = if subjects.is_empty() {
+                format!("the plan manages no subjects for listeners {listeners}")
+            } else {
+                let entries: Vec<String> = subjects
+                    .iter()
+                    .map(|subject| format!("`{subject}`"))
+                    .collect();
+                format!("the plan manages subjects {} on listeners {listeners}", entries.join(", "))
+            };
+            format!(
+                "automatic HTTPS resolved no certificate for it: {hosts}, and {managed}; add \
+                 the host to a policy's `subjects` under `apps.tls.automation.policies`"
+            )
+        }
+    };
     Some(Error::Config(caddy_rs_core::Error::invalid(
         "apps.tls.certificates",
         format!(
             "listener `{listen}` for server `{server_name}` terminates TLS (HTTPS port \
-             {https_port} or `tls_connection_policies`) but no certificates are configured; set \
-             `apps.tls.certificates.load_pem`/`load_files` or enable automatic HTTPS with \
-             `apps.tls.automation`"
+             {https_port} or `tls_connection_policies`) but {cause}"
         ),
     )))
+}
+
+/// The host matchers a server's routes declare, for the certificates-gap error message
+/// (`T-TLS-104`). Collected structurally rather than through the tls crate's private
+/// `collect_route_hosts`: every `match[i].host[j]` string of every route, deduplicated.
+fn server_route_hosts(server: &HttpServer) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let Ok(routes) = serde_json::to_value(&server.routes) else {
+        return hosts;
+    };
+    let Some(routes) = routes.as_array() else {
+        return hosts;
+    };
+    for route in routes {
+        let Some(matchers) = route.get("match").and_then(|value| value.as_array()) else {
+            continue;
+        };
+        for matcher in matchers {
+            let Some(hosts_value) = matcher.get("host").and_then(|value| value.as_array()) else {
+                continue;
+            };
+            for host in hosts_value.iter().filter_map(|host| host.as_str()) {
+                if !hosts.iter().any(|existing: &String| existing == host) {
+                    hosts.push(host.to_string());
+                }
+            }
+        }
+    }
+    hosts
 }
 
 /// Whether a server's `strict_sni_host` setting asks for strict SNI enforcement.
@@ -224,6 +315,10 @@ struct AutomaticHttpsContext<'a> {
     /// Whether this is the pre-provisioning build (allows a missing certificate resolver so the
     /// listener can start and answer acme-tls/1 challenges).
     bootstrap: bool,
+    /// Subjects the plan manages. Threaded for the certificates-gap error message (`T-TLS-104`):
+    /// the automatic arm names them (and the hosts they do not cover) when provisioning resolved
+    /// no certificate for a listener.
+    subjects: &'a [String],
 }
 
 /// Owns listeners and drives configuration generations.
@@ -1098,6 +1193,7 @@ impl ServerRuntime {
             http_port: plan.http_port,
             http_listener: plan.http_listener(),
             bootstrap: false,
+            subjects: &plan.subjects,
         };
         let states =
             match self.build_listener_states(&generation, Some(&context), &access, &status_sink) {
@@ -2094,6 +2190,7 @@ impl ServerRuntime {
             http_port: pending.plan.http_port,
             http_listener: pending.plan.http_listener(),
             bootstrap: true,
+            subjects: &pending.plan.subjects,
         };
         self.build_listener_states(generation, Some(&context), access_log, status_sink)
     }
@@ -2466,18 +2563,32 @@ impl ServerRuntime {
                             let fallback: Arc<CertificateResolver> = match &context.resolver {
                                 Some(resolver) if !resolver.is_empty() => Arc::clone(resolver),
                                 _ if context.bootstrap => Arc::new(CertificateResolver::default()),
-                                _ => match missing_certificates_error(
-                                    listen,
-                                    server_name,
-                                    https_port,
-                                    stock_compat,
-                                ) {
+                                _ => {
+                                    // The plan exists but resolved no certificate for this
+                                    // listener: name the listeners, the host matchers the plan
+                                    // does not cover, and the subjects it did manage (`T-TLS-104`).
+                                    let unmanaged_hosts: Vec<String> = server_route_hosts(server)
+                                        .into_iter()
+                                        .filter(|host| !context.subjects.contains(host))
+                                        .collect();
+                                    match missing_certificates_error(
+                                        listen,
+                                        server_name,
+                                        https_port,
+                                        stock_compat,
+                                        &CertificatesGap::Automatic {
+                                            listeners: &listens,
+                                            unmanaged_hosts: &unmanaged_hosts,
+                                            subjects: context.subjects,
+                                        },
+                                    ) {
                                     Some(error) => return Err(error),
                                     // `stock_compat`: no subjects were derived and nothing is
                                     // loaded, so this listener carries an empty resolver, exactly
                                     // as upstream leaves it. Handshakes fail; the apply does not.
                                     None => Arc::new(CertificateResolver::default()),
-                                },
+                                    }
+                                }
                             };
                             // Token-held key pools travel with the resolver so the listener can
                             // bound handshakes with the PKCS#11 budget (T-TLS-097).
@@ -2519,6 +2630,7 @@ impl ServerRuntime {
                                     server_name,
                                     https_port,
                                     stock_compat,
+                                    &CertificatesGap::Manual,
                                 ) {
                                     Some(error) => return Err(error),
                                     // `stock_compat`: upstream accepts this configuration. Its

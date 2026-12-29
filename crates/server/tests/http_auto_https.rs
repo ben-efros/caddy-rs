@@ -2668,11 +2668,12 @@ fn walkdir(root: &std::path::Path) -> Vec<String> {
 /// `automatic_https.disable` with no certificate. That is the *manual* arm of
 /// `missing_certificates_error`.
 ///
-/// The text it pins is the defect: the operator disabled automatic HTTPS deliberately, and the
-/// message tells them to "enable automatic HTTPS with `apps.tls.automation`" — advice they have
-/// already declined. A fix for `T-TLS-104` must make this assertion fail.
+/// `T-TLS-104` fixed the advice this arm gives: the operator disabled automatic HTTPS
+/// deliberately, so the old "enable automatic HTTPS with `apps.tls.automation`" suggestion was
+/// advice they had already declined. The manual arm now states the cause — no plan covers this
+/// listener — and points at `load_pem`/`load_files` instead.
 #[tokio::test]
-async fn manual_arm_without_certificates_reproduces_the_reported_error() {
+async fn manual_arm_without_certificates_reports_the_manual_cause() {
     let directory = caddy_rs_test_support::private_tempdir();
     let root = directory.path().to_string_lossy().to_string();
     let store = Arc::new(GenerationStore::with_builtin_registry());
@@ -2697,10 +2698,20 @@ async fn manual_arm_without_certificates_reproduces_the_reported_error() {
         message.contains("terminates TLS"),
         "the reported error states the condition: {message}"
     );
-    // The defect, pinned deliberately: this advice is wrong for this operator.
+    // T-TLS-104: the manual arm states its cause and advises loading certificates.
     assert!(
-        message.contains("enable automatic HTTPS with `apps.tls.automation`"),
-        "T-TLS-104: the manual arm advises enabling automation the operator disabled: {message}"
+        message.contains("no automatic-HTTPS plan covers this listener"),
+        "T-TLS-104: the manual arm names the missing plan: {message}"
+    );
+    assert!(
+        message.contains("`apps.tls.certificates.load_pem`/`load_files` to supply one"),
+        "T-TLS-104: the manual arm advises loading a certificate: {message}"
+    );
+    // The defect, gone: no advice to enable automation the operator disabled.
+    assert!(
+        !message.contains("enable automatic HTTPS with `apps.tls.automation`"),
+        "T-TLS-104: the manual arm still advises enabling automation the operator disabled: \
+         {message}"
     );
 }
 
@@ -2766,4 +2777,89 @@ async fn a_tls_server_with_no_managed_subject_does_not_reach_the_certificates_ga
         }
     }
     runtime.shutdown().await;
+}
+
+/// `T-TLS-104`: the *automatic* arm of `missing_certificates_error`, reachable and cause-specific.
+///
+/// `T-TLS-108` measured the arm as unreachable for every config it tried; the shape that does
+/// reach it combines two facts: a server-level `automatic_https.skip` removes the only route host
+/// from the plan's subjects, and a subject-less (catch-all) automation policy keeps the plan
+/// alive while provisioning issues nothing. The empty resolver then trips the automatic arm,
+/// which must name the uncovered host matcher, the server's listeners, and the fact that the
+/// plan manages no subjects — instead of one fixed string that is wrong at one of the two arms.
+#[tokio::test]
+async fn automatic_arm_names_the_uncovered_host_and_the_plan_gap() {
+    let directory = caddy_rs_test_support::private_tempdir();
+    let root = directory.path().to_string_lossy().to_string();
+    let store = Arc::new(GenerationStore::with_builtin_registry());
+    store
+        .load(
+            Config::from_value(serde_json::json!({
+                "admin": {"disabled": true},
+                "storage": {"module": "file_system", "root": root},
+                "apps": {
+                    "http": {"servers": {
+                        "srv0": {
+                            "listen": ["127.0.0.1:0"],
+                            "tls_connection_policies": [{}],
+                            // The only route host is skipped, so the plan derives no subject
+                            // for it; `disable_redirects` keeps the supervisor from deriving a
+                            // port-80 listener for a redirect the plan does not need.
+                            "automatic_https": {
+                                "skip": ["unmanaged.internal"],
+                                "disable_redirects": true
+                            },
+                            "routes": [{
+                                "match": [{"host": ["unmanaged.internal"]}],
+                                "handle": [{"handler": "static_response", "body": "x"}]
+                            }]
+                        }
+                    }},
+                    "tls": {"automation": {"policies": [{
+                        // A catch-all policy: keeps the plan alive without managing a subject,
+                        // so provisioning resolves no certificate and the resolver stays empty.
+                        "issuers": [{"module": "internal"}]
+                    }]}}
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("config validates");
+    let mut runtime = ServerRuntime::new(store).with_data_root(directory.path());
+    let error = runtime
+        .apply()
+        .await
+        .expect_err("an empty plan resolver on a TLS listener must fail");
+    let message = error.to_string();
+    runtime.shutdown().await;
+
+    assert!(
+        message.contains("invalid configuration at `apps.tls.certificates`"),
+        "the located error names apps.tls.certificates: {message}"
+    );
+    assert!(
+        message.contains("terminates TLS"),
+        "the located error states the condition: {message}"
+    );
+    assert!(
+        message.contains("automatic HTTPS resolved no certificate for it"),
+        "T-TLS-104: the automatic arm reports the provisioning gap: {message}"
+    );
+    assert!(
+        message.contains("`unmanaged.internal` is not covered by the plan"),
+        "T-TLS-104: the automatic arm names the uncovered host matcher: {message}"
+    );
+    assert!(
+        message.contains("the plan manages no subjects for listeners `127.0.0.1:0`"),
+        "T-TLS-104: the automatic arm names the listeners and the empty subject set: {message}"
+    );
+    assert!(
+        message.contains("add the host to a policy's `subjects` under `apps.tls.automation.policies`"),
+        "T-TLS-104: the automatic arm advises adding the host to a policy: {message}"
+    );
+    // The manual arm's cause must not leak into the automatic arm.
+    assert!(
+        !message.contains("no automatic-HTTPS plan covers this listener"),
+        "T-TLS-104: the automatic arm still reports the manual cause: {message}"
+    );
 }
