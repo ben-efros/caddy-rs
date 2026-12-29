@@ -2183,24 +2183,60 @@ fn percent_encode_path(input: &str) -> String {
 }
 
 fn split_front_matter(input: &str) -> Value {
+    // Mirror of the oracle's extractFrontMatter (frontmatter.go): the fence is the first
+    // non-empty line, closers are matched as "\n<closer>" with the earliest match winning,
+    // and the body starts immediately after the closing fence text -- the newline that
+    // follows the fence is retained, never trimmed.
     let mut meta = BTreeMap::new();
     let mut body = input.to_string();
-    let (opening, closing) = if input.starts_with("---\n") {
-        ("---\n", "\n---")
-    } else if input.starts_with("+++\n") {
-        ("+++\n", "\n+++")
-    } else {
-        return Value::Map(BTreeMap::from([
-            ("Meta".to_string(), Value::Map(meta)),
-            ("Body".to_string(), Value::Str(body)),
-        ]));
+    // Scan for the first non-empty line; a line is empty when every byte is a space, tab,
+    // or CR (the ASCII subset of unicode.IsSpace).
+    let mut first_line_start = 0;
+    let mut first_line_end = 0;
+    let mut line_empty = true;
+    for (i, b) in input.bytes().enumerate() {
+        if b == b'\n' {
+            first_line_start = first_line_end;
+            if first_line_start > 0 {
+                first_line_start += 1; // skip the newline
+            }
+            first_line_end = i;
+            if !line_empty {
+                break;
+            }
+            line_empty = true;
+            continue;
+        }
+        if !(b == b' ' || b == b'\t' || b == b'\r') {
+            line_empty = false;
+        }
+    }
+    let first_line = input[first_line_start..first_line_end].trim();
+    let closers: &[&str] = match first_line {
+        "---" => &["---", "..."],
+        "+++" => &["+++"],
+        // JSON front matter stays out of scope (see the `#[ignore]`d oracle test).
+        _ => {
+            return Value::Map(BTreeMap::from([
+                ("Meta".to_string(), Value::Map(meta)),
+                ("Body".to_string(), Value::Str(body)),
+            ]));
+        }
     };
-    let rest = &input[opening.len()..];
-    if let Some(end) = rest.find(closing) {
-        let raw_meta = &rest[..end];
-        body = rest[end + closing.len()..]
-            .trim_start_matches('\n')
-            .to_string();
+    let rest = &input[first_line_end..];
+    let mut best: Option<(usize, &str)> = None;
+    for fence in closers {
+        if let Some(idx) = rest.find(&format!("\n{fence}")) {
+            if best.map_or(true, |(best_idx, _)| idx < best_idx) {
+                best = Some((idx, fence));
+            }
+        }
+    }
+    if let Some((idx, fence)) = best {
+        // fmEndFenceStart points just past the "\n", at the closing fence text.
+        let fence_start = first_line_end + idx + 1;
+        let raw_meta = &rest[..idx];
+        body = input[fence_start + fence.len()..].to_string();
         for line in raw_meta.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -2327,7 +2363,7 @@ mod tests {
         let request = request("/");
         assert_eq!(
             render("{{$doc := splitFrontMatter \"---\\ntitle: Hi\\n---\\nBody\"}}{{$doc.Meta.title}}|{{$doc.Body}}", &request).unwrap(),
-            "Hi|Body"
+            "Hi|\nBody"
         );
     }
 
