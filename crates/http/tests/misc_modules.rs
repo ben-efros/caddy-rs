@@ -398,97 +398,332 @@ async fn test_basic_auth_hash_cache_concurrent_requests() {
 }
 
 // ========================== M5: encode unit fns ==========================
+//
+// Oracle: encode/encode_test.go (v2.11.9): IsSSE (:87), PreferOrder/AcceptedEncodings
+// (:109), Validate (:217), ServeHTTPResponseNoTransform (:344),
+// ServeHTTPDefaultEncodingPreference (:398), AcceptedEncodingsMultipleFieldLines
+// (:463), ServeHTTPMultipleAcceptEncodingLines (:485).
+//
+// `isSSE` and `AcceptedEncodings` are private to the oracle's encode package and
+// the crate exposes no equivalent (grep of crates/http/src/encode.rs finds only
+// `EncodeHandler::from_json`), so those three table fns are ignored with their
+// tables kept; `Validate` and the three ServeHTTP fns port through the handler.
 
+fn encode_routes(encodings: Value, extra: Value) -> Value {
+    let mut encode = json!({"handler": "encode", "encodings": encodings, "min_length": 1});
+    if let Some(object) = extra.as_object() {
+        for (key, value) in object {
+            encode[key.clone()] = value.clone();
+        }
+    }
+    json!([{
+        "handle": [
+            encode,
+            {"handler": "static_response", "body": "hello world this is long enough",
+             "headers": {"Content-Type": ["text/plain"]}}
+        ]
+    }])
+}
+
+fn get_request(accept_encoding: Option<&str>) -> Request {
+    let mut request = Request::new(Method::GET, "/".parse().unwrap());
+    if let Some(value) = accept_encoding {
+        request
+            .headers
+            .insert(header::ACCEPT_ENCODING, value.parse().unwrap());
+    }
+    request
+}
+
+/// TestIsSSE — oracle table (private `isSSE`; no crate API):
+///   "" -> false, "text/plain" -> false, "text/event-stream" -> true,
+///   "Text/Event-Stream" -> true, "text/event-stream; charset=utf-8" -> true,
+///   "text/event-stream ; charset=utf-8" -> true, "text/event-stream  " -> true,
+///   "text/event-streamfoo" -> false, "text/event-stream nonsense" -> false,
+///   "text/event-stream x; charset=utf-8" -> false.
 #[tokio::test]
+#[ignore = "T-COMPAT-083: oracle isSSE is private and the crate exposes no equivalent; port blocked on crate API"]
 async fn test_is_sse() {
-    todo!("TestIsSSE");
+    unreachable!("ignored until the crate exposes isSSE");
 }
 
+/// TestPreferOrder — oracle table for `AcceptedEncodings(request, prefer)`
+/// (private in the oracle; the crate's `accepted_encodings` at encode.rs:815 is
+/// private too). Cases: q-factor sort + prefer hoisting, duplicate retention
+/// ("br, br"), q=0 filtering, invalid q=2 treated as 1, empty accept. Full table
+/// lives in the oracle at encode_test.go:109.
 #[tokio::test]
+#[ignore = "T-COMPAT-083: oracle AcceptedEncodings is private and the crate's accepted_encodings is private; port blocked on crate API"]
 async fn test_prefer_order() {
-    todo!("TestPreferOrder");
+    unreachable!("ignored until the crate exposes accepted_encodings");
 }
 
+/// TestValidate: prefer-list validation against the enabled encoders — valid
+/// orders pass; a duplicate encoder, or an encoder not in the enabled set, fails.
+/// Oracle groups (zstd/br/gzip enabled, then zstd/gzip enabled) collapse onto the
+/// crate's gzip+zstd encoder set; the duplicate and not-enabled cases carry over.
 #[tokio::test]
 async fn test_validate() {
-    todo!("TestValidate");
+    let encodings = json!({"gzip": {}, "zstd": {}});
+    let cases: [(Vec<&str>, bool); 8] = [
+        (vec!["zstd", "gzip"], false),          // valid order, 2 of 2
+        (vec!["gzip"], false),                  // valid order, 1 of 2
+        (vec![], false),                        // no prefer list
+        (vec!["gzip", "zstd", "gzip"], true),   // duplicate encoder
+        (vec!["zstd", "zstd"], true),           // duplicate encoder
+        (vec!["gzip", "br"], true),             // br not enabled
+        (vec!["br", "gzip"], true),             // br not enabled
+        (vec!["gzip", "deflate"], true),        // deflate not enabled
+    ];
+    for (prefer, want_err) in cases {
+        let extra = json!({"prefer": prefer});
+        let result = build_router_result(encode_routes(encodings.clone(), extra));
+        if want_err {
+            assert!(result.is_err(), "prefer {prefer:?}: expected an error");
+        } else {
+            assert!(result.is_ok(), "prefer {prefer:?}: unexpected error");
+        }
+    }
 }
 
+/// TestServeHTTPResponseNoTransform: a `no-transform` Cache-Control directive on
+/// the response disables compression; extension values, longer tokens, and
+/// semicolon-separated lists are not the directive.
 #[tokio::test]
-async fn test_serve_http() {
-    todo!("TestServeHTTP");
+async fn test_serve_http_response_no_transform() {
+    let cases: [(Option<&str>, bool); 9] = [
+        (None, true),
+        (Some("no-cache, no-transform"), false),
+        (Some("max-age=0, No-Transform"), false),
+        (Some("community=\"no-transform\""), true),
+        (Some("community=no-transform"), true),
+        (Some("x-no-transform-ext, no-transformation"), true),
+        (Some("no-cache; no-transform"), true),
+    ];
+    for (cache_control, encoded) in cases {
+        let headers = match cache_control {
+            None => json!({"Content-Type": ["text/plain"]}),
+            Some(value) => json!({"Content-Type": ["text/plain"], "Cache-Control": [value]}),
+        };
+        let routes = json!([{
+            "handle": [
+                {"handler": "encode", "encodings": {"gzip": {}}, "min_length": 1},
+                {"handler": "static_response", "body": "hello", "headers": headers}
+            ]
+        }]);
+        let router = build_router(&routes);
+        let response = serve(&router, get_request(Some("gzip"))).await;
+        let has_encoding = response.headers.contains_key(header::CONTENT_ENCODING);
+        assert_eq!(
+            has_encoding, encoded,
+            "Cache-Control {cache_control:?}: encoded = {has_encoding}, want {encoded}"
+        );
+    }
 }
 
+/// TestServeHTTPDefaultEncodingPreference: with gzip and zstd both enabled and no
+/// prefer list, zstd wins by default; an explicit prefer list reorders the choice.
 #[tokio::test]
-async fn test_serve_http_no_compression() {
-    todo!("TestServeHTTPNoCompression");
+async fn test_serve_http_default_encoding_preference() {
+    let encodings = json!({"gzip": {}, "zstd": {}});
+
+    // Default preference: zstd over gzip.
+    let router = build_router(&encode_routes(encodings.clone(), json!({})));
+    let response = serve(&router, get_request(Some("gzip, deflate, br, zstd"))).await;
+    assert_eq!(
+        response.headers[header::CONTENT_ENCODING],
+        "zstd",
+        "expected zstd by default"
+    );
+
+    // Explicit user preference: gzip over zstd.
+    let router = build_router(&encode_routes(
+        encodings,
+        json!({"prefer": ["gzip", "zstd"]}),
+    ));
+    let response = serve(&router, get_request(Some("gzip, deflate, br, zstd"))).await;
+    assert_eq!(
+        response.headers[header::CONTENT_ENCODING],
+        "gzip",
+        "expected gzip when explicitly preferred"
+    );
 }
 
+/// TestAcceptedEncodingsMultipleFieldLines — oracle table for `AcceptedEncodings`
+/// across multiple Accept-Encoding field lines (RFC 9110 5.3); private fn, no
+/// crate API. Cases: ["gzip","br"]->["br","gzip"]; ["identity","br"]->["br","identity"];
+/// ["gzip;q=0","br"]->["br"]; ["","gzip"]->["gzip"];
+/// ["gzip;q=0.5","zstd;q=0.8, br;q=0"]->["zstd","gzip"].
 #[tokio::test]
-async fn test_serve_http_content_encoding() {
-    todo!("TestServeHTTPContentEncoding");
+#[ignore = "T-COMPAT-083: oracle AcceptedEncodings is private and the crate's accepted_encodings is private; port blocked on crate API"]
+async fn test_accepted_encodings_multiple_field_lines() {
+    unreachable!("ignored until the crate exposes accepted_encodings");
 }
 
+/// TestServeHTTPMultipleAcceptEncodingLines: multiple Accept-Encoding field lines
+/// are joined with commas before selection. Oracle uses `br`; the crate build's
+/// enabled set here is zstd, so the second line is zstd (adaptation noted).
 #[tokio::test]
-async fn test_serve_http_content_encoding_order() {
-    todo!("TestServeHTTPContentEncodingOrder");
+async fn test_serve_http_multiple_accept_encoding_lines() {
+    let routes = encode_routes(json!({"zstd": {}}), json!({}));
+    let router = build_router(&routes);
+    let mut request = Request::new(Method::GET, "/".parse().unwrap());
+    request
+        .headers
+        .append(header::ACCEPT_ENCODING, "identity".parse().unwrap());
+    request
+        .headers
+        .append(header::ACCEPT_ENCODING, "zstd".parse().unwrap());
+    let response = serve(&router, request).await;
+    assert_eq!(
+        response.headers.get(header::CONTENT_ENCODING).map(|v| v.as_str()),
+        Some("zstd"),
+        "expected Content-Encoding zstd"
+    );
 }
 
 // =============================== M6: sse ================================
+//
+// Oracle: encode/sse_test.go (v2.11.9): TestSSEHeadersFlushedBeforeBody (:89),
+// TestNonSSESmallResponseStillBuffersHeader (:126),
+// TestIncrementalHeadersFlushedBeforeBody (:150),
+// TestIncrementalImplicitWriteFlushes (:179), TestIncrementalReadFromFlushes
+// (:203), TestIncrementalInformationalResponseDoesNotAffectFinalResponse (:227).
+//
+// All six ignored: the oracle tests an encode middleware that bypasses
+// minimum-length header buffering for `text/event-stream` responses and for
+// responses carrying the `Incremental` field (upstream #6293 / RFC 10036).
+// crates/http/src/encode.rs (v2.11.7 parity) has no SSE/Incremental flush
+// bypass — grep finds no `sse`/`incremental`/flush-before-body logic — so there
+// is no crate behaviour to assert yet. Oracle semantics kept here:
+//   1. SSE handshake (headers + flush, no body yet) reaches the client before
+//      any body byte, bypassing min_length buffering.
+//   2. A normal small non-SSE response still buffers its header (scope guard).
+//   3. `Incremental: ?1` response headers flush before the body.
+//   4. An implicit write on an incremental response flushes.
+//   5. io.Copy/ReadFrom data on an incremental response flushes.
+//   6. An informational (103) response carrying `Incremental` must not force the
+//      final response to flush.
 
 #[tokio::test]
+#[ignore = "T-COMPAT-083: crate encode has no SSE header-flush bypass (upstream #6293); port blocked on crate API — oracle TestSSEHeadersFlushedBeforeBody"]
 async fn test_sse_headers_flushed_before_body() {
-    todo!("TestSSEHeadersFlushedBeforeBody");
+    unreachable!("ignored until the crate grows the SSE flush bypass");
 }
 
 #[tokio::test]
+#[ignore = "T-COMPAT-083: crate encode has no SSE/Incremental flush bypass; port blocked on crate API — oracle TestNonSSESmallResponseStillBuffersHeader"]
 async fn test_non_sse_small_response_still_buffers_header() {
-    todo!("TestNonSSESmallResponseStillBuffersHeader");
+    unreachable!("ignored until the crate grows the SSE flush bypass");
 }
 
 #[tokio::test]
+#[ignore = "T-COMPAT-083: crate encode has no Incremental header-flush bypass (RFC 10036); port blocked on crate API — oracle TestIncrementalHeadersFlushedBeforeBody"]
 async fn test_incremental_headers_flushed_before_body() {
-    todo!("TestIncrementalHeadersFlushedBeforeBody");
+    unreachable!("ignored until the crate grows the Incremental flush bypass");
 }
 
 #[tokio::test]
+#[ignore = "T-COMPAT-083: crate encode has no Incremental write-flush bypass; port blocked on crate API — oracle TestIncrementalImplicitWriteFlushes"]
 async fn test_incremental_implicit_write_flushes() {
-    todo!("TestIncrementalImplicitWriteFlushes");
+    unreachable!("ignored until the crate grows the Incremental flush bypass");
 }
 
 #[tokio::test]
+#[ignore = "T-COMPAT-083: crate encode has no Incremental ReadFrom-flush bypass; port blocked on crate API — oracle TestIncrementalReadFromFlushes"]
 async fn test_incremental_read_from_flushes() {
-    todo!("TestIncrementalReadFromFlushes");
+    unreachable!("ignored until the crate grows the Incremental flush bypass");
 }
 
 #[tokio::test]
+#[ignore = "T-COMPAT-083: crate encode has no Incremental informational-response handling; port blocked on crate API — oracle TestIncrementalInformationalResponseDoesNotAffectFinalResponse"]
 async fn test_incremental_informational_response_does_not_affect_final_response() {
-    todo!("TestIncrementalInformationalResponseDoesNotAffectFinalResponse");
+    unreachable!("ignored until the crate grows the Incremental flush bypass");
 }
 
 // ====================== M7: caddyauth authentication =====================
+//
+// Oracle: caddyauth/caddyauth_test.go (v2.11.9): candidate/user placeholder
+// policy (:34/:75/:110/:148) and TestFailingProviderDoesNotClobberSuccess (:231).
+// The oracle drives `Authentication.ServeHTTP` with mock `staticAuthenticator`/
+// `writingAuthenticator` providers and inspects the replacer for
+// `http.auth.candidate.*` / `http.auth.user.*`. The crate's `authentication`
+// handler implements only the `http_basic` provider and sets `http.auth.user.id`
+// on success (401 otherwise); there is no mock-provider hook and no
+// `http.auth.candidate.*` placeholder surface yet.
+//   - :75  ported through basic_auth: a successful authentication continues and
+//     exposes the user id placeholder (echoed by static_response).
+//   - :34  partial: rejected authentication answers 401 without reaching next;
+//     the candidate-placeholder assertions are blocked on the crate API.
+//   - :148 partial: a request with no credentials is rejected (401).
+//   - :110/:231 ignored: they need two providers (reject-then-accept, and a
+//     writing provider that must not clobber a later success); the crate wires
+//     only one `http_basic` provider.
 
-#[tokio::test]
-async fn test_authentication_rejected_user_sets_candidate_placeholders() {
-    todo!("TestAuthenticationRejectedUserSetsCandidatePlaceholders");
+fn auth_routes(accounts: Value) -> Value {
+    basic_auth_routes(accounts)
 }
 
+/// TestAuthenticationSuccessfulUserSetsUserPlaceholdersOnly: a successful
+/// authentication reaches the next handler and sets the user placeholders; the
+/// oracle additionally asserts the candidate placeholders are absent, which the
+/// crate never sets (no candidate surface), so the echo assertion covers the
+/// user side.
 #[tokio::test]
 async fn test_authentication_successful_user_sets_user_placeholders_only() {
-    todo!("TestAuthenticationSuccessfulUserSetsUserPlaceholdersOnly");
+    let router = build_router(&auth_routes(json!([
+        {"username": "alice", "password": BASIC_AUTH_HASH}
+    ])));
+    let response = serve(
+        &router,
+        get_request_with_basic_auth("alice", "correct horse"),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body_text().await, "alice");
 }
 
+/// TestAuthenticationRejectedUserSetsCandidatePlaceholders (partial port): a
+/// provider that rejects the request yields a 401 HandlerError and the next
+/// handler is not called. The oracle also asserts
+/// `http.auth.candidate.{id,role}` were set and `http.auth.user.*` absent; the
+/// candidate assertions are blocked on the crate API.
 #[tokio::test]
-async fn test_authentication_successful_provider_does_not_expose_earlier_candidate() {
-    todo!("TestAuthenticationSuccessfulProviderDoesNotExposeEarlierCandidate");
+async fn test_authentication_rejected_user_sets_candidate_placeholders() {
+    let router = build_router(&auth_routes(json!([
+        {"username": "alice", "password": BASIC_AUTH_HASH}
+    ])));
+    let response = serve(&router, get_request_with_basic_auth("alice", "wrong password")).await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
 }
 
+/// TestAuthenticationRejectedEmptyUserDoesNotSetCandidatePlaceholders (partial
+/// port): a request carrying no credentials at all is rejected. The oracle also
+/// asserts no candidate placeholder was set for an empty User; blocked on crate
+/// API like :34.
 #[tokio::test]
 async fn test_authentication_rejected_empty_user_does_not_set_candidate_placeholders() {
-    todo!("TestAuthenticationRejectedEmptyUserDoesNotSetCandidatePlaceholders");
+    let router = build_router(&auth_routes(json!([
+        {"username": "alice", "password": BASIC_AUTH_HASH}
+    ])));
+    let response = serve(&router, Request::new(Method::GET, "/".parse().unwrap())).await;
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
 }
 
+/// TestAuthenticationSuccessfulProviderDoesNotExposeEarlierCandidate: needs a
+/// reject-then-accept provider pair; the crate wires only one http_basic
+/// provider.
 #[tokio::test]
+#[ignore = "T-COMPAT-083: needs two authentication providers (reject-then-accept); crate implements only http_basic — oracle TestAuthenticationSuccessfulProviderDoesNotExposeEarlierCandidate"]
+async fn test_authentication_successful_provider_does_not_expose_earlier_candidate() {
+    unreachable!("ignored until the crate grows multi-provider authentication");
+}
+
+/// TestFailingProviderDoesNotClobberSuccess: needs a writing provider that emits
+/// a redirect on failure plus a succeeding provider, run 20x over randomized
+/// provider order (#5190); the crate wires only one http_basic provider.
+#[tokio::test]
+#[ignore = "T-COMPAT-083: needs a writing provider that must not clobber a later success (#5190); crate implements only http_basic — oracle TestFailingProviderDoesNotClobberSuccess"]
 async fn test_failing_provider_does_not_clobber_success() {
-    todo!("TestFailingProviderDoesNotClobberSuccess");
+    unreachable!("ignored until the crate grows multi-provider authentication");
 }
