@@ -29,9 +29,9 @@
 //!     :444/:468) — complex writer buffering; deferred.
 
 use base64::Engine as _;
-use caddy_rs_http::{Body, Handler, Outcome, Request, Response, Router, RouterBuilder};
-use http::{header, HeaderMap, Method, StatusCode};
-use http_body_util::BodyExt;
+use bytes::Bytes;
+use caddy_rs_http::{Handler, Outcome, Request, Response, Router, RouterBuilder};
+use http::{header, Method, StatusCode};
 use serde_json::{json, Value};
 
 /// bcrypt (cost 4) hash of "correct horse" — the oracle's `testBasicAuthHash`.
@@ -56,7 +56,10 @@ fn build_router_result(routes: Value) -> Result<Router, String> {
         .map_err(|e| format!("{e:?}"))
 }
 
-fn serve(router: &Router, request: Request) -> std::pin::Pin<Box<dyn std::future::Future<Output = caddy_rs_http::Response> + Send>> {
+fn serve(
+    router: &Router,
+    request: Request,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = caddy_rs_http::Response> + Send + '_>> {
     Box::pin(async move {
         match router.handle_outcome(request).await.expect("serves") {
             Outcome::Respond(response) => response,
@@ -69,8 +72,8 @@ fn post_request(path: &str) -> Request {
     Request::new(Method::POST, path.parse().unwrap())
 }
 
-async fn body_of(response: Response) -> String {
-    response.into_buffered().await.expect("body").body_text()
+fn body_of(response: &Response) -> String {
+    String::from_utf8_lossy(&response.body).into_owned()
 }
 
 // ============================ M1: requestbody ============================
@@ -81,19 +84,12 @@ async fn body_of(response: Response) -> String {
 // crate's own unit-test pattern: `handle()` always Continues; max_size is recorded
 // as a body limit the router enforces lazily (413) before a body-consuming handler.
 
-/// bcrypt (cost 4) hash of "correct horse" — the oracle's `testBasicAuthHash`.
-const BASIC_AUTH_HASH: &str = "$2a$04$XziKIb5ayw0suaNwlK.1vOqOj9gEveGnkq.anOrdVrnkN5z1bA2A.";
-
 fn request_body_handler(config: Value) -> caddy_rs_http::handlers::RequestBodyHandler {
     caddy_rs_http::handlers::RequestBodyHandler::from_json(&config, "handle[0]")
         .expect("request_body config builds")
 }
 
-fn post_request(path: &str) -> Request {
-    Request::new(Method::POST, path.parse().unwrap())
-}
-
-async fn handled_body(handler: &caddy_rs_http::handlers::RequestBodyHandler, mut request: Request) -> Request {
+async fn handled_body(handler: &caddy_rs_http::handlers::RequestBodyHandler, request: Request) -> Request {
     let Outcome::Continue(request) = handler.handle(request).await.expect("continues") else {
         panic!("request_body always continues");
     };
@@ -123,7 +119,7 @@ async fn test_request_body_set_still_replaces_known_placeholders() {
     let mut request = post_request("/upload");
     request
         .headers
-        .insert("x-api-key".parse().unwrap(), "s3cret".parse().unwrap());
+        .insert("x-api-key".parse::<http::HeaderName>().unwrap(), "s3cret".parse::<http::HeaderValue>().unwrap());
     let request = handled_body(&handler, request).await;
     assert_eq!(request.body, Bytes::from_static(br#"{"token":"s3cret"}"#));
     assert_eq!(
@@ -148,7 +144,7 @@ async fn test_request_body_set_header_placeholders() {
     let mut request = post_request("/upload");
     request
         .headers
-        .insert("x-api-key".parse().unwrap(), "secret-token".parse().unwrap());
+        .insert("x-api-key".parse::<http::HeaderName>().unwrap(), "secret-token".parse::<http::HeaderValue>().unwrap());
     let request = handled_body(&handler, request).await;
     assert_eq!(
         request.body,
@@ -185,11 +181,11 @@ async fn test_request_body_max_size() {
     sender.send(Ok(Bytes::from_static(b"01234567"))).await.unwrap();
     sender.send(Ok(Bytes::from_static(b"89"))).await.unwrap();
     drop(sender);
-    let mut request = post_request("/upload")
+    let request = post_request("/upload")
         .with_streaming_body(caddy_rs_http::RequestBody::streaming(
             caddy_rs_http::StreamingBody::from_chunks(receiver),
         ));
-    let request = handled_body(&handler, request).await;
+    let mut request = handled_body(&handler, request).await;
     let error = request
         .take_body()
         .collect(None)
@@ -204,13 +200,13 @@ async fn test_request_body_max_size() {
     let (sender, receiver) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, caddy_rs_http::body::BodyError>>(4);
     sender.send(Ok(Bytes::from_static(b"01234567"))).await.unwrap();
     drop(sender);
-    let mut request = post_request("/upload")
+    let request = post_request("/upload")
         .with_streaming_body(caddy_rs_http::RequestBody::streaming(
             caddy_rs_http::StreamingBody::from_chunks(receiver),
         ));
-    let request = handled_body(&handler, request).await;
+    let mut request = handled_body(&handler, request).await;
     let body = request.take_body().collect(None).await.expect("within limit");
-    assert_eq!(body.to_bytes(), Bytes::from_static(b"01234567"));
+    assert_eq!(body, Bytes::from_static(b"01234567"));
 }
 
 // ========================= M2: errors_randstring =========================
@@ -301,7 +297,7 @@ async fn test_basic_auth_provision_keeps_unknown_placeholders_in_username() {
     )
     .await;
     assert_eq!(response.status, StatusCode::OK);
-    assert_eq!(response.body_text().await, "alice-{not-a-placeholder}");
+    assert_eq!(body_of(&response), "alice-{not-a-placeholder}");
 }
 
 /// TestBasicAuthProvisionExpandsKnownPlaceholdersInUsername: a known placeholder
@@ -314,7 +310,7 @@ async fn test_basic_auth_provision_expands_known_placeholders_in_username() {
     ])));
     let response = serve(&router, get_request_with_basic_auth("bob", "correct horse")).await;
     assert_eq!(response.status, StatusCode::OK);
-    assert_eq!(response.body_text().await, "bob");
+    assert_eq!(body_of(&response), "bob");
 }
 
 /// TestBasicAuthProvisionRejectsBracedPasswordInsteadOfRewritingIt: a password
@@ -322,10 +318,12 @@ async fn test_basic_auth_provision_expands_known_placeholders_in_username() {
 /// a braced value is a mistake and must be rejected, not quietly rewritten.
 #[tokio::test]
 async fn test_basic_auth_provision_rejects_braced_password_instead_of_rewriting_it() {
-    let error = build_router_result(basic_auth_routes(json!([
+    let error = match build_router_result(basic_auth_routes(json!([
         {"username": "alice", "password": "ab{cd}ef"}
-    ])))
-    .expect_err("braced password must be rejected at provision time");
+    ]))) {
+        Ok(_) => panic!("braced password must be rejected at provision time"),
+        Err(error) => error,
+    };
     assert!(
         error.contains("password") || error.contains("braces") || error.contains("hash"),
         "{error}"
@@ -378,11 +376,12 @@ async fn test_basic_auth_hash_cache_concurrent_requests() {
     ])));
     let passwords = ["correct horse", "aaa", "bbb", "ccc"];
     let mut tasks = Vec::new();
+    let router = std::sync::Arc::new(router);
     for i in 0..64 {
-        let router = &router;
+        let router = std::sync::Arc::clone(&router);
         let password = passwords[i % passwords.len()];
         tasks.push(tokio::spawn(async move {
-            let response = serve(router, get_request_with_basic_auth("alice", password)).await;
+            let response = serve(&router, get_request_with_basic_auth("alice", password)).await;
             (password, response.status)
         }));
     }
@@ -410,7 +409,7 @@ async fn test_basic_auth_hash_cache_concurrent_requests() {
 // tables kept; `Validate` and the three ServeHTTP fns port through the handler.
 
 fn encode_routes(encodings: Value, extra: Value) -> Value {
-    let mut encode = json!({"handler": "encode", "encodings": encodings, "min_length": 1});
+    let mut encode = json!({"handler": "encode", "encodings": encodings, "minimum_length": 1});
     if let Some(object) = extra.as_object() {
         for (key, value) in object {
             encode[key.clone()] = value.clone();
@@ -491,7 +490,7 @@ async fn test_validate() {
 /// semicolon-separated lists are not the directive.
 #[tokio::test]
 async fn test_serve_http_response_no_transform() {
-    let cases: [(Option<&str>, bool); 9] = [
+    let cases: [(Option<&str>, bool); 7] = [
         (None, true),
         (Some("no-cache, no-transform"), false),
         (Some("max-age=0, No-Transform"), false),
@@ -507,7 +506,7 @@ async fn test_serve_http_response_no_transform() {
         };
         let routes = json!([{
             "handle": [
-                {"handler": "encode", "encodings": {"gzip": {}}, "min_length": 1},
+                {"handler": "encode", "encodings": {"gzip": {}}, "minimum_length": 1},
                 {"handler": "static_response", "body": "hello", "headers": headers}
             ]
         }]);
@@ -576,8 +575,8 @@ async fn test_serve_http_multiple_accept_encoding_lines() {
         .append(header::ACCEPT_ENCODING, "zstd".parse().unwrap());
     let response = serve(&router, request).await;
     assert_eq!(
-        response.headers.get(header::CONTENT_ENCODING).map(|v| v.as_str()),
-        Some("zstd"),
+        response.headers.get(header::CONTENT_ENCODING).map(|v| v.to_str().ok()),
+        Some(Some("zstd")),
         "expected Content-Encoding zstd"
     );
 }
@@ -680,7 +679,7 @@ async fn test_authentication_successful_user_sets_user_placeholders_only() {
     )
     .await;
     assert_eq!(response.status, StatusCode::OK);
-    assert_eq!(response.body_text().await, "alice");
+    assert_eq!(body_of(&response), "alice");
 }
 
 /// TestAuthenticationRejectedUserSetsCandidatePlaceholders (partial port): a
