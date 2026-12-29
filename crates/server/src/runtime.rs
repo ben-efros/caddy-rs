@@ -171,7 +171,10 @@ fn missing_certificates_error(
                     .iter()
                     .map(|host| format!("`{host}`"))
                     .collect();
-                format!("host matcher {} is not covered by the plan", entries.join(", "))
+                format!(
+                    "host matcher {} is not covered by the plan",
+                    entries.join(", ")
+                )
             };
             // The plan does not track per-subject listener addresses, so the managed subjects are
             // annotated with this server's listeners.
@@ -187,7 +190,10 @@ fn missing_certificates_error(
                     .iter()
                     .map(|subject| format!("`{subject}`"))
                     .collect();
-                format!("the plan manages subjects {} on listeners {listeners}", entries.join(", "))
+                format!(
+                    "the plan manages subjects {} on listeners {listeners}",
+                    entries.join(", ")
+                )
             };
             format!(
                 "automatic HTTPS resolved no certificate for it: {hosts}, and {managed}; add \
@@ -2582,11 +2588,11 @@ impl ServerRuntime {
                                             subjects: context.subjects,
                                         },
                                     ) {
-                                    Some(error) => return Err(error),
-                                    // `stock_compat`: no subjects were derived and nothing is
-                                    // loaded, so this listener carries an empty resolver, exactly
-                                    // as upstream leaves it. Handshakes fail; the apply does not.
-                                    None => Arc::new(CertificateResolver::default()),
+                                        Some(error) => return Err(error),
+                                        // `stock_compat`: no subjects were derived and nothing is
+                                        // loaded, so this listener carries an empty resolver, exactly
+                                        // as upstream leaves it. Handshakes fail; the apply does not.
+                                        None => Arc::new(CertificateResolver::default()),
                                     }
                                 }
                             };

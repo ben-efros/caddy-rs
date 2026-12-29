@@ -2854,7 +2854,8 @@ async fn automatic_arm_names_the_uncovered_host_and_the_plan_gap() {
         "T-TLS-104: the automatic arm names the listeners and the empty subject set: {message}"
     );
     assert!(
-        message.contains("add the host to a policy's `subjects` under `apps.tls.automation.policies`"),
+        message
+            .contains("add the host to a policy's `subjects` under `apps.tls.automation.policies`"),
         "T-TLS-104: the automatic arm advises adding the host to a policy: {message}"
     );
     // The manual arm's cause must not leak into the automatic arm.

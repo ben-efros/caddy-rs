@@ -209,7 +209,10 @@ async fn client_authentication_unmarshal_caddyfile_with_directive_name() {
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("require request"), "unexpected error: {error}");
+    assert!(
+        error.contains("require request"),
+        "unexpected error: {error}"
+    );
 
     // `mode` with no argument (non-string token) errors.
     let error = TlsServerOptions::from_connection_policies_with_stock_compat(
@@ -246,7 +249,10 @@ async fn client_authentication_unmarshal_caddyfile_with_directive_name() {
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("trusted_ca_cert"), "unexpected error: {error}");
+    assert!(
+        error.contains("trusted_ca_cert"),
+        "unexpected error: {error}"
+    );
 
     // `trusted_ca_cert <der>` adapts successfully (CARaw → inline roots).
     let options = TlsServerOptions::from_connection_policies_with_stock_compat(
@@ -303,7 +309,10 @@ async fn client_authentication_unmarshal_caddyfile_with_directive_name() {
     )
     .unwrap_err()
     .to_string();
-    assert!(conflict.contains("conflicting"), "unexpected error: {conflict}");
+    assert!(
+        conflict.contains("conflicting"),
+        "unexpected error: {conflict}"
+    );
 
     let leaf_ok = TlsServerOptions::from_connection_policies_with_stock_compat(
         Some(&[json!({
@@ -434,7 +443,10 @@ async fn client_authentication_verify_connection_passes_raw_certs_to_verifiers()
         .verify_client_certificate(&[b"peer-cert-raw".to_vec()], &[])
         .unwrap();
     assert!(*verifier.called.lock().unwrap());
-    assert_eq!(*verifier.raw_certs.lock().unwrap(), vec![b"peer-cert-raw".to_vec()]);
+    assert_eq!(
+        *verifier.raw_certs.lock().unwrap(),
+        vec![b"peer-cert-raw".to_vec()]
+    );
     assert_eq!(*verifier.verified_chain_count.lock().unwrap(), 0);
 }
 
@@ -447,7 +459,10 @@ async fn client_authentication_verify_connection_returns_verifier_error() {
         .verify_client_certificate(&[b"peer-cert-raw".to_vec()], &[])
         .unwrap_err()
         .to_string();
-    assert!(error.contains("verify failed"), "expected error, got: {error}");
+    assert!(
+        error.contains("verify failed"),
+        "expected error, got: {error}"
+    );
     assert!(*verifier.called.lock().unwrap());
 }
 

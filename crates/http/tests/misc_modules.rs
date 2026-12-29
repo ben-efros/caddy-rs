@@ -89,7 +89,10 @@ fn request_body_handler(config: Value) -> caddy_rs_http::handlers::RequestBodyHa
         .expect("request_body config builds")
 }
 
-async fn handled_body(handler: &caddy_rs_http::handlers::RequestBodyHandler, request: Request) -> Request {
+async fn handled_body(
+    handler: &caddy_rs_http::handlers::RequestBodyHandler,
+    request: Request,
+) -> Request {
     let Outcome::Continue(request) = handler.handle(request).await.expect("continues") else {
         panic!("request_body always continues");
     };
@@ -117,9 +120,10 @@ async fn test_request_body_set_still_replaces_known_placeholders() {
         "set": r#"{"token":"{http.request.header.X-Api-Key}"}"#
     }));
     let mut request = post_request("/upload");
-    request
-        .headers
-        .insert("x-api-key".parse::<http::HeaderName>().unwrap(), "s3cret".parse::<http::HeaderValue>().unwrap());
+    request.headers.insert(
+        "x-api-key".parse::<http::HeaderName>().unwrap(),
+        "s3cret".parse::<http::HeaderValue>().unwrap(),
+    );
     let request = handled_body(&handler, request).await;
     assert_eq!(request.body, Bytes::from_static(br#"{"token":"s3cret"}"#));
     assert_eq!(
@@ -142,9 +146,10 @@ async fn test_request_body_set_header_placeholders() {
 
     // Present header resolves to its value.
     let mut request = post_request("/upload");
-    request
-        .headers
-        .insert("x-api-key".parse::<http::HeaderName>().unwrap(), "secret-token".parse::<http::HeaderValue>().unwrap());
+    request.headers.insert(
+        "x-api-key".parse::<http::HeaderName>().unwrap(),
+        "secret-token".parse::<http::HeaderValue>().unwrap(),
+    );
     let request = handled_body(&handler, request).await;
     assert_eq!(
         request.body,
@@ -177,14 +182,17 @@ async fn test_request_body_max_size() {
     assert_eq!(request.body, Bytes::from_static(b"01234567"));
 
     // Unknown length over the limit (chunked => streaming): fails on read.
-    let (sender, receiver) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, caddy_rs_http::body::BodyError>>(4);
-    sender.send(Ok(Bytes::from_static(b"01234567"))).await.unwrap();
+    let (sender, receiver) =
+        tokio::sync::mpsc::channel::<std::result::Result<Bytes, caddy_rs_http::body::BodyError>>(4);
+    sender
+        .send(Ok(Bytes::from_static(b"01234567")))
+        .await
+        .unwrap();
     sender.send(Ok(Bytes::from_static(b"89"))).await.unwrap();
     drop(sender);
-    let request = post_request("/upload")
-        .with_streaming_body(caddy_rs_http::RequestBody::streaming(
-            caddy_rs_http::StreamingBody::from_chunks(receiver),
-        ));
+    let request = post_request("/upload").with_streaming_body(
+        caddy_rs_http::RequestBody::streaming(caddy_rs_http::StreamingBody::from_chunks(receiver)),
+    );
     let mut request = handled_body(&handler, request).await;
     let error = request
         .take_body()
@@ -197,15 +205,22 @@ async fn test_request_body_max_size() {
     );
 
     // Unknown length within the limit: delivered unchanged.
-    let (sender, receiver) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, caddy_rs_http::body::BodyError>>(4);
-    sender.send(Ok(Bytes::from_static(b"01234567"))).await.unwrap();
+    let (sender, receiver) =
+        tokio::sync::mpsc::channel::<std::result::Result<Bytes, caddy_rs_http::body::BodyError>>(4);
+    sender
+        .send(Ok(Bytes::from_static(b"01234567")))
+        .await
+        .unwrap();
     drop(sender);
-    let request = post_request("/upload")
-        .with_streaming_body(caddy_rs_http::RequestBody::streaming(
-            caddy_rs_http::StreamingBody::from_chunks(receiver),
-        ));
+    let request = post_request("/upload").with_streaming_body(
+        caddy_rs_http::RequestBody::streaming(caddy_rs_http::StreamingBody::from_chunks(receiver)),
+    );
     let mut request = handled_body(&handler, request).await;
-    let body = request.take_body().collect(None).await.expect("within limit");
+    let body = request
+        .take_body()
+        .collect(None)
+        .await
+        .expect("within limit");
     assert_eq!(body, Bytes::from_static(b"01234567"));
 }
 
@@ -339,10 +354,22 @@ async fn test_basic_auth_provision_rejects_usernames_that_collide_after_expansio
 
     let cases: [(&str, &str, bool); 5] = [
         ("carol", "carol", true),
-        ("{env.CADDYTEST_BASICAUTH_X}", "{env.CADDYTEST_BASICAUTH_Y}", true),
+        (
+            "{env.CADDYTEST_BASICAUTH_X}",
+            "{env.CADDYTEST_BASICAUTH_Y}",
+            true,
+        ),
         ("carol", "{env.CADDYTEST_BASICAUTH_Y}", true),
-        ("{env.CADDYTEST_BASICAUTH_X}", "{env.CADDYTEST_BASICAUTH_X}", true),
-        ("{env.CADDYTEST_BASICAUTH_X}", "{env.CADDYTEST_BASICAUTH_Z}", false),
+        (
+            "{env.CADDYTEST_BASICAUTH_X}",
+            "{env.CADDYTEST_BASICAUTH_X}",
+            true,
+        ),
+        (
+            "{env.CADDYTEST_BASICAUTH_X}",
+            "{env.CADDYTEST_BASICAUTH_Z}",
+            false,
+        ),
     ];
     for (first, second, want_err) in cases {
         let result = build_router_result(basic_auth_routes(json!([
@@ -350,7 +377,10 @@ async fn test_basic_auth_provision_rejects_usernames_that_collide_after_expansio
             {"username": second, "password": BASIC_AUTH_HASH}
         ])));
         if want_err {
-            assert!(result.is_err(), "{first} + {second}: expected a duplicate username error");
+            assert!(
+                result.is_err(),
+                "{first} + {second}: expected a duplicate username error"
+            );
         } else {
             assert!(result.is_ok(), "{first} + {second}: unexpected error");
         }
@@ -392,7 +422,10 @@ async fn test_basic_auth_hash_cache_concurrent_requests() {
         } else {
             StatusCode::UNAUTHORIZED
         };
-        assert_eq!(status, want, "password {password:?}: status {status}, want {want}");
+        assert_eq!(
+            status, want,
+            "password {password:?}: status {status}, want {want}"
+        );
     }
 }
 
@@ -465,14 +498,14 @@ async fn test_prefer_order() {
 async fn test_validate() {
     let encodings = json!({"gzip": {}, "zstd": {}});
     let cases: [(Vec<&str>, bool); 8] = [
-        (vec!["zstd", "gzip"], false),          // valid order, 2 of 2
-        (vec!["gzip"], false),                  // valid order, 1 of 2
-        (vec![], false),                        // no prefer list
-        (vec!["gzip", "zstd", "gzip"], true),   // duplicate encoder
-        (vec!["zstd", "zstd"], true),           // duplicate encoder
-        (vec!["gzip", "br"], true),             // br not enabled
-        (vec!["br", "gzip"], true),             // br not enabled
-        (vec!["gzip", "deflate"], true),        // deflate not enabled
+        (vec!["zstd", "gzip"], false),        // valid order, 2 of 2
+        (vec!["gzip"], false),                // valid order, 1 of 2
+        (vec![], false),                      // no prefer list
+        (vec!["gzip", "zstd", "gzip"], true), // duplicate encoder
+        (vec!["zstd", "zstd"], true),         // duplicate encoder
+        (vec!["gzip", "br"], true),           // br not enabled
+        (vec!["br", "gzip"], true),           // br not enabled
+        (vec!["gzip", "deflate"], true),      // deflate not enabled
     ];
     for (prefer, want_err) in cases {
         let extra = json!({"prefer": prefer});
@@ -575,7 +608,10 @@ async fn test_serve_http_multiple_accept_encoding_lines() {
         .append(header::ACCEPT_ENCODING, "zstd".parse().unwrap());
     let response = serve(&router, request).await;
     assert_eq!(
-        response.headers.get(header::CONTENT_ENCODING).map(|v| v.to_str().ok()),
+        response
+            .headers
+            .get(header::CONTENT_ENCODING)
+            .map(|v| v.to_str().ok()),
         Some(Some("zstd")),
         "expected Content-Encoding zstd"
     );
@@ -692,7 +728,11 @@ async fn test_authentication_rejected_user_sets_candidate_placeholders() {
     let router = build_router(&auth_routes(json!([
         {"username": "alice", "password": BASIC_AUTH_HASH}
     ])));
-    let response = serve(&router, get_request_with_basic_auth("alice", "wrong password")).await;
+    let response = serve(
+        &router,
+        get_request_with_basic_auth("alice", "wrong password"),
+    )
+    .await;
     assert_eq!(response.status, StatusCode::UNAUTHORIZED);
 }
 

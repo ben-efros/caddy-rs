@@ -57,7 +57,10 @@ use caddy_rs_tls::{
 #[tokio::test]
 async fn acme_issuer_expand_placeholders() {
     std::env::set_var("CADDY_TEST_CA_URL", "https://acme.example.com/directory");
-    std::env::set_var("CADDY_TEST_TEST_CA_URL", "https://acme2.example.com/directory");
+    std::env::set_var(
+        "CADDY_TEST_TEST_CA_URL",
+        "https://acme2.example.com/directory",
+    );
     std::env::set_var("CADDY_TEST_EAB_KEY_ID", "example-key-id");
     std::env::set_var("CADDY_TEST_EAB_MAC_KEY", "example-mac-key");
 
@@ -80,7 +83,9 @@ async fn acme_issuer_expand_placeholders() {
     let test_ca = resolve_env_placeholders(config.test_ca.as_deref().unwrap())
         .expect("test CA placeholder resolves");
     assert_eq!(test_ca, "https://acme2.example.com/directory");
-    let external_account = config.external_account.expect("external account is configured");
+    let external_account = config
+        .external_account
+        .expect("external account is configured");
     let key_id = resolve_env_placeholders(&external_account.kid).expect("EAB key id resolves");
     assert_eq!(key_id, "example-key-id");
     let mac_key =
@@ -92,7 +97,9 @@ async fn acme_issuer_expand_placeholders() {
     let error = resolve_env_placeholders("{env.CADDY_TEST_DEFINITELY_UNSET_URL}")
         .expect_err("unset environment variable must fail");
     assert!(
-        error.to_string().contains("CADDY_TEST_DEFINITELY_UNSET_URL"),
+        error
+            .to_string()
+            .contains("CADDY_TEST_DEFINITELY_UNSET_URL"),
         "error must name the unset variable, got: {error}"
     );
 }
@@ -275,7 +282,10 @@ async fn internal_issuer_issue_generated_with_defaults() {
     // Issuer summary is the CA identifier (`local`); the issuer *module* name via the
     // `CertificateIssuer` trait is `"internal"`.
     assert_eq!(certificate.issuer, "local");
-    assert_eq!(<InternalIssuer as CertificateIssuer>::name(&issuer), "internal");
+    assert_eq!(
+        <InternalIssuer as CertificateIssuer>::name(&issuer),
+        "internal"
+    );
     assert!(!certificate.private_key_der.is_empty());
     assert!(certificate.not_before < certificate.not_after);
     // Leaf first, then the issuing intermediate; the two must differ.
@@ -299,10 +309,7 @@ async fn internal_issuer_issue_ca_loaded_from_file_storage() {
 
     // First issuer generates and persists the CA material under
     // `pki/authorities/local/{root,intermediate}.{crt,key}`.
-    let first = InternalIssuer::new(
-        Arc::new(storage()),
-        Box::new(MemoryStorage::new()),
-    );
+    let first = InternalIssuer::new(Arc::new(storage()), Box::new(MemoryStorage::new()));
     let first_chain = first
         .ca_certificates()
         .await
@@ -414,7 +421,10 @@ fn automation_policy_implicit_tailscale_managers_only() {
     let policy: AutomationPolicy =
         serde_json::from_value(json).expect("tailscale-managed automation policy parses");
 
-    assert_eq!(policy.subjects, vec!["test-node.example.ts.net".to_string()]);
+    assert_eq!(
+        policy.subjects,
+        vec!["test-node.example.ts.net".to_string()]
+    );
     // Go: `len(cfg.Issuers) != 0` fails — no issuers for a tailscale-managed ts.net policy.
     assert!(
         policy.issuers.is_empty(),
@@ -428,7 +438,9 @@ fn automation_policy_implicit_tailscale_managers_only() {
         .expect("tailscale manager policy");
     assert_eq!(managers.len(), 1);
     assert_eq!(
-        managers[0].get("module").and_then(serde_json::Value::as_str),
+        managers[0]
+            .get("module")
+            .and_then(serde_json::Value::as_str),
         Some("tls.get_certificate.tailscale")
     );
     // On-demand / stapling defaults stay off (Go's makeCertMagicConfig always sets the
@@ -465,6 +477,9 @@ fn automation_policy_implicit_tailscale_managers_only_catch_all() {
     // Round-trip: the `get_certificate` manager survives serialization unchanged.
     let round_tripped = serde_json::to_value(&policy).expect("policy serializes");
     let mut expected = BTreeMap::new();
-    expected.insert("get_certificate".to_string(), round_tripped["get_certificate"].clone());
+    expected.insert(
+        "get_certificate".to_string(),
+        round_tripped["get_certificate"].clone(),
+    );
     assert_eq!(round_tripped, serde_json::to_value(expected).unwrap());
 }
