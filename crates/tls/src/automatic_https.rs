@@ -1539,9 +1539,39 @@ impl AutomaticHttpsProvisioner {
                         }
                     }
                 }
+                Err(Error::Acme(acme_error)) => {
+                    if matches!(
+                        acme_error.as_ref(),
+                        crate::acme::AcmeError::Problem { .. }
+                            | crate::acme::AcmeError::UnexpectedStatus { .. }
+                    ) {
+                        // Soft: the ACME server rejected this subject (problem document or
+                        // non-problem error status). Serve a placeholder and let the
+                        // RenewalScheduler retry in the background.
+                        tracing::warn!(
+                            %subject,
+                            %acme_error,
+                            "automatic HTTPS: ACME server rejected subject; serving placeholder and retrying in background"
+                        );
+                        if let Ok(placeholder) = self.placeholder_certificate(subject) {
+                            if let Ok(()) =
+                                resolver.insert(TlsCertificate::from_cache_certificate_with_source(
+                                    &placeholder,
+                                    Some(format!("placeholder for {subject}")),
+                                )?)
+                            {
+                                managed.push(placeholder);
+                            }
+                        }
+                    } else {
+                        // Hard: ACME transport/decode/account failure — no amount of retrying
+                        // will fix a broken transport or missing account key.
+                        return Err(Error::Acme(acme_error));
+                    }
+                }
                 Err(other) => {
-                    // Any other hard error (ACME transport/trust failure, storage, I/O, TLS
-                    // config, certificate, ...): fail the apply immediately.
+                    // Any other hard error (storage, I/O, TLS config, certificate, ...): fail
+                    // the apply immediately.
                     return Err(other);
                 }
             }

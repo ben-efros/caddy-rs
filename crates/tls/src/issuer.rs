@@ -368,7 +368,7 @@ impl AcmeIssuerConfig {
         }
         crate::acme::read_root_certificates_pem_files(&self.trusted_roots_pem_files).map_err(
             |error| {
-                Error::Issuer(format!(
+                Error::Fatal(format!(
                     "invalid trusted roots for ACME CA `{}`: {error}",
                     self.ca
                 ))
