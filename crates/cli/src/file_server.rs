@@ -9,20 +9,20 @@
 //!
 //! Flags whose capability this build does not have are rejected before anything is started, with
 //! a located error naming the flag and the missing module/feature; none of them is silently
-//! ignored. `--domain` is rejected because this command does not wire automatic HTTPS: stock
-//! switches the default listener to `:443` and relies on Caddy's implicit automatic HTTPS for the
-//! host matcher, while caddy-rs activates automatic HTTPS only from an explicit
-//! `apps.tls.automation` configuration (DIV-0001); the command must not silently serve plaintext
-//! on `:80` instead.
+//! ignored.
 //!
-//! Supported: `--root`, `--listen` (default `:80`), `--browse`, `--templates` (when the
-//! `http.handlers.templates` module is compiled in), `--access-log`, `--no-compress`,
-//! `--precompressed` (gzip, br and zstd, the formats this build's `file_server` ships with).
+//! Supported: `--root`, `--listen` (default `:80`), `--domain` / `-d` (attaches a `host`
+//! matcher to the single route and switches the default listener to `:443`, matching stock's
+//! `caddy file-server`; stock builds no TLS app either — automatic HTTPS is implicit from the
+//! host matcher on a TLS listener, which is the DIV-0001 derivation this build implements),
+//! `--browse`, `--templates` (when the `http.handlers.templates` module is compiled in),
+//! `--access-log`, `--no-compress`, `--precompressed` (gzip, br and zstd, the formats this
+//! build's `file_server` ships with).
 //!
 //! Divergences from stock, all documented in `docs/CLI.md`: the browse page has no
 //! `reveal_symlinks`/`file_limit` support, so `--reveal-symlinks` and `--file-limit` are rejected
 //! rather than silently accepted; `--debug` is rejected because this build has no debug-level
-//! internal logging; `--domain` is rejected as described above.
+//! internal logging.
 
 use std::sync::Arc;
 
@@ -44,6 +44,10 @@ const IDLE_TIMEOUT: &str = "30s";
 const MAX_HEADER_BYTES: u64 = 10 * 1024;
 /// Caddy's default listener address when neither `--listen` nor `--domain` is given.
 const DEFAULT_LISTEN: &str = ":80";
+/// Stock's `certmagic.HTTPSPort`: the default listener when `--domain` is given without
+/// `--listen`; stock serves HTTPS there with automatic HTTPS implicit from the host matcher
+/// (DIV-0001), and this quick command builds no TLS app of its own.
+const DEFAULT_LISTEN_WITH_DOMAIN: &str = ":443";
 /// Stock `defaultDirEntryLimit`, the default for `--file-limit`.
 const DEFAULT_FILE_LIMIT: usize = 10_000;
 /// The precompressed formats this build's `file_server` serves.
@@ -51,7 +55,8 @@ const PRECOMPRESSED_FORMATS: [&str; 3] = ["gzip", "br", "zstd"];
 
 /// Arguments for `caddy-rs file-server`, after clap parsing.
 pub(crate) struct Args {
-    /// `--domain` / `-d` (unsupported: implies automatic HTTPS).
+    /// `--domain` / `-d`: attaches a `host` matcher to the single route; with no `--listen`
+    /// the listener defaults to `:443`.
     pub(crate) domain: String,
     /// `--root` / `-r`.
     pub(crate) root: String,
@@ -81,7 +86,11 @@ pub(crate) async fn run(args: Args) -> Result<()> {
     check_flags(&args, &registry)?;
 
     let listen = if args.listen.is_empty() {
-        DEFAULT_LISTEN.to_string()
+        if args.domain.is_empty() {
+            DEFAULT_LISTEN.to_string()
+        } else {
+            DEFAULT_LISTEN_WITH_DOMAIN.to_string()
+        }
     } else {
         args.listen.clone()
     };
@@ -117,17 +126,6 @@ pub(crate) async fn run(args: Args) -> Result<()> {
 /// uses the same code. All checks run before the generation store is loaded, so a rejected flag
 /// can never leave a listener behind.
 fn check_flags(args: &Args, registry: &ModuleRegistry) -> Result<()> {
-    if !args.domain.is_empty() {
-        return Err(located(
-            "--domain",
-            "this command does not wire automatic HTTPS: stock switches the default listener to \
-             :443 and relies on Caddy's implicit automatic HTTPS for the host matcher, while \
-             caddy-rs activates automatic HTTPS only from an explicit `apps.tls.automation` \
-             configuration (DIV-0001) that this quick command does not build. Serve the files \
-             from a Caddyfile/JSON configuration with a site address instead, or re-run without \
-             --domain",
-        ));
-    }
     if args.debug {
         return Err(located(
             "--debug",
@@ -252,10 +250,18 @@ fn build_config(args: &Args, listen: &str) -> Result<Config> {
     }
     handlers.push(Value::Object(file_server));
 
-    let route = Route {
+    let mut route = Route {
         handle: handlers,
         ..Default::default()
     };
+    // Stock attaches a single `host` matcher set to the route when `--domain` is given
+    // (modules/caddyhttp/fileserver/command.go, cmdFileServer): MatchHost serialises as
+    // `{"host": ["<domain>"]}`.
+    if !args.domain.is_empty() {
+        route.matcher_sets = vec![json!({
+            "host": [args.domain.clone()],
+        })];
+    }
 
     let mut server = HttpServer {
         listen: vec![listen.to_string()],

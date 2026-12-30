@@ -4993,6 +4993,11 @@ fn run_pingback_handshake_echoes_the_parent_token() {
 // real HTTP/1.1 request, and asserts the status/body. The helpers kill the child on drop, so a
 // failing assertion cannot leave a listener behind.
 
+/// Serialises the `:80`-binding file-server tests: `--domain` on `:443` derives an `:80`
+/// automatic-HTTPS listener (crate/tls/src/automatic_https.rs), which races any test that binds
+/// `:80` directly when tests run in parallel threads.
+static FILE_SERVER_PORT_80_LOCK: Mutex<()> = Mutex::new(());
+
 /// A spawned `caddy-rs file-server` process; killed on drop.
 struct FileServerProcess {
     child: Child,
@@ -5270,34 +5275,222 @@ fn file_server_templates_renders_the_served_page() {
     assert_eq!(response.body, "host=localhost\n");
 }
 
+/// Spawn `file-server` with `args` and wait for either the startup banner or an early exit.
+///
+/// The banner prints the listener the command actually used, so its presence proves the command
+/// accepted `--domain` and started a listener instead of rejecting the flag at startup.
+fn spawn_file_server_until_ready_or_failed(
+    directory: &Path,
+    args: &[&str],
+) -> (FileServerProcess, String) {
+    let mut process = spawn_file_server(directory, args);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if process
+            .child
+            .try_wait()
+            .expect("poll file-server child")
+            .is_some()
+        {
+            let stderr = process.stderr();
+            return (process, stderr);
+        }
+        let stderr = process.stderr();
+        if stderr.contains("Caddy serving static files on") {
+            return (process, stderr);
+        }
+        if Instant::now() >= deadline {
+            process.stop();
+            panic!(
+                "file-server neither started nor failed quickly: args {args:?}\nstderr:\n{stderr}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// GET `path` with a custom `Host` header, returning the parsed response.
+///
+/// Like `file_server_get`, but the caller chooses the `Host` value instead of `localhost`, which
+/// is what exercising a `host` matcher requires.
+fn file_server_get_with_host(
+    process: &FileServerProcess,
+    port: u16,
+    path: &str,
+    host: &str,
+) -> HttpResponse {
+    let target = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut response = Vec::new();
+    let mut last_error = None;
+    for _ in 0..100 {
+        let attempt = (|| -> std::io::Result<Vec<u8>> {
+            let mut stream = TcpStream::connect_timeout(&target, Duration::from_secs(5))?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}\r\n")?;
+            write!(stream, "Connection: close\r\n\r\n")?;
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response)?;
+            Ok(response)
+        })();
+        match attempt {
+            Ok(bytes) => {
+                response = bytes;
+                last_error = None;
+                break;
+            }
+            Err(error) => {
+                last_error = Some(error);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    if let Some(error) = last_error {
+        panic!(
+            "file-server request for {path} failed: {error}\nstderr:\n{}",
+            process.stderr()
+        );
+    }
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("response header terminator")
+        + 4;
+    let head = String::from_utf8_lossy(&response[..split]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("status code");
+    let headers = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        })
+        .collect();
+    HttpResponse {
+        status,
+        headers,
+        body: String::from_utf8_lossy(&response[split..]).into_owned(),
+    }
+}
+
 #[test]
-fn file_server_rejects_domain_with_a_located_error_before_starting_a_listener() {
+fn file_server_accepts_domain_and_defaults_to_443_without_listen() {
+    // Stock accepts `--domain` and switches the default listener to `:443`; it builds no TLS app
+    // itself — automatic HTTPS is implicit from the host matcher on a TLS listener (DIV-0001).
+    // The command must therefore not refuse `--domain`, and with no `--listen` it must not fall
+    // back to cleartext `:80`. Serialised on FILE_SERVER_PORT_80_LOCK because deriving automatic
+    // HTTPS on `:443` also opens an `:80` ACME listener, which races any direct `:80` binder.
+    let _guard = FILE_SERVER_PORT_80_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let directory = caddy_rs_test_support::private_tempdir();
-    let port = free_port();
-    let listen = format!("127.0.0.1:{port}");
-    let output = Command::new(binary())
-        .args([
-            "file-server",
+    let (mut server, log) =
+        spawn_file_server_until_ready_or_failed(directory.path(), &["--domain", "example.com"]);
+    server.stop();
+    // The banner proves the flag was accepted past check_flags and that the listener is
+    // `:443` (not `:80`). Stock's only other default is `:80`, so `:443` here is exactly the
+    // `:443` (certmagic.HTTPSPort) default that `--domain` implies; automatic HTTPS is then
+    // implicit from the host matcher on the TLS listener (DIV-0001), and this quick command
+    // builds no `apps.tls.automation` of its own (`tls: None` in the config).
+    assert!(
+        !log.contains("--domain: this command does not wire automatic HTTPS")
+            && !log.contains("Caddy serving static files on :80"),
+        "--domain must be accepted and must not default to :80 cleartext:\n{log}"
+    );
+    assert!(
+        log.contains(":443"),
+        "--domain must select the :443 listener (banner shows the address):\n{log}"
+    );
+}
+
+#[test]
+fn file_server_keeps_80_without_domain_and_matches_host_with_listen_80() {
+    // Without `--domain` the default listener stays `:80` (no automatic HTTPS attempt). With an
+    // explicit `--listen :80`, `--domain` wins over the `:443` default and the host matcher decides
+    // which requests are served: a matching Host gets the file, anything else matches no route and
+    // terminates with Caddy's empty 200 (DIV-0068). Both sides bind `:80` in this one test because
+    // `:80` can only be bound once per process. Serialised on FILE_SERVER_PORT_80_LOCK because
+    // `--domain` on `:443` derives an `:80` ACME listener in another test thread.
+    let _guard = FILE_SERVER_PORT_80_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let directory = caddy_rs_test_support::private_tempdir();
+    let (mut server, stderr) = spawn_file_server_until_ready_or_failed(directory.path(), &[]);
+    server.stop();
+    assert!(
+        stderr.contains("Caddy serving static files on :80"),
+        "without --domain the default listener must stay :80:\n{stderr}"
+    );
+    assert!(!stderr.contains("automatic HTTPS"), "\n{stderr}");
+
+    let root = directory.path().join("site");
+    std::fs::create_dir_all(&root).expect("create site root");
+    std::fs::write(root.join("hello.txt"), "hello from file-server\n").expect("write file");
+    let root_arg = root.to_str().expect("utf-8 root path").to_string();
+    let (mut server, _stderr) = spawn_file_server_until_ready_or_failed(
+        directory.path(),
+        &[
             "--domain",
             "example.com",
+            "--root",
+            &root_arg,
             "--listen",
-            &listen,
-        ])
-        .current_dir(directory.path())
-        .output()
-        .expect("run caddy-rs file-server --domain");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "stderr:\n{stderr}");
-    assert!(stderr.contains("--domain"), "stderr:\n{stderr}");
-    assert!(stderr.contains("automatic HTTPS"), "stderr:\n{stderr}");
-    assert!(
-        !stderr.contains("Caddy serving static files"),
-        "the command must not start a server; stderr:\n{stderr}"
+            ":80",
+        ],
     );
-    assert!(
-        TcpListener::bind(("127.0.0.1", port)).is_ok(),
-        "the listener address must not have been bound"
+    let response = file_server_get_with_host(&server, 80, "/hello.txt", "example.com");
+    assert_eq!(response.status, 200, "body: {:?}", response.body);
+    assert_eq!(response.body, "hello from file-server\n");
+    let response = file_server_get_with_host(&server, 80, "/hello.txt", "nope.example.com");
+    assert_eq!(response.status, 200);
+    assert!(response.body.is_empty(), "body: {:?}", response.body);
+    server.stop();
+}
+
+#[test]
+fn file_server_applies_the_host_matcher_with_an_explicit_listen() {
+    // Stock accepts `--domain` and honours an explicit `--listen` over the `:443` default. On the
+    // HTTP port (80) automatic HTTPS is skipped, so the host matcher can be exercised end to end
+    // without a real certificate: a matching Host is served, anything else matches no route and
+    // terminates with Caddy's empty 200 (DIV-0068). Serialised on FILE_SERVER_PORT_80_LOCK because
+    // `--domain` on `:443` in another test derives an `:80` ACME listener, racing a direct `:80`
+    // binder when tests run in parallel threads.
+    let _guard = FILE_SERVER_PORT_80_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let directory = caddy_rs_test_support::private_tempdir();
+    let root = directory.path().join("site");
+    std::fs::create_dir_all(&root).expect("create site root");
+    std::fs::write(root.join("hello.txt"), "hello from file-server\n").expect("write file");
+
+    // `:80` is the HTTP port, so `--domain` here does not derive TLS / attempt ACME; the explicit
+    // `--listen :80` wins over the `:443` default that `--domain` would otherwise imply.
+    let root_arg = root.to_str().expect("utf-8 root path").to_string();
+    let (mut server, _stderr) = spawn_file_server_until_ready_or_failed(
+        directory.path(),
+        &[
+            "--domain",
+            "example.com",
+            "--root",
+            &root_arg,
+            "--listen",
+            ":80",
+        ],
     );
+    // A matching Host header is served the file ...
+    let response = file_server_get_with_host(&server, 80, "/hello.txt", "example.com");
+    assert_eq!(response.status, 200, "body: {:?}", response.body);
+    assert_eq!(response.body, "hello from file-server\n");
+    // ... while a non-matching Host matches no route: an unmatched route terminates with Caddy's
+    // empty 200 (DIV-0068), which is exactly what the host matcher is there to decide.
+    let response = file_server_get_with_host(&server, 80, "/hello.txt", "nope.example.com");
+    assert_eq!(response.status, 200);
+    assert!(response.body.is_empty(), "body: {:?}", response.body);
+    server.stop();
 }
 
 #[test]
@@ -5909,6 +6102,12 @@ fn reverse_proxy_https_with_internal_certs_forces_the_internal_issuer_for_any_ho
 
 #[test]
 fn reverse_proxy_disable_redirects_does_not_bind_the_http_port() {
+    // Serialised with FILE_SERVER_PORT_80_LOCK: this test probes and binds :80, and the
+    // file-server `:80` tests (and `--domain`-derived `:443`/`:80` listeners) genuinely hold it.
+    // Without the lock they race: this test would panic on a bind it did not expect.
+    let _guard = FILE_SERVER_PORT_80_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // This asserts the child does *not* take :80, which only means something when :80 is free.
     match TcpListener::bind(("0.0.0.0", 80)) {
         Ok(probe) => drop(probe),
