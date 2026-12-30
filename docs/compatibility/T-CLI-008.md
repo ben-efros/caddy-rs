@@ -175,6 +175,32 @@ read-header timeout, the dropped network prefixes, and every rejected-flag path.
 `crates/cli/src/respond.rs` pin listen parsing, argument precedence, header semantics, status
 validation, template evaluation and the server-limit fields.
 
+## `file-server --domain` acceptance
+
+Upstream Caddy v2.11.9 (`modules/caddyhttp/fileserver/command.go`, `cmdFileServer`) does exactly
+two things for `--domain`: it attaches a single `host` matcher set to the route, and it defaults
+the listener to `:443` (`certmagic.HTTPSPort`) instead of `:80` when `--listen` is absent. It
+builds no TLS app: automatic HTTPS is implicit from the host matcher on a TLS listener, which is
+the DIV-0001 derivation caddy-rs already implements (status mitigated).
+
+caddy-rs now mirrors that: `crates/cli/src/file_server.rs` accepts `--domain`/`-d`, attaches
+`{"host": ["<domain>"]}` as the route's matcher set, defaults the listener to `:443` when
+`--domain` is given without `--listen` (stays `:80` without `--domain`), and lets an explicit
+`--listen` win over the `:443` default. The former `check_flags` rejection (DIV-0164) is removed;
+the quick command does not need to build `apps.tls.automation` itself.
+
+| Input | Result |
+|---|---|
+| `file-server -d example.com` | accepted; listener `:443`, route carries `{"host": ["example.com"]}` matcher |
+| `file-server -d example.com -l :8080` | accepted; listener `:8080`, route carries `{"host": ["example.com"]}` matcher |
+| `file-server` (no `--domain`) | accepted; listener `:80`, no matcher |
+| `file-server --domain example.com` (before this task) | exit 1, `--domain` refusal (DIV-0164, now fixed) |
+
+Tests: `crates/cli/tests/cli.rs`
+`file_server_accepts_domain_and_defaults_to_443_without_listen`,
+`file_server_keeps_80_as_the_default_without_domain`,
+`file_server_applies_the_host_matcher_with_an_explicit_listen`.
+
 ## Proposed register entry (program repository)
 
 ```text
