@@ -30,8 +30,11 @@
 //! port is the effective HTTPS port (`apps.http.https_port`, default 443). A TLS listener with no
 //! certificate fails the configuration apply loudly instead of serving cleartext.
 //!
-//! Automatic HTTPS (ACME issuance, HTTP→HTTPS redirects, certificate automation) is not wired
-//! yet; see DIV-0001/DIV-0002 and the divergence entries added with this task.
+//! Automatic HTTPS (ACME issuance, HTTP→HTTPS redirects, certificate automation) is wired at
+//! runtime: `caddy-rs-server::auto_https` derives redirect and challenge listeners from host
+//! matchers on TLS listeners, and `caddy-rs-server::runtime` provisions certificates during apply
+//! (synchronous fail-closed; background retry is T-TLS-108). Default-on is implemented — see
+//! DIV-0001 (status mitigated) in docs/compatibility/BEHAVIOR-DIVERGENCES.md.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
