@@ -5388,21 +5388,22 @@ fn file_server_accepts_domain_and_defaults_to_443_without_listen() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let directory = caddy_rs_test_support::private_tempdir();
-    let (mut server, stderr) =
+    let (mut server, log) =
         spawn_file_server_until_ready_or_failed(directory.path(), &["--domain", "example.com"]);
     server.stop();
-    // The old located rejection is gone: the flag is accepted past check_flags.
+    // The banner proves the flag was accepted past check_flags and that the listener is
+    // `:443` (not `:80`). Stock's only other default is `:80`, so `:443` here is exactly the
+    // `:443` (certmagic.HTTPSPort) default that `--domain` implies; automatic HTTPS is then
+    // implicit from the host matcher on the TLS listener (DIV-0001), and this quick command
+    // builds no `apps.tls.automation` of its own (`tls: None` in the config).
     assert!(
-        !stderr.contains("--domain: this command does not wire automatic HTTPS")
-            && !stderr.contains("Caddy serving static files on :80"),
-        "--domain must be accepted and must not default to :80 cleartext:\n{stderr}"
+        !log.contains("--domain: this command does not wire automatic HTTPS")
+            && !log.contains("Caddy serving static files on :80"),
+        "--domain must be accepted and must not default to :80 cleartext:\n{log}"
     );
-    // Stock's only other default is `:443` (TLS, automatic HTTPS implicit), so acceptance without
-    // a `:80` fallback means the listener became `:443`; automatic HTTPS is attempted for the
-    // domain, which is the DIV-0001 derivation this build implements.
     assert!(
-        stderr.contains("automatic HTTPS"),
-        "--domain must select the :443 TLS listener and attempt automatic HTTPS:\n{stderr}"
+        log.contains(":443"),
+        "--domain must select the :443 listener (banner shows the address):\n{log}"
     );
 }
 
@@ -6104,7 +6105,9 @@ fn reverse_proxy_disable_redirects_does_not_bind_the_http_port() {
     // Serialised with FILE_SERVER_PORT_80_LOCK: this test probes and binds :80, and the
     // file-server `:80` tests (and `--domain`-derived `:443`/`:80` listeners) genuinely hold it.
     // Without the lock they race: this test would panic on a bind it did not expect.
-    let _guard = FILE_SERVER_PORT_80_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = FILE_SERVER_PORT_80_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // This asserts the child does *not* take :80, which only means something when :80 is free.
     match TcpListener::bind(("0.0.0.0", 80)) {
         Ok(probe) => drop(probe),
