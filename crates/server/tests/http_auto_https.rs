@@ -1335,6 +1335,7 @@ fn two_loopback_sites_config(
     b_listen: &str,
     http_port: u16,
     storage_root: &str,
+    plain_listen: Option<&str>,
 ) -> Config {
     let server = |listen: &str, host: &str| {
         serde_json::json!({
@@ -1346,6 +1347,18 @@ fn two_loopback_sites_config(
             }]
         })
     };
+    let mut servers = serde_json::json!({
+        "a": server(a_listen, "a.example"),
+        "b": server(b_listen, "b.example")
+    });
+    if let Some(plain_listen) = plain_listen {
+        // A configured cleartext listener (no TLS policies) on the HTTP port; every request that
+        // the automatic-HTTPS pre-router does not answer reaches this route.
+        servers["plain"] = serde_json::json!({
+            "listen": [plain_listen],
+            "routes": [{"handle": [{"handler": "static_response", "body": "plain"}]}]
+        });
+    }
     Config::from_value(serde_json::json!({
         "admin": {"disabled": true},
         "storage": {"module": "file_system", "root": storage_root},
@@ -1356,10 +1369,7 @@ fn two_loopback_sites_config(
             }]}},
             "http": {
                 "http_port": http_port,
-                "servers": {
-                    "a": server(a_listen, "a.example"),
-                    "b": server(b_listen, "b.example")
-                }
+                "servers": servers
             }
         }
     }))
@@ -1401,6 +1411,7 @@ async fn redirect_listener_hides_sites_bound_to_other_addresses() {
             &format!("127.0.0.2:{b_port}"),
             http_port,
             &root,
+            None,
         ))
         .expect("config validates");
     let mut runtime = ServerRuntime::new(Arc::clone(&store))
@@ -1457,6 +1468,112 @@ async fn redirect_listener_hides_sites_bound_to_other_addresses() {
         comparable(plain_get(b, "unknown.example", "/.well-known/acme-challenge/tok-a").await);
     assert_eq!(hidden, unknown_challenge);
     assert!(!hidden.2.contains("thumbprint"));
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn wildcard_listener_answers_only_for_hosts_bound_to_the_local_address() {
+    // T-TLS-109 security requirement for a wildcard cleartext listener (here a configured
+    // `:<http_port>` server): the same listener is reachable through 127.0.0.1 and 127.0.0.2, and
+    // must answer for a site only on the address that site is bound to. A Host bound to the other
+    // local address gets exactly the response an unknown Host gets (the plain server's route).
+    let (a_port, b_port, http_port) = (
+        free_loopback_port(),
+        free_loopback_port(),
+        free_loopback_port(),
+    );
+    let directory = caddy_rs_test_support::private_tempdir();
+    let root = directory.path().to_string_lossy().to_string();
+    let store = Arc::new(GenerationStore::with_builtin_registry());
+    store
+        .load(two_loopback_sites_config(
+            &format!("127.0.0.1:{a_port}"),
+            &format!("127.0.0.2:{b_port}"),
+            http_port,
+            &root,
+            Some(&format!(":{http_port}")),
+        ))
+        .expect("config validates");
+    let mut runtime = ServerRuntime::new(Arc::clone(&store))
+        .with_acme_transport(Arc::new(FakeCa::new(false)))
+        .with_data_root(directory.path());
+    runtime.apply().await.expect("automatic HTTPS apply");
+    let wildcard = runtime
+        .listener_address(&format!(":{http_port}"))
+        .expect("configured wildcard listener");
+    assert!(
+        runtime
+            .listener_address(&format!("127.0.0.1:{http_port}"))
+            .is_none(),
+        "the configured wildcard covers both sites, so nothing more is derived"
+    );
+    let on = |last: u8| {
+        std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, last)),
+            wildcard.port(),
+        )
+    };
+    let (on_a, on_b) = (on(1), on(2));
+
+    // Own site, own address: redirected with its own port.
+    let (status, headers, _) = plain_get(on_a, "a.example", "/p").await;
+    assert_eq!(status, 308);
+    let expected = format!("https://a.example:{a_port}/p");
+    assert_eq!(header(&headers, "location"), Some(expected.as_str()));
+    let (status, headers, _) = plain_get(on_b, "b.example", "/").await;
+    assert_eq!(status, 308);
+    let expected = format!("https://b.example:{b_port}/");
+    assert_eq!(header(&headers, "location"), Some(expected.as_str()));
+
+    // The site bound to the other local address is invisible, whatever the Host spelling.
+    for (target, other) in [(on_a, "b.example"), (on_b, "a.example")] {
+        for host in [other, "B.Example.", "A.EXAMPLE:80"] {
+            if host
+                .to_ascii_lowercase()
+                .trim_end_matches('.')
+                .split(':')
+                .next()
+                != Some(other)
+            {
+                continue;
+            }
+            let unknown = comparable(plain_get(target, "unknown.example", "/p?q=1").await);
+            let elsewhere = comparable(plain_get(target, host, "/p?q=1").await);
+            assert_eq!(elsewhere, unknown, "{host} on {target}");
+            assert_eq!(
+                elsewhere.0, 200,
+                "falls through to the plain server's route"
+            );
+            assert!(header(&elsewhere.1, "location").is_none());
+        }
+    }
+
+    // ACME HTTP-01 follows the same scope: a token is served for a host only on its own address.
+    runtime
+        .challenge_tokens()
+        .insert("tok-a", "tok-a.thumbprint", "a.example")
+        .expect("token registers");
+    let (status, _, body) = plain_get(on_a, "a.example", "/.well-known/acme-challenge/tok-a").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "tok-a.thumbprint");
+    let hidden =
+        comparable(plain_get(on_b, "a.example", "/.well-known/acme-challenge/tok-a").await);
+    let unknown =
+        comparable(plain_get(on_b, "unknown.example", "/.well-known/acme-challenge/tok-a").await);
+    assert_eq!(hidden, unknown);
+    assert!(!hidden.2.contains("thumbprint"));
+
+    // Ambiguous Host headers are treated as no host: never a redirect.
+    let mut stream = TcpStream::connect(on_a).await.expect("TCP connect");
+    stream
+        .write_all(
+            b"GET / HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write request");
+    let (status, headers, _) = read_response(&mut stream).await;
+    assert_ne!(status, 308);
+    assert!(header(&headers, "location").is_none());
     runtime.shutdown().await;
 }
 

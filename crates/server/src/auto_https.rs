@@ -19,7 +19,7 @@ use bytes::Bytes;
 use caddy_rs_http::Body;
 use caddy_rs_tls::{
     AutomaticHttpsPlan, AutomaticHttpsRenewals, CertificateResolver, Http01TokenStore,
-    TlsAlpn01TokenStore, HTTP01_PATH_PREFIX,
+    RedirectScope, TlsAlpn01TokenStore, HTTP01_PATH_PREFIX,
 };
 
 /// Redirect policy for one generation's HTTP listeners.
@@ -115,70 +115,128 @@ pub(crate) struct AutomaticHttpsServing {
     pub(crate) challenge_hosts: Vec<String>,
     /// Whether this listener answers challenges for any host (a catch-all site is bound here).
     pub(crate) challenge_any: bool,
+    /// For a wildcard or `localhost` listener, which is reachable through several local
+    /// addresses: the plan, from which each connection's scope is resolved by its local address.
+    /// When set, the static fields above are empty and unused.
+    pub(crate) per_connection: Option<Arc<AutomaticHttpsPlan>>,
+}
+
+/// A scope turned into the pieces the pre-router consults.
+type ScopedAnswers = (Option<RedirectPolicy>, Vec<String>, bool);
+
+fn answers_for(plan: &AutomaticHttpsPlan, scope: RedirectScope) -> ScopedAnswers {
+    let redirect = (plan.redirects_enabled
+        && (!scope.redirect_hosts.is_empty() || scope.catch_all))
+        .then(|| RedirectPolicy {
+            hosts: scope.redirect_hosts.clone(),
+            redirect_all: scope.catch_all,
+            host_ports: scope.host_ports.clone(),
+            https_port: plan.https_port,
+            redirect_all_port: scope.catch_all_port,
+            http_port: plan.http_port,
+        });
+    (redirect, scope.challenge_hosts, scope.challenge_any)
+}
+
+fn challenge_allows(hosts: &[String], any: bool, host: Option<&str>) -> bool {
+    if any {
+        return true;
+    }
+    let Some(host) = host else {
+        return false;
+    };
+    let host = normalize_host(host);
+    hosts.iter().any(|candidate| {
+        candidate == &host
+            || candidate
+                .strip_prefix("*.")
+                .is_some_and(|suffix| host.split_once('.').is_some_and(|(_, rest)| rest == suffix))
+    })
 }
 
 impl AutomaticHttpsServing {
     /// The serving state for one cleartext listener (T-TLS-109).
     ///
-    /// The returned state redirects and answers challenges only for the hosts of sites bound to
-    /// `listen`'s address (plus catch-all behaviour when a catch-all site is bound there). A Host
-    /// bound only to another address gets no redirect and no challenge answer, so it is
-    /// indistinguishable from an unknown host.
+    /// A listener bound to one specific address redirects and answers challenges only for the
+    /// hosts of sites bound to that address. A wildcard or `localhost` listener is reachable
+    /// through several local addresses, so it resolves the scope per connection from the
+    /// connection's local address instead. Either way a Host bound only to another address gets
+    /// no redirect and no challenge answer and is indistinguishable from an unknown host.
     pub(crate) fn scoped(&self, plan: &AutomaticHttpsPlan, listen: &str) -> Arc<Self> {
-        let scope = plan.scope_for_listen(listen);
-        let redirect = (plan.redirects_enabled
-            && (!scope.redirect_hosts.is_empty() || scope.catch_all))
-            .then(|| RedirectPolicy {
-                hosts: scope.redirect_hosts.clone(),
-                redirect_all: scope.catch_all,
-                host_ports: scope.host_ports.clone(),
-                https_port: plan.https_port,
-                redirect_all_port: scope.catch_all_port,
-                http_port: plan.http_port,
+        if AutomaticHttpsPlan::listener_needs_local_addr(listen) {
+            return Arc::new(Self {
+                tokens: Arc::clone(&self.tokens),
+                redirect: None,
+                challenge_hosts: Vec::new(),
+                challenge_any: false,
+                per_connection: Some(Arc::new(plan.clone())),
             });
+        }
+        let (redirect, challenge_hosts, challenge_any) =
+            answers_for(plan, plan.scope_for_listen(listen));
         Arc::new(Self {
             tokens: Arc::clone(&self.tokens),
             redirect,
-            challenge_hosts: scope.challenge_hosts.clone(),
-            challenge_any: scope.challenge_any,
+            challenge_hosts,
+            challenge_any,
+            per_connection: None,
         })
     }
 
-    fn challenge_allows(&self, host: Option<&str>) -> bool {
-        if self.challenge_any {
-            return true;
-        }
-        let Some(host) = host else {
-            return false;
+    /// The single host this request addresses, or `None` when it is ambiguous.
+    ///
+    /// The router matches on one host; answering from a different one would let a crafted request
+    /// disagree with it. Duplicate `Host` headers, or a `Host` that disagrees with the request
+    /// target's authority, are treated as no host at all, so the request gets the unknown-host
+    /// response.
+    fn request_host(request: &hyper::Request<hyper::body::Incoming>) -> Option<String> {
+        let mut values = request.headers().get_all(hyper::header::HOST).iter();
+        let header = match (values.next(), values.next()) {
+            (None, _) => None,
+            (Some(value), None) => Some(value.to_str().ok()?.to_string()),
+            (Some(_), Some(_)) => return None,
         };
-        let host = normalize_host(host);
-        self.challenge_hosts.iter().any(|candidate| {
-            candidate == &host
-                || candidate.strip_prefix("*.").is_some_and(|suffix| {
-                    host.split_once('.').is_some_and(|(_, rest)| rest == suffix)
-                })
-        })
+        let authority = request
+            .uri()
+            .authority()
+            .map(|authority| authority.to_string());
+        match (header, authority) {
+            (Some(header), Some(authority)) => {
+                (normalize_host(&header) == normalize_host(&authority)).then_some(header)
+            }
+            (Some(host), None) | (None, Some(host)) => Some(host),
+            (None, None) => None,
+        }
     }
 
     /// Answer challenge requests and redirects before the router sees the request.
+    ///
+    /// `local_addr` is the accepted connection's local socket address; a wildcard or `localhost`
+    /// listener without one fails closed (no answer).
     pub(crate) fn pre_router_response(
         &self,
         request: &hyper::Request<hyper::body::Incoming>,
+        local_addr: Option<std::net::SocketAddr>,
     ) -> Option<hyper::Response<Body>> {
-        let host = request
-            .headers()
-            .get(hyper::header::HOST)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string)
-            .or_else(|| {
-                request
-                    .uri()
-                    .authority()
-                    .map(|authority| authority.to_string())
-            });
+        let dynamic: Option<ScopedAnswers> = match &self.per_connection {
+            Some(plan) => {
+                let local = local_addr?;
+                Some(answers_for(plan, plan.scope_for_local_addr(local.ip())))
+            }
+            None => None,
+        };
+        let (redirect, challenge_hosts, challenge_any) = match &dynamic {
+            Some((redirect, hosts, any)) => (redirect.as_ref(), hosts.as_slice(), *any),
+            None => (
+                self.redirect.as_ref(),
+                self.challenge_hosts.as_slice(),
+                self.challenge_any,
+            ),
+        };
+        let host = Self::request_host(request);
         let path = request.uri().path();
         if let Some(token) = path.strip_prefix(HTTP01_PATH_PREFIX) {
-            if !self.challenge_allows(host.as_deref()) {
+            if !challenge_allows(challenge_hosts, challenge_any, host.as_deref()) {
                 // Not a host bound to this listener: fall through to the router exactly like an
                 // unknown host so the listener reveals nothing about other addresses' sites.
                 return None;
@@ -189,7 +247,7 @@ impl AutomaticHttpsServing {
                 None => text_response(404, "404 Not Found"),
             });
         }
-        let redirect = self.redirect.as_ref()?;
+        let redirect = redirect?;
         if request.method() == hyper::Method::CONNECT {
             return None;
         }
@@ -233,12 +291,17 @@ fn text_response(status: u16, body: &str) -> hyper::Response<Body> {
     response
 }
 
+/// Canonical host for matching: no port, no IPv6 brackets, no trailing dot, lowercase. Kept in
+/// step with the TLS crate's planner: an unbracketed value with several colons is a bare IPv6
+/// literal and is not split.
 fn normalize_host(host: &str) -> String {
     let host = host.trim();
     let host = if let Some(rest) = host.strip_prefix('[') {
         rest.split(']').next().unwrap_or(rest)
+    } else if host.matches(':').count() == 1 {
+        host.split_once(':').map(|(host, _)| host).unwrap_or(host)
     } else {
-        host.rsplit_once(':').map(|(host, _)| host).unwrap_or(host)
+        host
     };
     host.trim_end_matches('.').to_ascii_lowercase()
 }

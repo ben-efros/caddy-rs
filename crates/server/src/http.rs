@@ -401,7 +401,7 @@ pub(crate) async fn serve_request_with_automatic_upgradable(
     limits.filter_headers(request.headers_mut());
     if !tls {
         if let Some(automatic) = &automatic {
-            if let Some(response) = automatic.pre_router_response(&request) {
+            if let Some(response) = automatic.pre_router_response(&request, local_addr) {
                 // The derived automatic-HTTPS listener answers HTTP-01 challenges and the
                 // HTTP→HTTPS redirect before routing, so those responses need the same
                 // pre-routing identity stamp as the other synthetic responses (DIV-0126).

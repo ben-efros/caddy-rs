@@ -298,29 +298,68 @@ impl AutomaticHttpsPlan {
         &self.http_listeners
     }
 
-    /// What a cleartext listener on `listen` may answer (T-TLS-109).
+    /// Whether answers for a cleartext listener on `listen` must be scoped per connection by the
+    /// connection's local address (a wildcard or `localhost` listener is reachable through
+    /// several addresses), instead of once per listener.
+    pub fn listener_needs_local_addr(listen: &str) -> bool {
+        ListenAddr::parse(listen)
+            .ok()
+            .filter(|address| address.network == Network::Tcp)
+            .and_then(|address| BindKey::parse(address.host()).ok())
+            .is_some_and(|key| key.spans_addresses())
+    }
+
+    /// What a cleartext listener bound to one specific address (`listen`) may answer (T-TLS-109).
     ///
-    /// Only sites bound to an address that overlaps the listener's are redirected or challenged;
-    /// everything else is left to the router, so a client cannot tell a site bound to a different
-    /// address from an unknown host. Non-TCP or undecidable listeners get an empty scope.
+    /// Only sites bound to that address are redirected or challenged; everything else is left to
+    /// the router, so a client cannot tell a site bound to a different address from an unknown
+    /// host. Non-TCP, undecidable and multi-address listeners (see
+    /// [`Self::listener_needs_local_addr`]) get an empty scope: those must use
+    /// [`Self::scope_for_local_addr`] per connection.
     pub fn scope_for_listen(&self, listen: &str) -> RedirectScope {
-        let mut scope = RedirectScope::default();
         let Ok(address) = ListenAddr::parse(listen) else {
-            return scope;
+            return RedirectScope::default();
         };
         if address.network != Network::Tcp {
-            return scope;
+            return RedirectScope::default();
         }
         let Ok(listener) = BindKey::parse(address.host()) else {
-            return scope;
+            return RedirectScope::default();
         };
-        let overlaps = |bound: &str| {
+        if listener.spans_addresses() {
+            return RedirectScope::default();
+        }
+        self.scope_where(|bound| {
             BindKey::parse(bound)
                 .ok()
                 .and_then(|key| listener.overlaps(&key))
                 .unwrap_or(false)
+        })
+    }
+
+    /// What a connection that arrived on the local address `local` may be answered with, for a
+    /// wildcard or `localhost` listener. Sites bound to a wildcard answer everywhere; sites bound
+    /// to an IP only on that IP; sites bound to `localhost` only on loopback. A site bound to a
+    /// name is never matched (what it resolves to is unknown), so it fails closed. An IPv4-mapped
+    /// IPv6 local address is treated as its IPv4 address.
+    pub fn scope_for_local_addr(&self, local: IpAddr) -> RedirectScope {
+        let local = match local {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 => v4,
         };
-        let wildcard = listener == BindKey::Wildcard;
+        self.scope_where(|bound| {
+            BindKey::parse(bound)
+                .ok()
+                .is_some_and(|key| key.serves_local(&local))
+        })
+    }
+
+    /// Build a scope from a "does this site bind overlap the listener/connection" predicate.
+    ///
+    /// Hosts known only from `apps.tls.certificates.automate` have no bind address and are never
+    /// included: they are answered only where a catch-all is configured.
+    fn scope_where(&self, overlaps: impl Fn(&str) -> bool) -> RedirectScope {
+        let mut scope = RedirectScope::default();
         if self.redirects_enabled {
             for (domain, binds) in &self.redirect_bindings {
                 if binds.iter().any(|bound| overlaps(bound)) {
@@ -331,17 +370,6 @@ impl AutomaticHttpsPlan {
                         .copied()
                         .unwrap_or(self.https_port);
                     scope.host_ports.insert(domain.clone(), port);
-                }
-            }
-            if wildcard {
-                for host in &self.unbound_hosts {
-                    scope.redirect_hosts.push(host.clone());
-                    let port = self
-                        .redirect_ports
-                        .get(host)
-                        .copied()
-                        .unwrap_or(self.https_port);
-                    scope.host_ports.insert(host.clone(), port);
                 }
             }
             if let Some((_, port)) = self
@@ -358,9 +386,6 @@ impl AutomaticHttpsPlan {
                 scope.challenge_hosts.push(domain.clone());
             }
         }
-        scope
-            .challenge_hosts
-            .extend(self.unbound_hosts.iter().cloned());
         scope.challenge_any = scope.catch_all;
         scope.redirect_hosts.sort();
         scope.redirect_hosts.dedup();
@@ -461,11 +486,13 @@ impl BindKey {
     }
 
     /// Whether the two binds share an address on one port; `None` when that cannot be decided
-    /// statically (two different names, or a name against an address).
+    /// statically (any name that is not identical: it resolves at bind time, where a real
+    /// collision is a loud `EADDRINUSE`).
     fn overlaps(&self, other: &BindKey) -> Option<bool> {
         match (self, other) {
-            (BindKey::Wildcard, _) | (_, BindKey::Wildcard) => Some(true),
             (a, b) if a == b => Some(true),
+            (BindKey::Name(_), _) | (_, BindKey::Name(_)) => None,
+            (BindKey::Wildcard, _) | (_, BindKey::Wildcard) => Some(true),
             (BindKey::Ip(_), BindKey::Ip(_)) => Some(false),
             (BindKey::Localhost, BindKey::Ip(ip)) | (BindKey::Ip(ip), BindKey::Localhost) => {
                 Some(BindKey::is_loopback_pair(ip))
@@ -474,13 +501,31 @@ impl BindKey {
         }
     }
 
-    /// Whether a listener on `self` also serves everything a listener on `other` would.
+    /// Whether a listener on `self` also serves everything a listener on `other` would. A
+    /// wildcard does not cover a name: what the name resolves to is not known statically.
     fn covers(&self, other: &BindKey) -> bool {
         match (self, other) {
-            (BindKey::Wildcard, _) => true,
             (a, b) if a == b => true,
+            (BindKey::Wildcard, BindKey::Name(_)) => false,
+            (BindKey::Wildcard, _) => true,
             (BindKey::Localhost, BindKey::Ip(ip)) => BindKey::is_loopback_pair(ip),
             _ => false,
+        }
+    }
+
+    /// Whether a listener on this bind can be reached through several local addresses, so its
+    /// answers must be scoped per connection rather than per listener.
+    fn spans_addresses(&self) -> bool {
+        matches!(self, BindKey::Wildcard | BindKey::Localhost)
+    }
+
+    /// Whether a site bound to `self` is reachable on the local address `local`.
+    fn serves_local(&self, local: &IpAddr) -> bool {
+        match self {
+            BindKey::Wildcard => true,
+            BindKey::Localhost => BindKey::is_loopback_pair(local),
+            BindKey::Ip(ip) => ip == local,
+            BindKey::Name(_) => false,
         }
     }
 }
@@ -496,13 +541,23 @@ fn http_port_error(message: String) -> Error {
 type RawBind = (usize, std::result::Result<BindKey, String>, u16);
 
 /// Normalize a server's TCP binds, failing with the offending `listen[index]` path.
-fn resolve_binds(server_name: &str, raw: &[RawBind]) -> Result<Vec<(BindKey, u16)>> {
+///
+/// `strict` is set only where redirect/challenge listeners are actually derived from these binds;
+/// elsewhere (`disable_redirects`, ephemeral `http_port` 0) an unsupported bind (zone-scoped or
+/// malformed IPv6) is skipped, so it fails closed (no scope) instead of failing the whole plan.
+fn resolve_binds(server_name: &str, raw: &[RawBind], strict: bool) -> Result<Vec<(BindKey, u16)>> {
     let mut out: Vec<(BindKey, u16)> = Vec::new();
     for (index, key, port) in raw {
-        let key = key.clone().map_err(|message| Error::TlsConfig {
-            path: format!("apps.http.servers.{server_name}.listen[{index}]"),
-            message,
-        })?;
+        let key = match key.clone() {
+            Ok(key) => key,
+            Err(_) if !strict => continue,
+            Err(message) => {
+                return Err(Error::TlsConfig {
+                    path: format!("apps.http.servers.{server_name}.listen[{index}]"),
+                    message,
+                })
+            }
+        };
         if !out.contains(&(key.clone(), *port)) {
             out.push((key, *port));
         }
@@ -545,12 +600,12 @@ fn record_redirect_addr(
 fn configured_http_listeners(http: &HttpApp, http_port: u16) -> Result<(Vec<BindKey>, bool)> {
     let mut configured = Vec::new();
     let mut ephemeral_cleartext = false;
-    for (server_name, server) in &http.servers {
+    for server in http.servers.values() {
         let policies_present = server
             .tls_connection_policies
             .as_ref()
             .is_some_and(|policies| !policies.is_empty());
-        for (index, listen) in server.listen.iter().enumerate() {
+        for listen in &server.listen {
             let Ok(address) = ListenAddr::parse(listen) else {
                 continue;
             };
@@ -563,11 +618,11 @@ fn configured_http_listeners(http: &HttpApp, http_port: u16) -> Result<(Vec<Bind
                 }
                 continue;
             }
-            let key = BindKey::parse(address.host()).map_err(|message| Error::TlsConfig {
-                path: format!("apps.http.servers.{server_name}.listen[{index}]"),
-                message,
-            })?;
-            configured.push(key);
+            // An unparseable (zone-scoped) cleartext listener has an empty scope at runtime, so
+            // it cannot stand in for a derived listener and is not counted as one.
+            if let Ok(key) = BindKey::parse(address.host()) {
+                configured.push(key);
+            }
         }
     }
     Ok((configured, ephemeral_cleartext))
@@ -576,71 +631,43 @@ fn configured_http_listeners(http: &HttpApp, http_port: u16) -> Result<(Vec<Bind
 /// Derive the per-bind-address redirect/challenge listeners (T-TLS-109).
 ///
 /// `bind_hosts` are canonical bind hosts (`""` wildcard) of sites that need redirects/challenges;
-/// `configured` are the existing cleartext listeners on `http_port`. Fail closed rather than
-/// guess: two derived binds that overlap (`:443` next to `10.0.0.5:443`, `localhost` next to
-/// `127.0.0.1`) would either fail with `EADDRINUSE` or let one listener answer for hosts bound to
-/// another address, so they are a located configuration error. A derived address is suppressed
-/// only when a configured listener fully covers it; a partial or undecidable overlap is an error.
+/// `configured` are the existing cleartext listeners on `http_port`. A derived bind covered by
+/// another derived bind (a wildcard covers every IP literal, `localhost` covers its loopback
+/// pair) is dropped: the covering listener serves it, and the server scopes a covering listener's
+/// answers per connection by local address so nothing leaks between addresses. A derived address
+/// is suppressed only when a configured listener fully covers it; a partial overlap (a configured
+/// `10.0.0.9:80` next to a derived `:80`) is a located error because sites on the other
+/// addresses would silently lose their redirect/challenge service. Names are never compared
+/// statically: a collision between names/addresses is a loud `EADDRINUSE` at bind time.
 fn derive_http_listeners(
     bind_hosts: &BTreeSet<String>,
     configured: &[BindKey],
     http_port: u16,
 ) -> Result<Vec<String>> {
-    let derived: Vec<BindKey> = bind_hosts
+    let all: Vec<BindKey> = bind_hosts
         .iter()
         .map(|host| BindKey::parse(host).map_err(http_port_error))
         .collect::<Result<_>>()?;
+    let derived: Vec<&BindKey> = all
+        .iter()
+        .filter(|key| !all.iter().any(|other| other != *key && other.covers(key)))
+        .collect();
     let label = |key: &BindKey| format!("`{}:{http_port}`", key.listen_host());
-    for (i, a) in derived.iter().enumerate() {
-        for b in &derived[i + 1..] {
-            match a.overlaps(b) {
-                Some(false) => {}
-                Some(true) => {
-                    return Err(http_port_error(format!(
-                        "automatic HTTPS needs HTTP redirect listeners on {} and {}, which \
-                         overlap; redirects are scoped per bind address, so bind the sites to \
-                         non-overlapping addresses",
-                        label(a),
-                        label(b)
-                    )))
-                }
-                None => {
-                    return Err(http_port_error(format!(
-                        "cannot decide statically whether the HTTP redirect listeners {} and {} \
-                         overlap; use IP literals or the wildcard for the site bind addresses",
-                        label(a),
-                        label(b)
-                    )))
-                }
-            }
-        }
-    }
     let mut out: Vec<String> = Vec::new();
-    for key in &derived {
+    for key in derived {
         if configured.iter().any(|existing| existing.covers(key)) {
             continue;
         }
-        for existing in configured {
-            match existing.overlaps(key) {
-                Some(false) => {}
-                Some(true) => {
-                    return Err(http_port_error(format!(
-                        "configured cleartext listener {} partially overlaps the derived \
-                         redirect listener {}; make the configured listener cover it or use \
-                         matching addresses",
-                        label(existing),
-                        label(key)
-                    )))
-                }
-                None => {
-                    return Err(http_port_error(format!(
-                        "cannot decide statically whether the configured cleartext listener {} \
-                         overlaps the derived redirect listener {}",
-                        label(existing),
-                        label(key)
-                    )))
-                }
-            }
+        if let Some(existing) = configured
+            .iter()
+            .find(|existing| existing.overlaps(key) == Some(true))
+        {
+            return Err(http_port_error(format!(
+                "configured cleartext listener {} partially overlaps the derived redirect \
+                 listener {}; make the configured listener cover it or use matching addresses",
+                label(existing),
+                label(key)
+            )));
         }
         out.push(format!("{}:{http_port}", key.listen_host()));
     }
@@ -812,7 +839,7 @@ pub fn plan(config: &Config) -> Result<Option<AutomaticHttpsPlan>> {
                 if !auto.disable_redirects {
                     redirect_all = true;
                     redirect_all_port = caddy_redirect_port(&ports, https_port);
-                    for (key, _) in resolve_binds(server_name, &raw_binds)? {
+                    for (key, _) in resolve_binds(server_name, &raw_binds, http_port != 0)? {
                         let entry = (key.listen_host(), redirect_all_port);
                         if !catch_all_bindings.contains(&entry) {
                             catch_all_bindings.push(entry);
@@ -827,10 +854,14 @@ pub fn plan(config: &Config) -> Result<Option<AutomaticHttpsPlan>> {
         if !uses_tls {
             continue;
         }
-        let bind_addrs: Vec<BindAddr> = resolve_binds(server_name, &raw_binds)?
-            .into_iter()
-            .map(|(key, port)| (key.listen_host(), port))
-            .collect();
+        let bind_addrs: Vec<BindAddr> = resolve_binds(
+            server_name,
+            &raw_binds,
+            !auto.disable_redirects && http_port != 0,
+        )?
+        .into_iter()
+        .map(|(key, port)| (key.listen_host(), port))
+        .collect();
 
         // Explicit TLS policies keep the historical redirect target (`apps.http.https_port`).
         // Default-on servers record every listener port with Caddy's winner algorithm so mixed
@@ -1027,18 +1058,14 @@ pub fn plan(config: &Config) -> Result<Option<AutomaticHttpsPlan>> {
                 vec![":0".to_string()]
             }
         } else {
-            let mut bind_hosts: BTreeSet<String> = redirect_addrs
+            let bind_hosts: BTreeSet<String> = redirect_addrs
                 .values()
                 .flatten()
                 .map(|(host, _)| host.clone())
                 .chain(catch_all_bindings.iter().map(|(host, _)| host.clone()))
                 .collect();
-            if bind_hosts.is_empty() {
-                // Redirect hosts that come only from `apps.tls.certificates.automate` carry no
-                // listen address to derive from; keep the historical wildcard listener for them
-                // rather than dropping their challenge/redirect service.
-                bind_hosts.insert(String::new());
-            }
+            // Hosts known only from `apps.tls.certificates.automate` have no bind address, so
+            // they derive no listener and are answered nowhere (DIV-0172).
             derive_http_listeners(&bind_hosts, &configured, http_port)?
         }
     } else {
@@ -1408,12 +1435,19 @@ fn collect_route_hosts(routes: &[Value], hosts: &mut Vec<String>, catch_all: &mu
     }
 }
 
+/// Canonical host for matching: no port, no IPv6 brackets, no trailing dot, lowercase.
+///
+/// A bracketed literal keeps only what is inside the brackets; an unbracketed value with exactly
+/// one colon is `host:port`; an unbracketed value with several colons is a bare IPv6 literal and
+/// is left whole (stripping "the last segment" would corrupt the address).
 fn normalize_host(host: &str) -> String {
     let host = host.trim();
     let host = if let Some(rest) = host.strip_prefix('[') {
         rest.split(']').next().unwrap_or(rest)
+    } else if host.matches(':').count() == 1 {
+        host.split_once(':').map(|(host, _)| host).unwrap_or(host)
     } else {
-        host.rsplit_once(':').map(|(host, _)| host).unwrap_or(host)
+        host
     };
     host.trim_end_matches('.').to_ascii_lowercase()
 }
@@ -3165,29 +3199,43 @@ mod tests {
     }
 
     #[test]
-    fn plan_overlapping_derived_binds_fail_closed_with_a_located_error() {
-        // (h) wildcard next to a specific address, localhost next to its loopback addresses, and
-        // two names (or a name and an address) that cannot be compared statically.
+    fn plan_overlapping_derived_binds_collapse_to_the_covering_listener() {
+        // (h) A wildcard covers every IP literal and `localhost` covers its loopback pair: one
+        // listener serves them, and the server scopes its answers per connection (local address)
+        // so nothing leaks between the addresses it covers.
         for (a, b) in [
             (":443", "10.0.0.5:443"),
             ("0.0.0.0:443", "10.0.0.5:443"),
+            ("[::]:443", "[2001:db8::5]:443"),
+        ] {
+            let plan = one_site(json!([a, b]));
+            assert_eq!(listeners(&plan), [":80"], "{a} + {b}");
+        }
+        for (a, b) in [
             ("localhost:443", "127.0.0.1:443"),
             ("localhost:443", "[::1]:443"),
         ] {
-            let (path, message) =
-                plan_error(json!({"srv0": srv(json!([a, b]), Some("example.com"), json!({}))}));
-            assert_eq!(path, "apps.http.http_port", "{a} + {b}");
-            assert!(message.contains("overlap"), "{a} + {b}: {message}");
+            assert_eq!(
+                listeners(&one_site(json!([a, b]))),
+                ["localhost:80"],
+                "{a} + {b}"
+            );
         }
-        for (a, b) in [
-            ("a.example:443", "b.example:443"),
-            ("a.example:443", "10.0.0.5:443"),
-        ] {
-            let (_, message) =
-                plan_error(json!({"srv0": srv(json!([a, b]), Some("example.com"), json!({}))}));
-            assert!(message.contains("cannot decide"), "{a} + {b}: {message}");
-        }
-        // localhost next to a non-loopback address is fine.
+        // Names are never compared statically (they resolve at bind time, where a real collision
+        // is a loud EADDRINUSE), so distinct names and name/address pairs are accepted.
+        assert_eq!(
+            listeners(&one_site(json!(["a.example:443", "b.example:443"]))),
+            ["a.example:80", "b.example:80"]
+        );
+        assert_eq!(
+            listeners(&one_site(json!(["a.example:443", "10.0.0.5:443"]))),
+            ["10.0.0.5:80", "a.example:80"]
+        );
+        assert_eq!(
+            listeners(&one_site(json!([":443", "a.example:443"]))),
+            [":80", "a.example:80"]
+        );
+        // localhost next to a non-loopback address stays two listeners.
         assert_eq!(
             listeners(&one_site(json!(["localhost:443", "10.0.0.5:443"]))),
             ["10.0.0.5:80", "localhost:80"]
@@ -3237,42 +3285,79 @@ mod tests {
     #[test]
     fn plan_partially_overlapping_configured_listener_fails_closed() {
         // A configured specific listener cannot stand in for a derived wildcard (other addresses
-        // would silently lose their redirect/challenge service), and a name cannot be compared.
-        let (path, message) = plan_error(json!({
-            "tls": srv(json!([":443"]), Some("example.com"), json!({})),
-            "plain": srv(json!(["10.0.0.9:80"]), None, json!({})),
-        }));
-        assert_eq!(path, "apps.http.http_port");
-        assert!(message.contains("partially overlaps"), "{message}");
+        // would silently lose their redirect/challenge service). This was silently accepted
+        // before T-TLS-109.
+        for configured in ["10.0.0.9:80", "127.0.0.1:80", "localhost:80"] {
+            let (path, message) = plan_error(json!({
+                "tls": srv(json!([":443"]), Some("example.com"), json!({})),
+                "plain": srv(json!([configured]), None, json!({})),
+            }));
+            assert_eq!(path, "apps.http.http_port", "{configured}");
+            assert!(
+                message.contains("partially overlaps"),
+                "{configured}: {message}"
+            );
+        }
+        // A configured 127.0.0.1:80 cannot cover a derived `localhost` (it also needs ::1).
         let (_, message) = plan_error(json!({
+            "tls": srv(json!(["localhost:443"]), Some("example.com"), json!({})),
+            "plain": srv(json!(["127.0.0.1:80"]), None, json!({})),
+        }));
+        assert!(message.contains("partially overlaps"), "{message}");
+        // Names are not compared statically: a configured name never suppresses and never fails.
+        let plan = plan_of(json!({
             "tls": srv(json!(["10.0.0.5:443"]), Some("example.com"), json!({})),
             "plain": srv(json!(["intranet.example:80"]), None, json!({})),
         }));
-        assert!(message.contains("cannot decide"), "{message}");
+        assert_eq!(listeners(&plan), ["10.0.0.5:80"]);
+        // A configured wildcard does not cover a name-bound site: that site keeps its own listener.
+        let plan = plan_of(json!({
+            "tls": srv(json!(["a.example:443"]), Some("example.com"), json!({})),
+            "plain": srv(json!([":80"]), None, json!({})),
+        }));
+        assert_eq!(listeners(&plan), ["a.example:80"]);
     }
 
     #[test]
-    fn plan_zone_scoped_ipv6_bind_is_a_located_error() {
-        // (i) Today a zone address could not be matched or bound as an IP literal; refuse it with
-        // the offending listen path instead of guessing.
+    fn plan_zone_scoped_ipv6_bind_is_a_located_error_only_where_listeners_are_derived() {
+        // (i) A zone address cannot be matched or bound as an IP literal: refused with the
+        // offending listen path where a redirect/challenge listener would be derived from it.
         let (path, message) = plan_error(json!({
             "srv0": srv(json!(["10.0.0.5:443", "[fe80::1%eth0]:443"]), Some("example.com"), json!({}))
         }));
         assert_eq!(path, "apps.http.servers.srv0.listen[1]");
         assert!(message.contains("zone-scoped"), "{message}");
-        // A configured cleartext listener on http_port with a zone is refused the same way.
-        let (path, _) = plan_error(json!({
-            "tls": srv(json!(["10.0.0.5:443"]), Some("example.com"), json!({})),
-            "plain": srv(json!(["[fe80::1%eth0]:80"]), None, json!({})),
+        // Elsewhere it is only skipped (no scope, so it fails closed), never a plan error:
+        // `disable_redirects`, `automatic_https.disable`, an ephemeral `http_port` 0, and a
+        // configured cleartext listener on `http_port`.
+        let plan = plan_of(json!({
+            "z": srv(json!(["[fe80::1%eth0]:443"]), Some("z.example"),
+                json!({"automatic_https": {"disable_redirects": true}})),
+            "tls": srv(json!(["10.0.0.5:443"]), Some("other.example"), json!({})),
         }));
-        assert_eq!(path, "apps.http.servers.plain.listen[0]");
-        // A zone address on a server that does not use automatic HTTPS is not affected.
+        assert_eq!(listeners(&plan), ["10.0.0.5:80"]);
+        assert!(plan
+            .site_bindings
+            .get("z.example")
+            .is_none_or(|binds| binds.is_empty()));
         let plan = try_plan(json!({
-            "plain": srv(json!(["[fe80::1%eth0]:8080"]), Some("example.com"), json!({"automatic_https": {"disable": true}})),
+            "plain": srv(json!(["[fe80::1%eth0]:8080"]), Some("example.com"),
+                json!({"automatic_https": {"disable": true}})),
             "tls": srv(json!(["10.0.0.5:443"]), Some("other.example"), json!({})),
         }))
         .unwrap()
         .unwrap();
+        assert_eq!(listeners(&plan), ["10.0.0.5:80"]);
+        let value = json!({"apps": {"http": {"http_port": 0, "servers": {
+            "z": srv(json!(["[fe80::1%eth0]:8443"]), Some("example.com"), json!({}))}}}});
+        let ephemeral = super::plan(&Config::from_value(value).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(listeners(&ephemeral), [":0"]);
+        let plan = plan_of(json!({
+            "tls": srv(json!(["10.0.0.5:443"]), Some("example.com"), json!({})),
+            "plain": srv(json!(["[fe80::1%eth0]:80"]), None, json!({})),
+        }));
         assert_eq!(listeners(&plan), ["10.0.0.5:80"]);
     }
 
@@ -3305,36 +3390,56 @@ mod tests {
     }
 
     #[test]
-    fn plan_ephemeral_http_port_and_automate_only_hosts_keep_the_wildcard_fallback() {
+    fn plan_ephemeral_http_port_keeps_one_wildcard_listener() {
         // (k) `http_port` 0 is the test-harness port: one wildcard `:0` listener (a derived
-        // `<host>:0` would collide with the TLS listener's own key).
+        // `<host>:0` would collide with the TLS listener's own key). Its answers are still scoped
+        // per connection by local address.
         let value = json!({"apps": {"http": {"http_port": 0, "servers": {
             "srv0": srv(json!(["127.0.0.1:8443"]), Some("example.com"), json!({}))}}}});
         let ephemeral = plan(&Config::from_value(value).unwrap()).unwrap().unwrap();
         assert_eq!(listeners(&ephemeral), [":0"]);
-        // Hosts that come only from `certificates.automate` have no bind address to derive from:
-        // they keep the historical wildcard listener, and are redirected on wildcard listeners
-        // only (challenged everywhere).
+        let here = ephemeral.scope_for_local_addr("127.0.0.1".parse().unwrap());
+        assert_eq!(here.redirect_hosts, ["example.com"]);
+        let elsewhere = ephemeral.scope_for_local_addr("10.0.0.9".parse().unwrap());
+        assert!(elsewhere.redirect_hosts.is_empty() && elsewhere.challenge_hosts.is_empty());
+    }
+
+    #[test]
+    fn scope_automate_only_hosts_are_answered_nowhere_without_a_catch_all() {
+        // Hosts known only from `certificates.automate` have no bind address. They derive no
+        // listener and are neither redirected nor challenged on any listener or local address
+        // (no 404-vs-unknown-host difference can reveal them).
         let value = json!({"apps": {
             "tls": {"certificates": {"automate": ["only.example"]}},
             "http": {"servers": {"srv0": srv(json!([":443"]), None, json!({}))}}}});
         let automate = plan(&Config::from_value(value).unwrap()).unwrap().unwrap();
-        assert_eq!(listeners(&automate), [":80"]);
         assert_eq!(automate.unbound_hosts, ["only.example"]);
-        assert_eq!(
-            automate.scope_for_listen(":80").redirect_hosts,
-            ["only.example"]
+        assert!(
+            automate.http_listeners().is_empty(),
+            "{:?}",
+            automate.http_listeners()
         );
-        let specific = automate.scope_for_listen("10.0.0.5:80");
-        assert!(specific.redirect_hosts.is_empty());
-        assert_eq!(specific.challenge_hosts, ["only.example"]);
-    }
-
-    fn two_sites_plan() -> AutomaticHttpsPlan {
-        plan_of(json!({
-            "a": srv(json!(["10.0.0.5:443"]), Some("a.example"), json!({})),
-            "b": srv(json!(["10.0.0.6:9443"]), Some("b.example"), json!({})),
-        }))
+        for local in ["10.0.0.5", "127.0.0.1", "::1"] {
+            let scope = automate.scope_for_local_addr(local.parse().unwrap());
+            assert_eq!(scope, RedirectScope::default(), "{local}");
+        }
+        assert_eq!(
+            automate.scope_for_listen("10.0.0.5:80"),
+            RedirectScope::default()
+        );
+        // Only an explicitly configured catch-all answers for it (a hostless TLS site).
+        let value = json!({"apps": {
+            "tls": {"certificates": {"automate": ["only.example"]}},
+            "http": {"servers": {"any": srv(json!(["10.0.0.7:443"]), None,
+                json!({"tls_connection_policies": [{}]}))}}}});
+        let with_catch_all = plan(&Config::from_value(value).unwrap()).unwrap().unwrap();
+        let scope = with_catch_all.scope_for_listen("10.0.0.7:80");
+        assert!(scope.catch_all && scope.challenge_any);
+        assert!(scope.redirect_hosts.is_empty());
+        assert_eq!(
+            with_catch_all.scope_for_listen("10.0.0.8:80"),
+            RedirectScope::default()
+        );
     }
 
     #[test]
@@ -3362,12 +3467,66 @@ mod tests {
         );
     }
 
+    fn two_sites_plan() -> AutomaticHttpsPlan {
+        plan_of(json!({
+            "a": srv(json!(["10.0.0.5:443"]), Some("a.example"), json!({})),
+            "b": srv(json!(["10.0.0.6:9443"]), Some("b.example"), json!({})),
+        }))
+    }
+
     #[test]
-    fn scope_of_a_wildcard_listener_covers_every_bound_site() {
-        // A wildcard listener is reachable on every address, so it carries every site.
-        let scope = two_sites_plan().scope_for_listen(":80");
-        assert_eq!(scope.redirect_hosts, ["a.example", "b.example"]);
-        assert_eq!(scope.challenge_hosts, ["a.example", "b.example"]);
+    fn scope_wildcard_listener_is_resolved_per_local_address() {
+        // (d)(l) A wildcard listener is reachable through every local address, so it must never
+        // answer for every bound site: the scope comes from the connection's local address.
+        let plan = two_sites_plan();
+        assert!(AutomaticHttpsPlan::listener_needs_local_addr(":80"));
+        assert!(AutomaticHttpsPlan::listener_needs_local_addr("0.0.0.0:80"));
+        assert!(AutomaticHttpsPlan::listener_needs_local_addr("[::]:80"));
+        assert!(AutomaticHttpsPlan::listener_needs_local_addr(
+            "localhost:80"
+        ));
+        assert!(!AutomaticHttpsPlan::listener_needs_local_addr(
+            "10.0.0.5:80"
+        ));
+        assert_eq!(
+            plan.scope_for_listen(":80"),
+            RedirectScope::default(),
+            "a per-listener scope must not exist for a multi-address listener"
+        );
+        let a = plan.scope_for_local_addr("10.0.0.5".parse().unwrap());
+        assert_eq!(a.redirect_hosts, ["a.example"]);
+        assert_eq!(a.challenge_hosts, ["a.example"]);
+        assert!(!a.host_ports.values().any(|port| *port == 9443));
+        let b = plan.scope_for_local_addr("10.0.0.6".parse().unwrap());
+        assert_eq!(b.redirect_hosts, ["b.example"]);
+        assert_eq!(b.host_ports.get("b.example"), Some(&9443));
+        // An address no site is bound to, and an IPv6 address, see nothing.
+        for other in ["192.168.1.1", "::1", "2001:db8::1"] {
+            assert_eq!(
+                plan.scope_for_local_addr(other.parse().unwrap()),
+                RedirectScope::default(),
+                "{other}"
+            );
+        }
+        // An IPv4-mapped IPv6 local address is its IPv4 address (dual-stack wildcard sockets).
+        let mapped = plan.scope_for_local_addr("::ffff:10.0.0.5".parse().unwrap());
+        assert_eq!(mapped, a);
+    }
+
+    #[test]
+    fn scope_wildcard_bound_site_answers_on_every_address_specific_site_only_on_its_own() {
+        let plan = plan_of(json!({
+            "w": srv(json!([":443"]), Some("w.example"), json!({})),
+            "s": srv(json!(["10.0.0.5:8443"]), Some("s.example"), json!({})),
+        }));
+        assert_eq!(listeners(&plan), [":80"]);
+        let own = plan.scope_for_local_addr("10.0.0.5".parse().unwrap());
+        assert_eq!(own.redirect_hosts, ["s.example", "w.example"]);
+        assert_eq!(own.host_ports.get("s.example"), Some(&8443));
+        let other = plan.scope_for_local_addr("192.168.1.1".parse().unwrap());
+        assert_eq!(other.redirect_hosts, ["w.example"]);
+        assert!(!other.host_ports.contains_key("s.example"));
+        assert_eq!(other.challenge_hosts, ["w.example"]);
     }
 
     #[test]
@@ -3409,13 +3568,51 @@ mod tests {
     }
 
     #[test]
-    fn scope_localhost_listener_matches_loopback_binds_only() {
+    fn scope_localhost_listener_is_resolved_per_loopback_address() {
         let plan = plan_of(json!({
-            "a": srv(json!(["127.0.0.1:443"]), Some("a.example"), json!({})),
+            "a": srv(json!(["localhost:443"]), Some("a.example"), json!({})),
+            "c": srv(json!(["[::1]:9443"]), Some("c.example"), json!({})),
             "b": srv(json!(["10.0.0.6:443"]), Some("b.example"), json!({})),
         }));
-        let scope = plan.scope_for_listen("localhost:80");
-        assert_eq!(scope.redirect_hosts, ["a.example"]);
+        assert_eq!(listeners(&plan), ["10.0.0.6:80", "localhost:80"]);
+        assert!(AutomaticHttpsPlan::listener_needs_local_addr(
+            "localhost:80"
+        ));
+        assert_eq!(
+            plan.scope_for_listen("localhost:80"),
+            RedirectScope::default()
+        );
+        assert_eq!(
+            plan.scope_for_local_addr("127.0.0.1".parse().unwrap())
+                .redirect_hosts,
+            ["a.example"],
+            "the ::1-only site must be invisible on 127.0.0.1"
+        );
+        let v6 = plan.scope_for_local_addr("::1".parse().unwrap());
+        assert_eq!(v6.redirect_hosts, ["a.example", "c.example"]);
+        assert_eq!(v6.host_ports.get("c.example"), Some(&9443));
+        // A listener on the specific address needs no local-address resolution.
+        assert_eq!(
+            plan.scope_for_listen("10.0.0.6:80").redirect_hosts,
+            ["b.example"]
+        );
+    }
+
+    #[test]
+    fn normalize_host_handles_ports_brackets_trailing_dots_and_bare_ipv6() {
+        for (input, expected) in [
+            ("Example.COM.", "example.com"),
+            ("example.com:8080", "example.com"),
+            ("example.com.:80", "example.com"),
+            ("[::1]:80", "::1"),
+            ("[2001:DB8::1]", "2001:db8::1"),
+            ("2001:db8::1", "2001:db8::1"),
+            ("::1", "::1"),
+            ("  a.b  ", "a.b"),
+            ("10.0.0.5:443", "10.0.0.5"),
+        ] {
+            assert_eq!(normalize_host(input), expected, "{input}");
+        }
     }
 
     #[test]

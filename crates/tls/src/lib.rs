@@ -47,7 +47,8 @@ pub use acme::{
 };
 pub use automatic_https::{
     plan as plan_automatic_https, AutomaticHttpsIssuer, AutomaticHttpsPlan, AutomaticHttpsPolicy,
-    AutomaticHttpsProvisioner, AutomaticHttpsRenewals, ProvisionedCertificates, DEFAULT_HTTP_PORT,
+    AutomaticHttpsProvisioner, AutomaticHttpsRenewals, ProvisionedCertificates, RedirectScope,
+    DEFAULT_HTTP_PORT,
 };
 pub use ca_pool::{load_ca_pool_source, CaPoolContext};
 pub use certificate::{renewal_queue, Certificate, CertificateCache, RenewalItem};

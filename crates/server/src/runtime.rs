@@ -2173,6 +2173,7 @@ impl ServerRuntime {
                 redirect: None,
                 challenge_hosts: Vec::new(),
                 challenge_any: false,
+                per_connection: None,
             }),
             tls_alpn01_tokens,
         }))
