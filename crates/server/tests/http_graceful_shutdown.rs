@@ -604,8 +604,9 @@ async fn reload_honors_shutdown_delay_and_grace_for_closing_listeners() {
     // only `quit()` closes anything). So the port cannot be freed until exit, even though nothing
     // accepts on it any more - the descriptor is in the registry, not in an accept loop.
     //
-    // That is a real, documented behaviour difference and is registered as `DIV-0001` plus the
-    // follow-on task `T-CORE-141`. The property this test actually exists to protect - the reloaded
+    // That is a real, documented behaviour difference and is registered as `DIV-0160` plus the
+    // follow-on task `T-CORE-141` (ecdysis graceful-restart fd retention; distinct from DIV-0001,
+    // which covers automatic HTTPS default-on). The property this test actually exists to protect - the reloaded
     // listener stops *serving* - is asserted in both configurations by the check below, which is
     // strictly stronger than "the port is closed": a connection to the old address must not be
     // answered by the old config's route.
