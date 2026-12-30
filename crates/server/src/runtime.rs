@@ -316,8 +316,8 @@ struct AutomaticHttpsContext<'a> {
     /// explicit TLS connection policies (`modules/caddyhttp/app.go`:
     /// `useTLS := len(TLSConnPolicies) > 0 && port != http_port`).
     http_port: u16,
-    /// Derived HTTP listener address from the plan, when the configuration needs one.
-    http_listener: Option<String>,
+    /// Derived per-bind-address HTTP redirect/challenge listeners from the plan (T-TLS-109).
+    http_listeners: &'a [String],
     /// Whether this is the pre-provisioning build (allows a missing certificate resolver so the
     /// listener can start and answer acme-tls/1 challenges).
     bootstrap: bool,
@@ -1201,7 +1201,7 @@ impl ServerRuntime {
             serving: &serving,
             tls_ports: &plan.tls_ports,
             http_port: plan.http_port,
-            http_listener: plan.http_listener(),
+            http_listeners: plan.http_listeners(),
             bootstrap: false,
             subjects: &plan.subjects,
         };
@@ -2198,7 +2198,7 @@ impl ServerRuntime {
             serving: &pending.serving,
             tls_ports: &pending.plan.tls_ports,
             http_port: pending.plan.http_port,
-            http_listener: pending.plan.http_listener(),
+            http_listeners: pending.plan.http_listeners(),
             bootstrap: true,
             subjects: &pending.plan.subjects,
         };
@@ -2714,55 +2714,60 @@ impl ServerRuntime {
             }
         }
         if let Some(context) = automatic {
-            if let Some(listen) = &context.http_listener {
-                if !states.contains_key(listen) {
-                    // Challenge/redirect-only HTTP listener derived from the HTTPS site: no
-                    // configured routes; the automatic pre-routing answers before the router.
-                    let router = Arc::new(
-                        RouterBuilder::new()
-                            .with_custom_handler(caddy_rs_proxy::handler_factory())
-                            .build(&[])
-                            .map_err(Error::Http)?,
-                    );
-                    // One identity for the whole derived listener: the first TLS-terminating
-                    // automatic-HTTPS server's (DIV-0126). Conflicting servers are warned about
-                    // once per apply, in the final phase only so bootstrap does not duplicate it.
-                    let selected_identity = automatic_identity.clone().unwrap_or_default();
-                    if !context.bootstrap {
-                        if let Some(warning) = automatic_identity_conflict_warning(
-                            &automatic_identities,
-                            &selected_identity,
-                        ) {
-                            tracing::warn!("{warning}");
-                            eprintln!("caddy-rs: warning: {warning}");
-                        }
-                    }
-                    states.insert(
-                        listen.clone(),
-                        Arc::new(ListenerState {
-                            router,
-                            limits: Arc::new(ServerLimits {
-                                server_identity: selected_identity,
-                                ..ServerLimits::default()
-                            }),
-                            trusted_proxies: Arc::new(
-                                caddy_rs_proxy::trusted_proxies::ServerTrustedProxies::default(),
-                            ),
-                            tls: None,
-                            external_key: None,
-                            client_auth_verified: false,
-                            allow_0rtt: true,
-                            automatic: Some(Arc::clone(context.serving)),
-                            server_name: String::new(),
-                            recorder: Arc::clone(&self.recorder),
-                            access_log: Arc::clone(access_log),
-                            access_log_policy: Arc::new(ServerAccessLogPolicy::default()),
-                            wrappers: Arc::new(ListenerWrappers::default()),
-                            h2c_upgrade: false,
-                            alt_svc: None,
-                        }),
-                    );
+            // Identity warning is emitted once per apply, not once per derived listener.
+            let mut identity_warned = false;
+            for listen in context.http_listeners {
+                if states.contains_key(listen) {
+                    continue;
                 }
+                // Challenge/redirect-only HTTP listener derived from the HTTPS site's bind
+                // address: no configured routes; the automatic pre-routing answers before the
+                // router.
+                let router = Arc::new(
+                    RouterBuilder::new()
+                        .with_custom_handler(caddy_rs_proxy::handler_factory())
+                        .build(&[])
+                        .map_err(Error::Http)?,
+                );
+                // One identity for all derived listeners: the first TLS-terminating
+                // automatic-HTTPS server's (DIV-0126). Conflicting servers are warned about
+                // once per apply, in the final phase only so bootstrap does not duplicate it.
+                let selected_identity = automatic_identity.clone().unwrap_or_default();
+                if !context.bootstrap && !identity_warned {
+                    identity_warned = true;
+                    if let Some(warning) = automatic_identity_conflict_warning(
+                        &automatic_identities,
+                        &selected_identity,
+                    ) {
+                        tracing::warn!("{warning}");
+                        eprintln!("caddy-rs: warning: {warning}");
+                    }
+                }
+                states.insert(
+                    listen.clone(),
+                    Arc::new(ListenerState {
+                        router,
+                        limits: Arc::new(ServerLimits {
+                            server_identity: selected_identity,
+                            ..ServerLimits::default()
+                        }),
+                        trusted_proxies: Arc::new(
+                            caddy_rs_proxy::trusted_proxies::ServerTrustedProxies::default(),
+                        ),
+                        tls: None,
+                        external_key: None,
+                        client_auth_verified: false,
+                        allow_0rtt: true,
+                        automatic: Some(Arc::clone(context.serving)),
+                        server_name: String::new(),
+                        recorder: Arc::clone(&self.recorder),
+                        access_log: Arc::clone(access_log),
+                        access_log_policy: Arc::new(ServerAccessLogPolicy::default()),
+                        wrappers: Arc::new(ListenerWrappers::default()),
+                        h2c_upgrade: false,
+                        alt_svc: None,
+                    }),
+                );
             }
         }
         Ok(states)

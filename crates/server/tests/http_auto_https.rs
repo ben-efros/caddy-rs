@@ -1277,6 +1277,50 @@ async fn derived_http_listener_serves_acme_challenge() {
 }
 
 #[tokio::test]
+async fn derived_http_listener_binds_the_site_bind_address_not_a_wildcard() {
+    // T-TLS-109: Caddy derives the redirect server from each listen address (same host, port
+    // swapped for http_port); a site bound to loopback must not open a wildcard HTTP listener.
+    let pick = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("pick a free port")
+            .local_addr()
+            .expect("local address")
+            .port()
+    };
+    let (https_port, http_port) = (pick(), pick());
+    let directory = caddy_rs_test_support::private_tempdir();
+    let root = directory.path().to_string_lossy().to_string();
+    let store = Arc::new(GenerationStore::with_builtin_registry());
+    store
+        .load(config(
+            &format!("127.0.0.1:{https_port}"),
+            Some(http_port),
+            false,
+            false,
+            &root,
+        ))
+        .expect("config validates");
+    let mut runtime = ServerRuntime::new(Arc::clone(&store))
+        .with_acme_transport(Arc::new(FakeCa::new(false)))
+        .with_data_root(directory.path());
+    runtime.apply().await.expect("automatic HTTPS apply");
+    let http = runtime
+        .listener_address(&format!("127.0.0.1:{http_port}"))
+        .expect("per-bind-address redirect listener bound");
+    assert!(
+        runtime.listener_address(&format!(":{http_port}")).is_none(),
+        "a loopback site must not derive a wildcard HTTP listener"
+    );
+    let (status, headers, _body) = plain_get(http, "example.com", "/p?q=1").await;
+    assert_eq!(status, 308);
+    assert!(
+        header(&headers, "location").is_some_and(|l| l.starts_with("https://example.com")),
+        "redirect Location: {headers:?}"
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn http_to_https_redirect_returns_308_preserving_path_and_query() {
     let (runtime, _https, http, _directory) = apply(false).await;
     let (status, headers, _body) = plain_get(http, "example.com", "/some/path?x=1&y=2").await;

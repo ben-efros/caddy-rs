@@ -91,7 +91,7 @@
 //! generation's listeners and stopping it on drain) is a follow-up wiring step. ARI-driven renewal
 //! and on-demand TLS are not implemented.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -176,9 +176,18 @@ pub struct AutomaticHttpsPlan {
     pub redirect_all: bool,
     /// Whether HTTP→HTTPS redirects are enabled by this configuration.
     pub redirects_enabled: bool,
-    /// Whether the supervisor must derive an HTTP listener on `http_port` (challenge/redirect
-    /// serving) because the configuration does not already have one.
+    /// Whether the supervisor must derive at least one HTTP listener on `http_port`
+    /// (challenge/redirect serving) because the configuration does not already cover it.
+    /// Equivalent to `!http_listeners.is_empty()`.
     pub needs_http_listener: bool,
+    /// Derived cleartext redirect/challenge listener addresses, one per TLS bind address
+    /// (`<bind-host>:<http_port>`, sorted, deduplicated).
+    ///
+    /// Mirrors Caddy's `autohttps.go`: every listen address of an automatic-HTTPS server gets a
+    /// redirect server on the same network and host with the port replaced by `http_port`, so a
+    /// site bound to `10.0.0.5:443` never opens a wildcard `:80`. Addresses already served by a
+    /// configured cleartext listener on `http_port` are omitted (see [`derive_http_listeners`]).
+    pub http_listeners: Vec<String>,
     /// Listener ports that this plan terminates TLS on.
     ///
     /// Includes the configured HTTPS port and any implicitly-HTTPS non-standard listener port
@@ -271,11 +280,81 @@ impl AutomaticHttpsPlan {
         location
     }
 
-    /// The supervisor's derived HTTP listener key, when one is required.
-    pub fn http_listener(&self) -> Option<String> {
-        self.needs_http_listener
-            .then(|| format!(":{}", self.http_port))
+    /// The supervisor's derived HTTP listener keys (one per bind address), possibly empty.
+    pub fn http_listeners(&self) -> &[String] {
+        &self.http_listeners
     }
+}
+
+/// A TCP bind address reduced to its host and port, as Caddy's `NetworkAddress` carries them.
+type BindAddr = (String, u16);
+
+/// Caddy's `recordAutoHTTPSRedirectAddress` over bind addresses: a domain keeps the addresses of
+/// one winning port (the first port seen, replaced by the HTTPS port once it appears) and every
+/// distinct bind address on that port.
+fn record_redirect_addr(
+    addrs: &mut BTreeMap<String, Vec<BindAddr>>,
+    domain: &str,
+    addr: &BindAddr,
+    https_port: u16,
+) {
+    let existing = addrs.entry(domain.to_string()).or_default();
+    let Some(first) = existing.first() else {
+        existing.push(addr.clone());
+        return;
+    };
+    if addr.1 != first.1 {
+        if addr.1 == https_port && first.1 != https_port {
+            *existing = vec![addr.clone()];
+        }
+        return;
+    }
+    if !existing.contains(addr) {
+        existing.push(addr.clone());
+    }
+}
+
+fn is_wildcard_host(host: &str) -> bool {
+    matches!(host, "" | "0.0.0.0" | "::" | "[::]")
+}
+
+/// Whether two bind hosts would collide on the same port (a wildcard overlaps everything).
+fn hosts_overlap(a: &str, b: &str) -> bool {
+    is_wildcard_host(a) || is_wildcard_host(b) || a.eq_ignore_ascii_case(b)
+}
+
+/// Derive the per-bind-address redirect/challenge listeners (T-TLS-109).
+///
+/// `bind_hosts` are the bind hosts of the redirect addresses recorded per domain; `configured`
+/// are the hosts of existing cleartext TCP listeners on `http_port`. A derived address is dropped
+/// when a configured cleartext listener already overlaps it (same host, or either side is a
+/// wildcard): that listener already runs the automatic-HTTPS pre-router, and binding an
+/// overlapping address would fail with `EADDRINUSE`. Likewise, specific hosts are subsumed by a
+/// derived wildcard.
+fn derive_http_listeners(
+    bind_hosts: &BTreeSet<String>,
+    configured: &[String],
+    http_port: u16,
+) -> Vec<String> {
+    let has_wildcard = bind_hosts.iter().any(|host| is_wildcard_host(host));
+    let mut out: Vec<String> = Vec::new();
+    for host in bind_hosts {
+        if configured
+            .iter()
+            .any(|existing| hosts_overlap(host, existing))
+        {
+            continue;
+        }
+        if has_wildcard && !is_wildcard_host(host) {
+            continue;
+        }
+        let address = format!("{host}:{http_port}");
+        if !out.contains(&address) {
+            out.push(address);
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Caddy's `recordAutoHTTPSRedirectAddress`: keep the first listener port for a name, but replace
@@ -341,6 +420,8 @@ pub fn plan(config: &Config) -> Result<Option<AutomaticHttpsPlan>> {
     let mut redirect_all = false;
     let mut redirect_all_port = https_port;
     let mut redirect_ports: BTreeMap<String, u16> = BTreeMap::new();
+    // Per-domain winning bind addresses ("" is Caddy's hostless catch-all), T-TLS-109.
+    let mut redirect_addrs: BTreeMap<String, Vec<BindAddr>> = BTreeMap::new();
     let mut tls_ports: Vec<u16> = Vec::new();
     let mut force_reissue: Vec<String> = Vec::new();
     let mut internal_subjects: Vec<String> = Vec::new();
@@ -357,6 +438,7 @@ pub fn plan(config: &Config) -> Result<Option<AutomaticHttpsPlan>> {
         explicit_skip_patterns.extend(auto.skip.iter().cloned());
 
         let mut ports: Vec<u16> = Vec::new();
+        let mut bind_addrs: Vec<BindAddr> = Vec::new();
         for listen in &server.listen {
             let Ok(address) = ListenAddr::parse(listen) else {
                 continue;
@@ -365,6 +447,10 @@ pub fn plan(config: &Config) -> Result<Option<AutomaticHttpsPlan>> {
                 if let Some(port) = address.port() {
                     if !ports.contains(&port) {
                         ports.push(port);
+                    }
+                    let bind = (address.host().to_ascii_lowercase(), port);
+                    if !bind_addrs.contains(&bind) {
+                        bind_addrs.push(bind);
                     }
                 }
             }
@@ -435,6 +521,9 @@ pub fn plan(config: &Config) -> Result<Option<AutomaticHttpsPlan>> {
                 if !auto.disable_redirects {
                     redirect_all = true;
                     redirect_all_port = caddy_redirect_port(&ports, https_port);
+                    for addr in &bind_addrs {
+                        record_redirect_addr(&mut redirect_addrs, "", addr, https_port);
+                    }
                 }
             }
             continue;
@@ -501,6 +590,9 @@ pub fn plan(config: &Config) -> Result<Option<AutomaticHttpsPlan>> {
             if redirects_for_server {
                 for port in &redirect_ports_for_server {
                     record_redirect_port(&mut redirect_ports, &host, *port, https_port);
+                }
+                for addr in &bind_addrs {
+                    record_redirect_addr(&mut redirect_addrs, &host, addr, https_port);
                 }
                 if !redirect_hosts.contains(&host) {
                     redirect_hosts.push(host.clone());
@@ -606,27 +698,52 @@ pub fn plan(config: &Config) -> Result<Option<AutomaticHttpsPlan>> {
 
     let redirects_enabled = !redirect_hosts.is_empty() || redirect_all;
 
-    // Does an existing cleartext listener already serve the HTTP port (and thus challenges)?
-    let has_http_listener = http.servers.values().any(|server| {
+    // Hosts of existing cleartext TCP listeners on the HTTP port: they already serve challenges
+    // and redirects through the automatic-HTTPS pre-router.
+    let mut configured_http_hosts: Vec<String> = Vec::new();
+    for server in http.servers.values() {
         let policies_present = server
             .tls_connection_policies
             .as_ref()
             .is_some_and(|policies| !policies.is_empty());
-        server.listen.iter().any(|listen| {
+        if policies_present {
+            continue;
+        }
+        for listen in &server.listen {
             let Ok(address) = ListenAddr::parse(listen) else {
-                return false;
+                continue;
             };
-            address.network == Network::Tcp
-                && address.port() == Some(http_port)
-                && !policies_present
-        })
-    });
+            if address.network == Network::Tcp && address.port() == Some(http_port) {
+                configured_http_hosts.push(address.host().to_ascii_lowercase());
+            }
+        }
+    }
     // Caddy only creates the derived HTTP listener while redirects are enabled: its redirect
     // server doubles as the HTTP-01 challenge server, and `auto_https disable_redirects` skips
     // creating it entirely (`modules/caddyhttp/autohttps.go:236-241`). Binding it just because
     // subjects need certificates made caddy-rs grab :80 on a config that Caddy serves on the
     // configured ports only.
-    let needs_http_listener = redirects_enabled && !has_http_listener && http_port != https_port;
+    let http_listeners = if redirects_enabled && http_port != https_port {
+        let mut bind_hosts: BTreeSet<String> = redirect_addrs
+            .values()
+            .flatten()
+            .map(|(host, _)| host.clone())
+            .collect();
+        if bind_hosts.is_empty() || http_port == 0 {
+            // `http_port` 0 is the ephemeral test-harness port, not a deployable value: a derived
+            // `<host>:0` key would collide with the TLS listener's own `<host>:0` key, so the
+            // harness keeps the single wildcard `:0` listener.
+            // Redirect hosts that come only from `apps.tls.certificates.automate` carry no listen
+            // address to derive from; keep the historical wildcard listener for them rather than
+            // dropping their challenge/redirect service.
+            bind_hosts.clear();
+            bind_hosts.insert(String::new());
+        }
+        derive_http_listeners(&bind_hosts, &configured_http_hosts, http_port)
+    } else {
+        Vec::new()
+    };
+    let needs_http_listener = !http_listeners.is_empty();
 
     let ocsp_interval = match tls {
         Some(tls) => ocsp_check_interval(tls)?,
@@ -640,6 +757,7 @@ pub fn plan(config: &Config) -> Result<Option<AutomaticHttpsPlan>> {
         redirect_all,
         redirects_enabled,
         needs_http_listener,
+        http_listeners,
         tls_ports,
         redirect_ports,
         redirect_all_port,
@@ -2336,7 +2454,7 @@ mod tests {
         assert_eq!(plan.redirect_hosts, plan.subjects);
         assert!(plan.redirects_enabled);
         assert!(plan.needs_http_listener, "no cleartext listener configured");
-        assert_eq!(plan.http_listener().as_deref(), Some(":80"));
+        assert_eq!(plan.http_listeners(), ["127.0.0.1:80".to_string()]);
         let policy = plan.policy_for("www.example.com").expect("policy");
         match &policy.issuer {
             AutomaticHttpsIssuer::Acme(config) => {
@@ -2611,6 +2729,124 @@ mod tests {
         );
     }
 
+    fn site_plan(
+        listen: serde_json::Value,
+        extra_servers: serde_json::Value,
+    ) -> AutomaticHttpsPlan {
+        let mut servers = serde_json::Map::new();
+        servers.insert(
+            "srv0".to_string(),
+            json!({
+                "listen": listen,
+                "routes": [{"match": [{"host": ["example.com"]}],
+                            "handle": [{"handler": "static_response", "body": "ok"}]}]
+            }),
+        );
+        if let Some(extra) = extra_servers.as_object() {
+            for (name, server) in extra {
+                servers.insert(name.clone(), server.clone());
+            }
+        }
+        let value = json!({"apps": {"http": {"servers": servers}}});
+        plan(&Config::from_value(value).unwrap()).unwrap().unwrap()
+    }
+
+    #[test]
+    fn plan_derives_one_redirect_listener_per_bind_address() {
+        // Caddy keeps the bind host of every listen address and swaps the port for http_port
+        // (autohttps.go redirAddr), so no wildcard :80 is opened for specific binds (T-TLS-109).
+        let plan = site_plan(
+            json!(["10.0.0.5:443", "[::1]:443", "127.0.0.1:443"]),
+            json!({}),
+        );
+        assert_eq!(
+            plan.http_listeners(),
+            [
+                "10.0.0.5:80".to_string(),
+                "127.0.0.1:80".to_string(),
+                "[::1]:80".to_string()
+            ]
+        );
+        assert!(plan.needs_http_listener);
+        assert!(
+            !plan.http_listeners().iter().any(|l| l == ":80"),
+            "a specific bind must never widen to a wildcard HTTP listener"
+        );
+    }
+
+    #[test]
+    fn plan_redirect_listeners_follow_the_winning_https_port_only() {
+        // recordAutoHTTPSRedirectAddress: the canonical HTTPS port replaces an alternate port, so
+        // the alternate port's bind address gets no redirect listener.
+        let plan = site_plan(json!(["10.0.0.5:8443", "10.0.0.6:443"]), json!({}));
+        assert_eq!(plan.http_listeners(), ["10.0.0.6:80".to_string()]);
+        // Same domain, same winning port, two hosts: both kept.
+        let plan = site_plan(
+            json!(["10.0.0.5:9443", "10.0.0.6:9443", "10.0.0.7:9444"]),
+            json!({}),
+        );
+        assert_eq!(
+            plan.http_listeners(),
+            ["10.0.0.5:80".to_string(), "10.0.0.6:80".to_string()]
+        );
+    }
+
+    #[test]
+    fn plan_redirect_listeners_honour_custom_http_port_and_dedupe() {
+        let value = json!({"apps": {"http": {"http_port": 8080, "servers": {"srv0": {
+            "listen": ["10.0.0.5:443", "tcp/10.0.0.5:443", "localhost:443"],
+            "routes": [{"match": [{"host": ["example.com"]}],
+                        "handle": [{"handler": "static_response", "body": "ok"}]}]
+        }}}}});
+        let plan = plan(&Config::from_value(value).unwrap()).unwrap().unwrap();
+        assert_eq!(
+            plan.http_listeners(),
+            ["10.0.0.5:8080".to_string(), "localhost:8080".to_string()]
+        );
+    }
+
+    #[test]
+    fn plan_wildcard_bind_subsumes_specific_redirect_listeners() {
+        // A derived wildcard already covers every specific host, and binding both would fail.
+        let plan = site_plan(json!([":443", "10.0.0.5:443"]), json!({}));
+        assert_eq!(plan.http_listeners(), [":80".to_string()]);
+    }
+
+    #[test]
+    fn plan_skips_redirect_listener_covered_by_a_configured_cleartext_listener() {
+        // Exact same address: the configured listener already runs the pre-router.
+        let plan = site_plan(
+            json!(["10.0.0.5:80", "10.0.0.5:443", "10.0.0.6:443"]),
+            json!({}),
+        );
+        assert_eq!(plan.http_listeners(), ["10.0.0.6:80".to_string()]);
+        // Configured wildcard :80 covers every specific host.
+        let plan = site_plan(
+            json!(["10.0.0.5:443"]),
+            json!({"plain": {"listen": [":80"], "routes": []}}),
+        );
+        assert!(plan.http_listeners().is_empty());
+        assert!(!plan.needs_http_listener);
+        // Configured specific :80 vs derived wildcard: overlapping bind would fail, so skipped.
+        let plan = site_plan(
+            json!([":443"]),
+            json!({"plain": {"listen": ["10.0.0.9:80"], "routes": []}}),
+        );
+        assert!(plan.http_listeners().is_empty());
+    }
+
+    #[test]
+    fn plan_disable_redirects_derives_no_redirect_listeners() {
+        let value = json!({"apps": {"http": {"servers": {"srv0": {
+            "listen": ["10.0.0.5:443"],
+            "automatic_https": {"disable_redirects": true},
+            "routes": [{"match": [{"host": ["example.com"]}],
+                        "handle": [{"handler": "static_response", "body": "ok"}]}]
+        }}}}});
+        let plan = plan(&Config::from_value(value).unwrap()).unwrap().unwrap();
+        assert!(plan.http_listeners().is_empty());
+    }
+
     #[test]
     fn plan_derives_multiple_non_standard_https_ports() {
         // Caddy records the first listener port for redirects and replaces it only when the
@@ -2796,7 +3032,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(parsed_plan.needs_http_listener);
-        assert_eq!(parsed_plan.http_listener().as_deref(), Some(":18080"));
+        assert_eq!(parsed_plan.http_listeners(), [":18080".to_string()]);
 
         // An existing cleartext listener on `http_port` is reused instead.
         let mut value = value;
