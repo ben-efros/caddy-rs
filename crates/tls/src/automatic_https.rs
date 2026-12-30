@@ -199,7 +199,8 @@ pub struct AutomaticHttpsPlan {
     /// (a hostless TLS site). Only listeners overlapping these answer unknown hosts.
     pub catch_all_bindings: Vec<(String, u16)>,
     /// Redirect hosts that come only from `apps.tls.certificates.automate` and so have no bind
-    /// address: they are redirected on wildcard listeners only and challenged on every listener.
+    /// address: they derive no listener and are neither redirected nor challenged on any listener
+    /// unless a catch-all site is configured (DIV-0172).
     pub unbound_hosts: Vec<String>,
     /// Listener ports that this plan terminates TLS on.
     ///
@@ -657,6 +658,19 @@ fn derive_http_listeners(
     for key in derived {
         if configured.iter().any(|existing| existing.covers(key)) {
             continue;
+        }
+        if matches!(key, BindKey::Name(_)) && configured.contains(&BindKey::Wildcard) {
+            // A configured wildcard listener answers by local IP address and never matches a
+            // name-bound site, so suppressing the derived `<name>:<http_port>` listener would
+            // silently drop that site's redirects, while binding it would collide with the
+            // wildcard (`EADDRINUSE`). Refuse with a located error instead.
+            return Err(http_port_error(format!(
+                "the site bound to the name {} cannot be answered by the configured wildcard \
+                 cleartext listener (it matches by IP address, not by name) and its own \
+                 redirect listener would collide with it; bind the site to an IP literal or \
+                 remove the wildcard listener",
+                label(key)
+            )));
         }
         if let Some(existing) = configured
             .iter()
@@ -3310,12 +3324,14 @@ mod tests {
             "plain": srv(json!(["intranet.example:80"]), None, json!({})),
         }));
         assert_eq!(listeners(&plan), ["10.0.0.5:80"]);
-        // A configured wildcard does not cover a name-bound site: that site keeps its own listener.
-        let plan = plan_of(json!({
+        // A configured wildcard cannot answer for a name-bound site and its own listener would
+        // collide with it: a located plan-time error, not a bind-time EADDRINUSE.
+        let (path, message) = plan_error(json!({
             "tls": srv(json!(["a.example:443"]), Some("example.com"), json!({})),
             "plain": srv(json!([":80"]), None, json!({})),
         }));
-        assert_eq!(listeners(&plan), ["a.example:80"]);
+        assert_eq!(path, "apps.http.http_port");
+        assert!(message.contains("name `a.example:80`"), "{message}");
     }
 
     #[test]
