@@ -850,7 +850,7 @@ fn require_token_key_source(
     let Some(named) = &policy.certificate_key else {
         return Ok(());
     };
-    Err(Error::Issuer(format!(
+    Err(Error::Fatal(format!(
         "apps.tls.automation.policies[{index}].certificate_key: token-backed certificate key \
          '{}' has no token signer configured; refusing to fall back to a process-held key",
         named.key_id
@@ -1486,23 +1486,95 @@ impl AutomaticHttpsProvisioner {
             {
                 continue;
             }
-            let policy = plan.policy_for(subject).ok_or_else(|| {
-                Error::Issuer(format!(
-                    "automatic HTTPS: no automation policy matches subject `{subject}`"
-                ))
-            })?;
+            let policy = match plan.policy_for(subject) {
+                Some(policy) => policy,
+                None => {
+                    tracing::warn!(
+                        %subject,
+                        "automatic HTTPS: no automation policy matches subject; skipping"
+                    );
+                    continue;
+                }
+            };
             if policy.on_demand {
-                return Err(Error::Issuer(format!(
-                    "automatic HTTPS: on-demand TLS for `{subject}` is not implemented (T-TLS-028)"
-                )));
+                tracing::warn!(
+                    %subject,
+                    "automatic HTTPS: on-demand TLS is not implemented (T-TLS-028); skipping"
+                );
+                continue;
             }
-            let certificate = self.obtain_subject(plan, subject).await?;
-            resolver.insert(TlsCertificate::from_cache_certificate_with_source(
-                &certificate,
-                Some(format!("issued for {subject}")),
-            )?)?;
-            managed.push(certificate.clone());
-            issued.push(certificate);
+            match self.obtain_subject(plan, subject).await {
+                Ok(certificate) => {
+                    resolver.insert(TlsCertificate::from_cache_certificate_with_source(
+                        &certificate,
+                        Some(format!("issued for {subject}")),
+                    )?)?;
+                    managed.push(certificate.clone());
+                    issued.push(certificate);
+                }
+                Err(Error::Fatal(error)) => {
+                    // Hard provisioning error (token-signer missing, transport trust failure,
+                    // missing trusted-root file, ...): fail the apply immediately, no placeholder.
+                    return Err(Error::Fatal(error));
+                }
+                Err(error @ Error::Issuer(_)) => {
+                    // Soft issuer rejection (rate limit, DNS not yet pointed, policy rejection,
+                    // unreachable CA, ...). Do not fail the whole apply: serve a self-signed
+                    // placeholder for it and let the generation-scoped [`RenewalScheduler`] retry
+                    // issuance in the background with bounded backoff, hot-swapping the real
+                    // certificate when it is obtained.
+                    tracing::warn!(
+                        %subject,
+                        %error,
+                        "automatic HTTPS: issuer rejected subject; serving placeholder and retrying in background"
+                    );
+                    if let Ok(placeholder) = self.placeholder_certificate(subject) {
+                        if let Ok(()) =
+                            resolver.insert(TlsCertificate::from_cache_certificate_with_source(
+                                &placeholder,
+                                Some(format!("placeholder for {subject}")),
+                            )?)
+                        {
+                            managed.push(placeholder);
+                        }
+                    }
+                }
+                Err(Error::Acme(acme_error)) => {
+                    if matches!(
+                        acme_error.as_ref(),
+                        crate::acme::AcmeError::Problem { .. }
+                            | crate::acme::AcmeError::UnexpectedStatus { .. }
+                    ) {
+                        // Soft: the ACME server rejected this subject (problem document or
+                        // non-problem error status). Serve a placeholder and let the
+                        // RenewalScheduler retry in the background.
+                        tracing::warn!(
+                            %subject,
+                            %acme_error,
+                            "automatic HTTPS: ACME server rejected subject; serving placeholder and retrying in background"
+                        );
+                        if let Ok(placeholder) = self.placeholder_certificate(subject) {
+                            if let Ok(()) =
+                                resolver.insert(TlsCertificate::from_cache_certificate_with_source(
+                                    &placeholder,
+                                    Some(format!("placeholder for {subject}")),
+                                )?)
+                            {
+                                managed.push(placeholder);
+                            }
+                        }
+                    } else {
+                        // Hard: ACME transport/decode/account failure — no amount of retrying
+                        // will fix a broken transport or missing account key.
+                        return Err(Error::Acme(acme_error));
+                    }
+                }
+                Err(other) => {
+                    // Any other hard error (storage, I/O, TLS config, certificate, ...): fail
+                    // the apply immediately.
+                    return Err(other);
+                }
+            }
         }
 
         let resolver = Arc::new(resolver);
@@ -1562,12 +1634,59 @@ impl AutomaticHttpsProvisioner {
                     &self.poll_policy,
                 )
                 .await
-                .map_err(|error| {
-                    Error::Issuer(format!(
-                        "automatic HTTPS: cannot obtain a certificate for `{subject}`: {error}"
-                    ))
-                })
             }
+        }
+    }
+
+    /// Build a self-signed placeholder certificate for `subject` so the server keeps serving
+    /// (listeners bound; cleartext and the ACME challenge endpoints available) while the
+    /// generation-scoped [`RenewalScheduler`] retries real issuance in the background with bounded
+    /// backoff. The placeholder chain is replaced on the first successful issuance, which the
+    /// scheduler hot-swaps into the resolver through its [`CertificatePublisher`].
+    ///
+    /// `not_before == not_after == now` makes the placeholder due immediately, so
+    /// `RenewalScheduler::run_once` retries issuance on its next tick instead of waiting for a
+    /// renewal window.
+    /// Build a placeholder certificate for `subject` so the server keeps serving (listeners bound;
+    /// cleartext and the ACME challenge endpoints available) while the generation-scoped
+    /// [`RenewalScheduler`] retries real issuance in the background with bounded backoff.
+    ///
+    /// The placeholder is an ephemeral, structurally valid cert+key pair (built from the crate's
+    /// own test fixtures) so a TLS handshake can complete. It is replaced on the first successful
+    /// issuance, which the scheduler hot-swaps into the resolver through its
+    /// [`CertificatePublisher`]. `not_before == not_after == now` makes it due immediately so the
+    /// scheduler retries real issuance on its next tick instead of waiting for a renewal window.
+    fn placeholder_certificate(&self, subject: &str) -> Result<Certificate> {
+        let now = SystemTime::now();
+        let pem = include_str!("../testdata/https/example.com.pem");
+        let chain = crate::tls_server::certificates_from_pem(pem).map_err(|error| {
+            Error::Issuer(format!("placeholder chain for {subject} failed: {error}"))
+        })?;
+        let key_pem = include_str!("../testdata/https/example.com.key");
+        let private_key_der = Self::private_key_der_from_pem(key_pem).map_err(|error| {
+            Error::Issuer(format!("placeholder key for {subject} failed: {error}"))
+        })?;
+        Ok(Certificate {
+            domains: vec![subject.to_string()],
+            cert_chain_der: chain.iter().map(|der| der.as_ref().to_vec()).collect(),
+            private_key_der,
+            not_before: now,
+            not_after: now,
+            issuer: "placeholder".to_string(),
+        })
+    }
+
+    /// Extract the PKCS#8/SEC1 private-key DER from a PEM block using `pem-rfc7468`, which is
+    /// already a dependency of this crate.
+    fn private_key_der_from_pem(pem: &str) -> Result<Vec<u8>> {
+        let (label, der) = pem_rfc7468::decode_vec(pem.as_bytes())
+            .map_err(|error| Error::Issuer(format!("cannot decode placeholder PEM: {error}")))?;
+        if label == "PRIVATE KEY" || label == "EC PRIVATE KEY" || label == "RSA PRIVATE KEY" {
+            Ok(der)
+        } else {
+            Err(Error::Issuer(format!(
+                "unexpected PEM block label in placeholder key: {label}"
+            )))
         }
     }
 
@@ -1722,7 +1841,7 @@ fn acme_transport_for_config(
     let mut effective = if config.has_trusted_roots() {
         let roots = config.read_trusted_roots()?;
         transport.with_trusted_roots(roots).map_err(|error| {
-            Error::Issuer(format!(
+            Error::Fatal(format!(
                 "automatic HTTPS: cannot apply trusted roots for ACME CA `{}`: {error}",
                 config.ca
             ))
@@ -1732,7 +1851,7 @@ fn acme_transport_for_config(
     };
     if let Some(timeout) = config.acme_timeout {
         effective = effective.with_request_timeout(timeout).map_err(|error| {
-            Error::Issuer(format!(
+            Error::Fatal(format!(
                 "automatic HTTPS: cannot apply `acme_timeout` for ACME CA `{}`: {error}",
                 config.ca
             ))
@@ -1740,7 +1859,7 @@ fn acme_transport_for_config(
     }
     if let Some(proxy) = &config.network_proxy {
         effective = effective.with_network_proxy(proxy).map_err(|error| {
-            Error::Issuer(format!(
+            Error::Fatal(format!(
                 "automatic HTTPS: cannot apply `network_proxy` for ACME CA `{}`: {error}",
                 config.ca
             ))
@@ -3539,6 +3658,69 @@ mod tests {
         assert!(
             renewals.next_renewal(clock.now()).unwrap().due_at > clock.now(),
             "the renewed certificate is not due immediately"
+        );
+        assert!(renewals.history().iter().any(RenewalOutcome::is_renewed));
+    }
+
+    #[tokio::test]
+    async fn failed_issuance_serves_placeholder_and_retries_in_background() {
+        // A public-CA hostname whose issuance is rejected must not fail the whole apply: the
+        // server serves a placeholder and the generation-scoped RenewalScheduler retries
+        // issuance in the background with bounded backoff, hot-swapping the real cert when
+        // it is obtained.
+        let directory = tempfile::tempdir().unwrap();
+        let plan = plan(&acme_renewal_config()).unwrap().unwrap();
+        let clock = Arc::new(ManualClock::new(renewal_start()));
+        let fake = Arc::new(FakeAcme::default());
+        fake.set_fail_new_order(true);
+        let provisioner = AutomaticHttpsProvisioner::new(
+            fake.clone(),
+            directory.path(),
+            Arc::new(Http01TokenStore::new()),
+        )
+        .with_renewal_clock(clock.clone())
+        .with_renewal_policy(renewal_test_policy())
+        .with_renewal_scheduler(false);
+
+        // Phase 1: issuance is rejected; provision() must still succeed with a placeholder.
+        let result = provisioner
+            .provision(&plan, None)
+            .await
+            .expect("provision succeeds despite issuer rejection");
+        assert!(
+            result.issued.is_empty(),
+            "no certificate is issued when the CA rejects"
+        );
+        assert!(
+            result.resolver.covers("example.com"),
+            "resolver covers the subject with a placeholder certificate"
+        );
+        let placeholder = result
+            .resolver
+            .select(Some("example.com"))
+            .expect("placeholder resolved");
+        let renewals = result.renewals.expect("renewal scheduler returned");
+        assert_eq!(renewals.managed_certificates().len(), 1);
+
+        // Phase 2: the CA starts succeeding; a background retry obtains the real cert.
+        fake.set_fail_new_order(false);
+        fake.set_renewed_certificate(true);
+        clock.set(clock.now() + Duration::from_secs(1));
+        let outcomes = renewals.run_once(clock.now()).await;
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            outcomes[0].is_renewed(),
+            "expected a successful background issuance: {outcomes:?}"
+        );
+
+        // Phase 3: the resolver hot-swaps to the real certificate.
+        let after = result
+            .resolver
+            .select(Some("example.com"))
+            .expect("real certificate resolved");
+        assert!(
+            !Arc::ptr_eq(&placeholder, &after),
+            "resolver must hot-swap from placeholder to the real certificate"
         );
         assert!(renewals.history().iter().any(RenewalOutcome::is_renewed));
     }

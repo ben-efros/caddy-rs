@@ -133,8 +133,19 @@ pub enum Error {
     Storage(String),
 
     /// Issuer configuration/runtime errors.
+    ///
+    /// Soft issuer rejections (rate limit, DNS not yet pointed, policy rejection, unreachable CA)
+    /// are tolerated by `provision()`: they serve a placeholder and retry in the background.
+    /// Hard errors (token-signer missing, transport trust failure, missing root file) use
+    /// [`Error::Fatal`] instead and fail the apply.
     #[error("certificate issuer error: {0}")]
     Issuer(String),
+
+    /// A hard provisioning error that must fail the apply: token-signer missing, transport trust
+    /// failure, missing trusted-root file, or other configuration error that no amount of retrying
+    /// will fix.
+    #[error("certificate provisioning error: {0}")]
+    Fatal(String),
 
     /// ACME directory/account errors (problem documents, terms of service, account keys).
     ///

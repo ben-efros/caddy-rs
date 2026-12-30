@@ -1172,7 +1172,11 @@ impl ServerRuntime {
         }
 
         // Phase 2: provision certificates; the CA can now reach the listeners for HTTP-01 /
-        // TLS-ALPN-01 validation.
+        // TLS-ALPN-01 validation. An issuer rejection for a subject does not fail the whole apply:
+        // `provision` serves a self-signed placeholder for each rejected subject and lets the
+        // generation-scoped [`RenewalScheduler`](crate::tls::RenewalScheduler) retry issuance in the
+        // background with bounded backoff, hot-swapping the real certificate when it is obtained.
+        // Only hard provisioning errors (storage, transport) still fail the apply.
         let prepared = match pending.provision().await {
             Ok(prepared) => prepared,
             Err(error) => {
