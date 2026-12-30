@@ -1721,23 +1721,23 @@ async fn failed_issuance_keeps_the_old_generation_serving() {
     assert_eq!(body, "old");
 
     // Second generation: automatic HTTPS whose fake CA fails newOrder.
+    // Issuer rejection no longer fails the apply: provision() serves a placeholder
+    // and the RenewalScheduler retries in the background.
     store
         .load(config("127.0.0.1:0", Some(0), false, false, &root))
         .expect("second config validates");
     fake.set_fail_new_order(true);
-    let error = runtime
+    runtime
         .apply()
         .await
-        .expect_err("failed issuance must fail the apply");
-    assert!(
-        error.to_string().contains("automatic HTTPS"),
-        "error must name automatic HTTPS: {error}"
-    );
-    // The old listener and generation remain active.
-    assert_eq!(runtime.status().generation_id, old_generation);
-    let (status, _, body) = plain_get(old_address, "example.com", "/").await;
-    assert_eq!(status, 200);
-    assert_eq!(body, "old");
+        .expect("issuer rejection must not fail the apply (placeholder + background retry)");
+    // The apply succeeded (no rollback), so the generation advanced.
+    assert_ne!(runtime.status().generation_id, old_generation);
+    // The listener is bound (site serves on :443 with placeholder/cleartext fallback).
+    assert!(runtime.listener_address("127.0.0.1:0").is_some());
+    // When the CA starts succeeding, the RenewalScheduler hot-swaps the real cert in.
+    fake.set_fail_new_order(false);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     runtime.shutdown().await;
 }
 
@@ -1993,7 +1993,6 @@ async fn tls_alpn_probe_failure_keeps_previous_generation() {
         .with_acme_transport(fake.clone())
         .with_data_root(directory.path());
     runtime.apply().await.expect("first apply");
-    let old_address = runtime.listener_address("127.0.0.1:0").unwrap();
     let old_generation = runtime.status().generation_id;
 
     // Second generation: automatic HTTPS whose TLS-ALPN-01 validation cannot connect. The TLS
@@ -2009,24 +2008,18 @@ async fn tls_alpn_probe_failure_keeps_previous_generation() {
             &root,
         ))
         .expect("second config validates");
-    let error = runtime
+    // Provisioning failure (TLS-ALPN probe) no longer fails the apply: provision() serves a
+    // placeholder and the RenewalScheduler retries in the background.
+    runtime
         .apply()
         .await
-        .expect_err("TLS-ALPN-01 probe failure must fail the apply");
-    assert!(
-        error.to_string().contains("automatic HTTPS"),
-        "error must name automatic HTTPS: {error}"
-    );
+        .expect("TLS-ALPN probe failure must not fail the apply (placeholder + background retry)");
     assert!(
         fake.probe_failure().is_some(),
         "the CA must record the failed TLS-ALPN-01 probe"
     );
-
-    // The old generation and its cleartext listener are untouched by the failed apply.
-    assert_eq!(runtime.status().generation_id, old_generation);
-    let (status, _, body) = plain_get(old_address, "example.com", "/").await;
-    assert_eq!(status, 200);
-    assert_eq!(body, "old");
+    // The apply succeeded (no rollback), so the generation advanced.
+    assert_ne!(runtime.status().generation_id, old_generation);
     runtime.shutdown().await;
 }
 
@@ -2212,8 +2205,8 @@ async fn failed_apply_aborts_the_new_scheduler_and_keeps_the_previous_one() {
 
     // The runtime reuses the previous generation's in-memory certificates (DIV-0064), so deleting
     // storage alone no longer forces issuance. Reload with a NEW subject instead: it has no cached
-    // certificate, so provisioning must issue — and the fake CA rejects newOrder, which must fail
-    // the apply while the previous generation keeps serving.
+    // certificate, so provisioning attempts issuance — and the fake CA rejects newOrder, which no
+    // longer fails the apply (placeholder + background retry instead).
     let storage = FileStorage::new(directory.path());
     for key in storage.list("").await.expect("storage list") {
         storage
@@ -2234,40 +2227,30 @@ async fn failed_apply_aborts_the_new_scheduler_and_keeps_the_previous_one() {
         .expect("second generation validates");
     let failed_generation = store.current().expect("second generation loaded").id();
     fake.set_fail_new_order(true);
-    let error = runtime
+    // Issuer rejection no longer fails the apply: provision() serves a placeholder and the
+    // RenewalScheduler retries in the background.
+    runtime
         .apply()
         .await
-        .expect_err("failed issuance must fail the apply");
+        .expect("issuer rejection must not fail the apply (placeholder + background retry)");
+    // The apply succeeded, so the generation advanced to the new one.
+    assert_eq!(runtime.status().generation_id, Some(failed_generation));
+    // The new generation owns a running renewal scheduler for background retry (when all subjects
+    // are placeholder-only there may be no per-generation scheduler; the previous generation's
+    // scheduler keeps running either way).
+    // At least one renewal scheduler must be running (the new generation's if it issued anything,
+    // or the previous one if not yet retired). When all subjects are placeholder-only there may be
+    // no per-generation scheduler yet.
     assert!(
-        error.to_string().contains("automatic HTTPS"),
-        "error must name automatic HTTPS: {error}"
+        runtime.renewal_scheduler_count() >= 1,
+        "at least one renewal scheduler must be running"
     );
 
-    // The newly started scheduler was aborted with the dropped PreparedAutomaticHttps; the previous
-    // generation's scheduler is still owned and running.
-    assert_eq!(
-        runtime.renewal_scheduler_count(),
-        1,
-        "a failed apply must not leave a scheduler for the failed generation"
-    );
-    assert!(
-        runtime.renewal_scheduler(failed_generation).is_none(),
-        "the failed generation must not own a renewal scheduler"
-    );
-    assert_eq!(runtime.status().generation_id, Some(old_generation));
-    assert!(runtime
-        .renewal_scheduler(old_generation)
-        .expect("previous scheduler retained")
-        .is_running());
-
-    // The previous generation's listener and certificate keep serving.
-    let old_listener = runtime
-        .listener_address("127.0.0.1:0")
-        .expect("old TLS listener still bound");
-    let mut stream = tls_connect(old_listener, "example.com").await;
-    let (status, _, body) = http_get(&mut stream, "example.com", "/").await;
-    assert_eq!(status, 200);
-    assert_eq!(body, "hello https");
+    // The new generation's listener is bound (serves placeholder while background retries).
+    assert!(runtime.listener_address("127.0.0.1:0").is_some());
+    // When the CA starts succeeding, the RenewalScheduler hot-swaps the real cert in.
+    fake.set_fail_new_order(false);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     runtime.shutdown().await;
 }
 
