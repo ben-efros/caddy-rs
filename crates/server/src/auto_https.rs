@@ -111,26 +111,60 @@ pub(crate) struct AutomaticHttpsServing {
     pub(crate) tokens: Arc<Http01TokenStore>,
     /// Redirect behaviour, when HTTP→HTTPS redirects are enabled.
     pub(crate) redirect: Option<RedirectPolicy>,
+    /// Hosts whose HTTP-01 challenge this listener answers (lowercase; `*.` patterns allowed).
+    pub(crate) challenge_hosts: Vec<String>,
+    /// Whether this listener answers challenges for any host (a catch-all site is bound here).
+    pub(crate) challenge_any: bool,
 }
 
 impl AutomaticHttpsServing {
+    /// The serving state for one cleartext listener (T-TLS-109).
+    ///
+    /// The returned state redirects and answers challenges only for the hosts of sites bound to
+    /// `listen`'s address (plus catch-all behaviour when a catch-all site is bound there). A Host
+    /// bound only to another address gets no redirect and no challenge answer, so it is
+    /// indistinguishable from an unknown host.
+    pub(crate) fn scoped(&self, plan: &AutomaticHttpsPlan, listen: &str) -> Arc<Self> {
+        let scope = plan.scope_for_listen(listen);
+        let redirect = (plan.redirects_enabled
+            && (!scope.redirect_hosts.is_empty() || scope.catch_all))
+            .then(|| RedirectPolicy {
+                hosts: scope.redirect_hosts.clone(),
+                redirect_all: scope.catch_all,
+                host_ports: scope.host_ports.clone(),
+                https_port: plan.https_port,
+                redirect_all_port: scope.catch_all_port,
+                http_port: plan.http_port,
+            });
+        Arc::new(Self {
+            tokens: Arc::clone(&self.tokens),
+            redirect,
+            challenge_hosts: scope.challenge_hosts.clone(),
+            challenge_any: scope.challenge_any,
+        })
+    }
+
+    fn challenge_allows(&self, host: Option<&str>) -> bool {
+        if self.challenge_any {
+            return true;
+        }
+        let Some(host) = host else {
+            return false;
+        };
+        let host = normalize_host(host);
+        self.challenge_hosts.iter().any(|candidate| {
+            candidate == &host
+                || candidate.strip_prefix("*.").is_some_and(|suffix| {
+                    host.split_once('.').is_some_and(|(_, rest)| rest == suffix)
+                })
+        })
+    }
+
     /// Answer challenge requests and redirects before the router sees the request.
     pub(crate) fn pre_router_response(
         &self,
         request: &hyper::Request<hyper::body::Incoming>,
     ) -> Option<hyper::Response<Body>> {
-        let path = request.uri().path();
-        if let Some(token) = path.strip_prefix(HTTP01_PATH_PREFIX) {
-            let token = token.trim_end_matches('/');
-            return Some(match self.tokens.key_authorization(token) {
-                Some(key_authorization) => text_response(200, &key_authorization),
-                None => text_response(404, "404 Not Found"),
-            });
-        }
-        let redirect = self.redirect.as_ref()?;
-        if request.method() == hyper::Method::CONNECT {
-            return None;
-        }
         let host = request
             .headers()
             .get(hyper::header::HOST)
@@ -141,7 +175,25 @@ impl AutomaticHttpsServing {
                     .uri()
                     .authority()
                     .map(|authority| authority.to_string())
-            })?;
+            });
+        let path = request.uri().path();
+        if let Some(token) = path.strip_prefix(HTTP01_PATH_PREFIX) {
+            if !self.challenge_allows(host.as_deref()) {
+                // Not a host bound to this listener: fall through to the router exactly like an
+                // unknown host so the listener reveals nothing about other addresses' sites.
+                return None;
+            }
+            let token = token.trim_end_matches('/');
+            return Some(match self.tokens.key_authorization(token) {
+                Some(key_authorization) => text_response(200, &key_authorization),
+                None => text_response(404, "404 Not Found"),
+            });
+        }
+        let redirect = self.redirect.as_ref()?;
+        if request.method() == hyper::Method::CONNECT {
+            return None;
+        }
+        let host = host?;
         if !redirect.redirects_host(&host) {
             return None;
         }

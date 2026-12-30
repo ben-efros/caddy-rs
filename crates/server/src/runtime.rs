@@ -38,7 +38,7 @@ use caddy_rs_tls::{
 use tokio::sync::watch;
 
 use crate::activation::{plan_activation, ActivationError, ActivationPlan, SocketActivation};
-use crate::auto_https::{PreparedAutomaticHttps, RedirectPolicy};
+use crate::auto_https::PreparedAutomaticHttps;
 use crate::error::{Error, Result};
 use crate::limits::ServerLimits;
 use crate::listeners::{
@@ -318,6 +318,8 @@ struct AutomaticHttpsContext<'a> {
     http_port: u16,
     /// Derived per-bind-address HTTP redirect/challenge listeners from the plan (T-TLS-109).
     http_listeners: &'a [String],
+    /// The generation's plan, used to scope redirects/challenges to each listener's address.
+    plan: &'a caddy_rs_tls::AutomaticHttpsPlan,
     /// Whether this is the pre-provisioning build (allows a missing certificate resolver so the
     /// listener can start and answer acme-tls/1 challenges).
     bootstrap: bool,
@@ -1202,6 +1204,7 @@ impl ServerRuntime {
             tls_ports: &plan.tls_ports,
             http_port: plan.http_port,
             http_listeners: plan.http_listeners(),
+            plan: &plan,
             bootstrap: false,
             subjects: &plan.subjects,
         };
@@ -2134,14 +2137,6 @@ impl ServerRuntime {
             None => provisioner,
         };
         let tls_alpn01_tokens = Arc::clone(provisioner.tls_alpn01_token_store());
-        let redirect = plan.redirects_enabled.then(|| RedirectPolicy {
-            hosts: plan.redirect_hosts.clone(),
-            redirect_all: plan.redirect_all,
-            host_ports: plan.redirect_ports.clone(),
-            https_port: plan.https_port,
-            redirect_all_port: plan.redirect_all_port,
-            http_port: plan.http_port,
-        });
         let ocsp_stapler = match &self.ocsp_stapler {
             Some(stapler) => Some(Arc::clone(stapler)),
             None if plan.ocsp_check_interval > std::time::Duration::ZERO => {
@@ -2173,7 +2168,11 @@ impl ServerRuntime {
             base_resolver,
             serving: Arc::new(crate::auto_https::AutomaticHttpsServing {
                 tokens: Arc::clone(&self.challenge_tokens),
-                redirect,
+                // Template only: every listener takes a per-address scoped copy
+                // (`AutomaticHttpsServing::scoped`), so an unscoped state answers nothing.
+                redirect: None,
+                challenge_hosts: Vec::new(),
+                challenge_any: false,
             }),
             tls_alpn01_tokens,
         }))
@@ -2199,6 +2198,7 @@ impl ServerRuntime {
             tls_ports: &pending.plan.tls_ports,
             http_port: pending.plan.http_port,
             http_listeners: pending.plan.http_listeners(),
+            plan: &pending.plan,
             bootstrap: true,
             subjects: &pending.plan.subjects,
         };
@@ -2682,7 +2682,7 @@ impl ServerRuntime {
                         .and_then(|address| address.port());
                     match automatic {
                         Some(context) if listener_port == Some(http_port) => {
-                            Some(Arc::clone(context.serving))
+                            Some(context.serving.scoped(context.plan, listen))
                         }
                         _ => None,
                     }
@@ -2758,7 +2758,7 @@ impl ServerRuntime {
                         external_key: None,
                         client_auth_verified: false,
                         allow_0rtt: true,
-                        automatic: Some(Arc::clone(context.serving)),
+                        automatic: Some(context.serving.scoped(context.plan, listen)),
                         server_name: String::new(),
                         recorder: Arc::clone(&self.recorder),
                         access_log: Arc::clone(access_log),

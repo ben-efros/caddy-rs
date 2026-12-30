@@ -1320,6 +1320,146 @@ async fn derived_http_listener_binds_the_site_bind_address_not_a_wildcard() {
     runtime.shutdown().await;
 }
 
+fn free_loopback_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("pick a free port")
+        .local_addr()
+        .expect("local address")
+        .port()
+}
+
+/// Two TLS sites on different loopback addresses (T-TLS-109). Their HTTPS ports are not 443, so a
+/// redirect `Location` for either carries its port.
+fn two_loopback_sites_config(
+    a_listen: &str,
+    b_listen: &str,
+    http_port: u16,
+    storage_root: &str,
+) -> Config {
+    let server = |listen: &str, host: &str| {
+        serde_json::json!({
+            "listen": [listen],
+            "tls_connection_policies": [{}],
+            "routes": [{
+                "match": [{"host": [host]}],
+                "handle": [{"handler": "static_response", "body": "hello"}]
+            }]
+        })
+    };
+    Config::from_value(serde_json::json!({
+        "admin": {"disabled": true},
+        "storage": {"module": "file_system", "root": storage_root},
+        "apps": {
+            "tls": {"automation": {"policies": [{
+                "subjects": ["a.example", "b.example"],
+                "issuers": [{"module": "acme", "ca": DIRECTORY, "email": "ops@example.com"}]
+            }]}},
+            "http": {
+                "http_port": http_port,
+                "servers": {
+                    "a": server(a_listen, "a.example"),
+                    "b": server(b_listen, "b.example")
+                }
+            }
+        }
+    }))
+    .expect("test config decodes")
+}
+
+/// A response minus the per-response `date` header, for byte-for-byte comparisons.
+fn comparable(
+    response: (u16, Vec<(String, String)>, String),
+) -> (u16, Vec<(String, String)>, String) {
+    let (status, headers, body) = response;
+    (
+        status,
+        headers
+            .into_iter()
+            .filter(|(name, _)| name != "date")
+            .collect(),
+        body,
+    )
+}
+
+#[tokio::test]
+async fn redirect_listener_hides_sites_bound_to_other_addresses() {
+    // T-TLS-109 security requirement: a remote client must not learn that a vhost bound to a
+    // different address exists. Each derived listener answers (redirects and challenges) only
+    // for the hosts of sites bound to its own address; anything else is answered exactly like an
+    // unknown host and never exposes another site's non-standard HTTPS port.
+    let (a_port, b_port, http_port) = (
+        free_loopback_port(),
+        free_loopback_port(),
+        free_loopback_port(),
+    );
+    let directory = caddy_rs_test_support::private_tempdir();
+    let root = directory.path().to_string_lossy().to_string();
+    let store = Arc::new(GenerationStore::with_builtin_registry());
+    store
+        .load(two_loopback_sites_config(
+            &format!("127.0.0.1:{a_port}"),
+            &format!("127.0.0.2:{b_port}"),
+            http_port,
+            &root,
+        ))
+        .expect("config validates");
+    let mut runtime = ServerRuntime::new(Arc::clone(&store))
+        .with_acme_transport(Arc::new(FakeCa::new(false)))
+        .with_data_root(directory.path());
+    runtime.apply().await.expect("automatic HTTPS apply");
+    let a = runtime
+        .listener_address(&format!("127.0.0.1:{http_port}"))
+        .expect("redirect listener for site a");
+    let b = runtime
+        .listener_address(&format!("127.0.0.2:{http_port}"))
+        .expect("redirect listener for site b");
+    assert!(
+        runtime.listener_address(&format!(":{http_port}")).is_none(),
+        "specific binds must not derive a wildcard HTTP listener"
+    );
+
+    // Each site is redirected on its own listener, with its own non-standard HTTPS port.
+    let (status, headers, _) = plain_get(a, "a.example", "/p?q=1").await;
+    assert_eq!(status, 308);
+    let expected = format!("https://a.example:{a_port}/p?q=1");
+    assert_eq!(header(&headers, "location"), Some(expected.as_str()));
+    let (status, headers, _) = plain_get(b, "b.example", "/").await;
+    assert_eq!(status, 308);
+    let expected = format!("https://b.example:{b_port}/");
+    assert_eq!(header(&headers, "location"), Some(expected.as_str()));
+
+    // A host bound to the other listener is answered exactly like an unknown host.
+    let unknown = comparable(plain_get(a, "unknown.example", "/p?q=1").await);
+    let elsewhere = comparable(plain_get(a, "b.example", "/p?q=1").await);
+    assert_eq!(
+        elsewhere, unknown,
+        "site b must be invisible on site a's listener"
+    );
+    assert_ne!(elsewhere.0, 308);
+    assert!(header(&elsewhere.1, "location").is_none());
+    assert!(!elsewhere.2.contains(&b_port.to_string()));
+    assert_eq!(
+        comparable(plain_get(b, "a.example", "/").await),
+        comparable(plain_get(b, "unknown.example", "/").await),
+        "site a must be invisible on site b's listener"
+    );
+
+    // ACME HTTP-01: a token is served for a listener's own host and nowhere else.
+    runtime
+        .challenge_tokens()
+        .insert("tok-a", "tok-a.thumbprint", "a.example")
+        .expect("token registers");
+    let (status, _, body) = plain_get(a, "a.example", "/.well-known/acme-challenge/tok-a").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "tok-a.thumbprint");
+    let hidden = comparable(plain_get(b, "a.example", "/.well-known/acme-challenge/tok-a").await);
+    let unknown_challenge =
+        comparable(plain_get(b, "unknown.example", "/.well-known/acme-challenge/tok-a").await);
+    assert_eq!(hidden, unknown_challenge);
+    assert!(!hidden.2.contains("thumbprint"));
+    runtime.shutdown().await;
+}
+
 #[tokio::test]
 async fn http_to_https_redirect_returns_308_preserving_path_and_query() {
     let (runtime, _https, http, _directory) = apply(false).await;
