@@ -1564,9 +1564,14 @@ impl ResolvesServerCert for ConnectionPolicyResolver {
                 .tag_selector()
                 .and_then(|selector| selector.select_with_tags(server_name, tags));
         }
-        // No policy's match constraints accepted the connection (for example an unknown SNI with
-        // no catch-all policy): keep the historical permissive default-certificate behaviour.
-        self.fallback.resolve(client_hello)
+        // No policy's match constraints accepted the connection. Check if a catch-all policy
+        // (`{}` with empty `match.sni`) is configured; if so, fall back to the default certificate.
+        // Otherwise, reject the handshake with `unrecognized_name` alert.
+        if self.policies.iter().any(|policy| policy.sni.is_none()) {
+            self.fallback.resolve(client_hello)
+        } else {
+            None
+        }
     }
 }
 
